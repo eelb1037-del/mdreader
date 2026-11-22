@@ -32,6 +32,8 @@ contextBridge.exposeInMainWorld('mdr', {
   openPath: (p) => ipcRenderer.invoke('app:openPath', p),
   activateTab: (p) => ipcRenderer.invoke('app:activateTab', p),
   closeWindow: () => ipcRenderer.invoke('app:closeWindow'),
+  newWindow: () => ipcRenderer.invoke('app:newWindow'),
+  copyText: (t) => ipcRenderer.invoke('app:copyText', t),
   openFileDlg: () => ipcRenderer.invoke('dialog:openFile'),
   openFolderDlg: () => ipcRenderer.invoke('dialog:openFolder'),
   // 系统交互

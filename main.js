@@ -6,29 +6,31 @@ const url = require('url');
 
 const APP_NAME = 'MDReader';
 const MD_EXTS = new Set(['.md', '.markdown', '.mdown', '.mkd', '.mdx']);
-
-app.setName(APP_NAME);
-app.setAboutPanelOptions({
-  applicationName: APP_NAME,
-  applicationVersion: '1.0.0',
-  version: '1.0.0',
-  copyright: 'Typora 风格本地 Markdown 阅读器',
-});
-
-// ---------- 配置持久化 ----------
 const isMac = process.platform === 'darwin';
 // Windows 路径统一为正斜杠（fs 全兼容，渲染进程字符串处理更简单）
 const nrm = (p) => String(p || '').replace(/\\/g, '/');
 
+process.env.ELECTRON_DISABLE_SECURITY_WARNINGS = 'true';
+
+app.setName(APP_NAME);
+app.setAboutPanelOptions({
+  applicationName: APP_NAME,
+  applicationVersion: '1.0.3',
+  version: '1.0.3',
+  copyright: 'Typora 风格本地 Markdown 阅读器',
+});
+
+// ---------- 配置持久化 ----------
 let cfg = {
   theme: 'auto',
+  userTheme: null, // 第三方主题 css 文件名（userData/themes/ 下）
   sidebar: true,
   sidebarWidth: 280,
   lastFile: null,
   lastFolder: null,
   recent: [],
   bounds: null,
-  treeSort: 'name', // 'name' | 'mtime'
+  treeSort: 'name',
   expandedDirs: [],
   showNumbering: false,
   cjkSpacing: false,
@@ -44,96 +46,104 @@ function saveCfg() {
   } catch {}
 }
 
-let win = null;
-let pendingOpen = null;
-let fileWatcher = null;
-let watcherTimer = null;
+const themesDir = () => path.join(app.getPath('userData'), 'themes');
+function ensureThemesDir() {
+  try { fs.mkdirSync(themesDir(), { recursive: true }); } catch {}
+  return themesDir();
+}
+function listUserThemes() {
+  try {
+    ensureThemesDir();
+    return fs.readdirSync(themesDir())
+      .filter((f) => f.toLowerCase().endsWith('.css'))
+      .map((f) => ({ file: f, name: f.replace(/\.css$/i, '') }));
+  } catch { return []; }
+}
 
-function send(ch, ...args) {
-  if (win && !win.isDestroyed()) win.webContents.send(ch, ...args);
+// ---------- 多窗口注册表 ----------
+const wins = new Map(); // webContents.id -> BrowserWindow
+let pendingOpen = null; // 启动阶段收到的待打开文件
+
+function sendTo(targetWin, ch, ...args) {
+  if (targetWin && !targetWin.isDestroyed()) targetWin.webContents.send(ch, ...args);
+}
+function sendFocused(ch, ...args) {
+  const fw = BrowserWindow.getFocusedWindow() || [...wins.values()].pop();
+  sendTo(fw, ch, ...args);
+}
+function sendAll(ch, ...args) {
+  for (const w of wins.values()) sendTo(w, ch, ...args);
 }
 
 const isMd = (p) => MD_EXTS.has(path.extname(p || '').toLowerCase());
 
-// ---------- 文件监听（外部修改自动刷新） ----------
-function watchFile(p) {
-  if (fileWatcher) { try { fileWatcher.close(); } catch {} fileWatcher = null; }
-  if (!p || !fs.existsSync(p)) return;
+// ---------- 文件监听（按路径去重，广播到所有窗口） ----------
+const fileWatchers = new Map(); // path -> watcher
+const treeWatchers = new Map(); // root -> watcher
+const timers = new Map();
+
+function watchFile(rawP) {
+  const p = nrm(rawP);
+  if (fileWatchers.has(p)) return;
+  if (!fs.existsSync(p)) return;
   try {
-    fileWatcher = fs.watch(p, () => {
-      clearTimeout(watcherTimer);
-      watcherTimer = setTimeout(() => {
-        watchFile(p); // 重新挂监听（文件可能被原子替换）
-        send('file:changed', p);
-      }, 300);
+    const w = fs.watch(p, () => {
+      clearTimeout(timers.get('f:' + p));
+      timers.set('f:' + p, setTimeout(() => sendAll('file:changed', p), 300));
     });
-    fileWatcher.on('error', () => {});
+    w.on('error', () => {});
+    fileWatchers.set(p, w);
   } catch {}
 }
+function unwatchFile(p) {
+  const w = fileWatchers.get(nrm(p));
+  if (w) { try { w.close(); } catch {} fileWatchers.delete(nrm(p)); }
+}
 
-// ---------- 目录树监听（结构变化自动刷新侧栏） ----------
-let treeWatcher = null;
-let treeWatchTimer = null;
-function watchTree(root) {
-  if (treeWatcher) { try { treeWatcher.close(); } catch {} treeWatcher = null; }
+function watchTree(rawRoot) {
+  const root = nrm(rawRoot);
+  if (treeWatchers.has(root)) return;
   if (!root || !fs.existsSync(root)) return;
   try {
-    treeWatcher = fs.watch(root, { recursive: true }, (event, filename) => {
+    const w = fs.watch(root, { recursive: true }, (event, filename) => {
       const f = filename || '';
       if (f.startsWith('.') || f.includes('node_modules') || f.includes('dist-out')) return;
-      clearTimeout(treeWatchTimer);
-      treeWatchTimer = setTimeout(() => send('tree:refresh'), 600);
+      clearTimeout(timers.get('t:' + root));
+      timers.set('t:' + root, setTimeout(() => sendAll('tree:refresh'), 600));
     });
-    treeWatcher.on('error', () => {});
+    w.on('error', () => {});
+    treeWatchers.set(root, w);
   } catch {}
 }
 
-// ---------- 打印 / 导出 PDF ----------
-async function exportPDF() {
-  if (!win) return;
-  const base = cfg.lastFile ? path.basename(cfg.lastFile, path.extname(cfg.lastFile)) : '文档';
-  const r = await dialog.showSaveDialog(win, {
-    title: '导出 PDF',
-    defaultPath: path.join(cfg.lastFolder || app.getPath('documents'), `${base}.pdf`),
-    filters: [{ name: 'PDF', extensions: ['pdf'] }],
-  });
-  if (r.canceled || !r.filePath) return;
-  try {
-    const data = await win.webContents.printToPDF({
-      printBackground: true,
-      pageSize: 'A4',
-      margins: { top: 0.8, bottom: 0.8, left: 0.8, right: 0.8 },
-      generateDocumentOutline: true, // 导出的 PDF 自带标题书签大纲（Typora 同款能力）
-      generateTaggedPDF: true,
-    });
-    fs.writeFileSync(r.filePath, data);
-    shell.showItemInFolder(r.filePath);
-    send('open:error', `已导出：${r.filePath}`); // 复用 toast 提示
-  } catch (err) {
-    send('open:error', `导出失败：${String((err && err.message) || err)}`);
-  }
+// ---------- 打开路径（target：指定窗口；缺省聚焦窗口，无窗口则新建） ----------
+function targetWindow(explicit) {
+  if (explicit && !explicit.isDestroyed()) return explicit;
+  return BrowserWindow.getFocusedWindow() || [...wins.values()].pop() || null;
 }
 
-// ---------- 打开路径（统一入口：菜单/拖拽/双击/树点击） ----------
-async function openPath(rawPath) {
+async function openPath(rawPath, explicitWin) {
   const p = nrm(rawPath);
   let st;
   try { st = await fsp.stat(p); } catch {
-    send('open:error', `文件不存在：${p}`);
+    const t = targetWindow(explicitWin) || createWindow();
+    sendTo(t, 'open:error', `文件不存在：${p}`);
     return;
   }
+  const t = targetWindow(explicitWin) || createWindow();
   if (st.isFile() && isMd(p)) {
     cfg.lastFile = p;
     cfg.lastFolder = path.dirname(p);
     addRecent(p);
-    send('open:path', p);
+    sendTo(t, 'open:path', p);
     watchFile(p);
   } else if (st.isDirectory()) {
     cfg.lastFolder = p;
     saveCfg();
-    send('open:folder', p);
+    sendTo(t, 'open:folder', p);
+    watchTree(p);
   } else {
-    send('open:error', `不支持的文件类型：${path.basename(p)}`);
+    sendTo(t, 'open:error', `不支持的文件类型：${path.basename(p)}`);
   }
 }
 
@@ -143,9 +153,9 @@ function addRecent(p) {
   buildMenu();
 }
 
-// ---------- 对话框 ----------
-async function pickFile() {
-  const r = await dialog.showOpenDialog(win, {
+// ---------- 对话框（parent = 触发窗口） ----------
+async function pickFile(parent) {
+  const r = await dialog.showOpenDialog(parent, {
     title: '打开 Markdown 文件',
     properties: ['openFile'],
     filters: [
@@ -154,20 +164,18 @@ async function pickFile() {
     ],
     defaultPath: cfg.lastFolder || undefined,
   });
-  if (!r.canceled && r.filePaths[0]) openPath(r.filePaths[0]);
+  if (!r.canceled && r.filePaths[0]) openPath(r.filePaths[0], parent && !parent.isDestroyed() ? parent : undefined);
 }
-async function pickFolder() {
-  const r = await dialog.showOpenDialog(win, {
+async function pickFolder(parent) {
+  const r = await dialog.showOpenDialog(parent, {
     title: '打开文件夹',
     properties: ['openDirectory'],
     defaultPath: cfg.lastFolder || undefined,
   });
-  if (!r.canceled && r.filePaths[0]) openPath(r.filePaths[0]);
+  if (!r.canceled && r.filePaths[0]) openPath(r.filePaths[0], parent && !parent.isDestroyed() ? parent : undefined);
 }
 
 // ---------- 自定义协议 mdr:// ----------
-// mdr://app/<相对路径>  -> 应用资源（src/ 目录）
-// mdr://local/<编码后的绝对路径> -> 磁盘任意文件（图片等本地资源）
 const MIME = {
   '.html': 'text/html', '.css': 'text/css', '.js': 'text/javascript', '.mjs': 'text/javascript',
   '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.gif': 'image/gif',
@@ -187,7 +195,7 @@ async function serveFile(p) {
     const res = await net.fetch(url.pathToFileURL(p).toString(), { bypassCustomProtocolHandlers: true });
     const headers = new Headers();
     headers.set('content-type', mime);
-    headers.set('access-control-allow-origin', '*'); // 允许页面 fetch mdr://local（导出 HTML 内联图片用）
+    headers.set('access-control-allow-origin', '*');
     const len = res.headers.get('content-length');
     if (len) headers.set('content-length', len);
     return new Response(res.body, { headers });
@@ -206,9 +214,13 @@ function mdrHandler(req) {
     if (!p.startsWith(root + path.sep) && p !== root) return new Response('forbidden', { status: 403 });
     return serveFile(p);
   }
+  if (u.hostname === 'themes') {
+    const rel = path.basename(decodeURIComponent(u.pathname)); // 只取文件名，防目录穿越
+    return serveFile(path.join(themesDir(), rel));
+  }
   if (u.hostname === 'local') {
     let p = '/' + decodeURIComponent(u.pathname).replace(/^\/+/, '');
-    if (/^\/[A-Za-z]:[\/\\]/.test(p)) p = p.slice(1); // Windows 盘符路径去掉 URL 加的前导斜杠
+    if (/^\/[A-Za-z]:[\/\\]/.test(p)) p = p.slice(1);
     p = nrm(p);
     if (!path.isAbsolute(p)) return new Response('bad path', { status: 400 });
     return serveFile(p);
@@ -216,53 +228,85 @@ function mdrHandler(req) {
   return new Response('not found', { status: 404 });
 }
 
-// ---------- 导出单文件 HTML ----------
-async function exportHTML() {
-  if (!win) return;
+// ---------- 导出 ----------
+function defaultExportBase() {
+  return cfg.lastFile ? path.basename(cfg.lastFile, path.extname(cfg.lastFile)) : '文档';
+}
+
+async function exportPDF(win) {
+  if (!win || win.isDestroyed()) return;
+  const base = defaultExportBase();
+  const r = await dialog.showSaveDialog(win, {
+    title: '导出 PDF',
+    defaultPath: path.join(cfg.lastFolder || app.getPath('documents'), `${base}.pdf`),
+    filters: [{ name: 'PDF', extensions: ['pdf'] }],
+  });
+  if (r.canceled || !r.filePath || win.isDestroyed()) return;
+  try {
+    const data = await win.webContents.printToPDF({
+      printBackground: true,
+      pageSize: 'A4',
+      margins: { top: 0.8, bottom: 0.8, left: 0.8, right: 0.8 },
+      generateDocumentOutline: true,
+      generateTaggedPDF: true,
+    });
+    fs.writeFileSync(r.filePath, data);
+    shell.showItemInFolder(r.filePath);
+    sendTo(win, 'open:error', `已导出：${r.filePath}`);
+  } catch (err) {
+    sendTo(win, 'open:error', `导出失败：${String((err && err.message) || err)}`);
+  }
+}
+
+async function exportHTML(win) {
+  if (!win || win.isDestroyed()) return;
   const html = await win.webContents.executeJavaScript(
     'window.__mdrDebug && window.__mdrDebug.buildExportHtml ? window.__mdrDebug.buildExportHtml() : null',
     true,
   ).catch(() => null);
-  if (!html) { send('open:error', '当前没有可导出的文档'); return; }
-  const base = cfg.lastFile ? path.basename(cfg.lastFile, path.extname(cfg.lastFile)) : '文档';
-  const dlg = await dialog.showSaveDialog(win, {
+  if (!html || win.isDestroyed()) { if (!win.isDestroyed()) sendTo(win, 'open:error', '当前没有可导出的文档'); return; }
+  const base = defaultExportBase();
+  dialog.showSaveDialog(win, {
     title: '导出 HTML',
     defaultPath: path.join(cfg.lastFolder || app.getPath('documents'), `${base}.html`),
     filters: [{ name: 'HTML', extensions: ['html'] }],
+  }).then((r) => {
+    if (r.canceled || !r.filePath || win.isDestroyed()) return;
+    try {
+      fs.writeFileSync(r.filePath, html, 'utf8');
+      shell.showItemInFolder(r.filePath);
+      sendTo(win, 'open:error', `已导出：${r.filePath}`);
+    } catch (err) {
+      sendTo(win, 'open:error', `导出失败：${String((err && err.message) || err)}`);
+    }
   });
-  if (dlg.canceled || !dlg.filePath) return;
-  try {
-    fs.writeFileSync(dlg.filePath, html, 'utf8');
-    shell.showItemInFolder(dlg.filePath);
-    send('open:error', `已导出：${dlg.filePath}`);
-  } catch (err) {
-    send('open:error', `导出失败：${String((err && err.message) || err)}`);
-  }
 }
 
-// ---------- 导出长图 PNG ----------
 const IMAGE_MAX_HEIGHT = 16000;
 
-async function exportLongImage(autoPath) {
-  if (!win) return;
+async function exportLongImage(win, autoPath) {
+  if (!win || win.isDestroyed()) return;
   try {
-    // 进入捕获模式（隐藏侧栏等，内容全展开），拿到正文矩形
     await win.webContents.executeJavaScript('window.__mdrDebug.enterImageCapture()', true);
+    if (win.isDestroyed()) return;
     const dims = await win.webContents.executeJavaScript(
       `(function(){ const r = document.getElementById('write').getBoundingClientRect();`
       + ` return { x: r.left, y: r.top, w: r.width, h: r.height }; })()`,
       true,
     );
+    if (win.isDestroyed()) return;
     const cur = win.getContentSize();
     const capW = Math.round(dims.w + 24);
     const capH = Math.round(Math.min(dims.h + 40, IMAGE_MAX_HEIGHT));
     await win.setContentSize(capW, capH);
     await new Promise((r) => setTimeout(r, 350));
+    if (win.isDestroyed()) return;
     const rect = await win.webContents.executeJavaScript(
       `(function(){ const r = document.getElementById('write').getBoundingClientRect();`
       + ` return { x: r.left, y: r.top, w: r.width, h: r.height }; })()`,
       true,
     );
+    if (win.isDestroyed()) return;
     const img = await win.webContents.capturePage({
       x: Math.max(0, Math.round(rect.x)),
       y: Math.max(0, Math.round(rect.y)),
@@ -274,43 +318,44 @@ async function exportLongImage(autoPath) {
     await win.setContentSize(cur[0], cur[1]);
 
     if (autoPath) {
+      if (win.isDestroyed()) return;
       fs.writeFileSync(autoPath, png);
       console.log('[export-png] saved:', autoPath, Math.round(png.length / 1024) + 'KB');
       return;
     }
-
-    const base = cfg.lastFile ? path.basename(cfg.lastFile, path.extname(cfg.lastFile)) : '文档';
+    const base = defaultExportBase();
     const dlg = await dialog.showSaveDialog(win, {
       title: '导出长图 PNG',
       defaultPath: path.join(cfg.lastFolder || app.getPath('documents'), `${base}.png`),
       filters: [{ name: 'PNG 图片', extensions: ['png'] }],
     });
-    if (!dlg.canceled && dlg.filePath) {
+    if (!dlg.canceled && dlg.filePath && !win.isDestroyed()) {
       fs.writeFileSync(dlg.filePath, png);
       shell.showItemInFolder(dlg.filePath);
-      send('open:error', dims.h > IMAGE_MAX_HEIGHT
+      sendTo(win, 'open:error', dims.h > IMAGE_MAX_HEIGHT
         ? `已导出（文档超长，仅保存前 ${IMAGE_MAX_HEIGHT}px）：${dlg.filePath}`
         : `已导出：${dlg.filePath}`);
     }
   } catch (err) {
     try { await win.webContents.executeJavaScript('window.__mdrDebug.exitImageCapture()', true); } catch {}
-    try { win.setContentSize(1200, 800); } catch {}
-    send('open:error', `导出长图失败：${String((err && err.message) || err)}`);
+    if (!win.isDestroyed()) sendTo(win, 'open:error', `导出长图失败：${String((err && err.message) || err)}`);
   }
 }
 
-// ---------- 右键菜单 ----------
-function popupTreeMenu(x, y, info) {
-  // info: { path, isDir }
+// ---------- 右键菜单（window = 触发窗口） ----------
+function popupTreeMenu(win, x, y, info) {
+  if (!win || win.isDestroyed()) return;
   const items = [];
   if (!info.isDir) {
-    items.push({ label: '打开', click: () => openPath(info.path) });
+    items.push({ label: '打开', click: () => openPath(info.path, win) });
+    items.push({ label: '在新窗口打开', click: () => openPath(info.path, createWindow()) });
     items.push({ label: '在访达中显示', click: () => shell.showItemInFolder(info.path) });
     items.push({ type: 'separator' });
     items.push({ label: '复制路径', click: () => clipboard.writeText(info.path) });
     items.push({ label: '复制文件名', click: () => clipboard.writeText(path.basename(info.path)) });
   } else {
-    items.push({ label: '设为文件树根目录', click: () => openPath(info.path) });
+    items.push({ label: '设为文件树根目录', click: () => openPath(info.path, win) });
+    items.push({ label: '在新窗口打开文件夹', click: () => openPath(info.path, createWindow()) });
     items.push({ label: '在访达中显示', click: () => shell.showItemInFolder(info.path) });
     items.push({ type: 'separator' });
     items.push({ label: '复制路径', click: () => clipboard.writeText(info.path) });
@@ -318,14 +363,14 @@ function popupTreeMenu(x, y, info) {
   Menu.buildFromTemplate(items).popup({ window: win, x, y });
 }
 
-function popupContentMenu(x, y, info) {
-  // info: { link, hasSelection, file }
+function popupContentMenu(win, x, y, info) {
+  if (!win || win.isDestroyed()) return;
   const items = [];
   if (info.link) {
     const isHttp = /^https?:/i.test(info.link);
     const isMd = /\.(md|markdown|mdown|mkd|mdx)(#.*)?$/i.test(info.link);
     if (isHttp) items.push({ label: '打开链接', click: () => shell.openExternal(info.link) });
-    else if (isMd) items.push({ label: '打开链接的文档', click: () => openPath(info.link.replace(/#.*$/, '')) });
+    else if (isMd) items.push({ label: '打开链接的文档', click: () => openPath(info.link.replace(/#.*$/, ''), win) });
     items.push({ label: '复制链接地址', click: () => clipboard.writeText(info.link) });
     items.push({ type: 'separator' });
   }
@@ -340,20 +385,23 @@ function popupContentMenu(x, y, info) {
 
 // ---------- 窗口 ----------
 function createWindow() {
-  const b = cfg.bounds || {};
-  win = new BrowserWindow({
-    width: b.width || 1200,
-    height: b.height || 800,
-    x: b.x,
-    y: b.y,
+  const last = [...wins.values()].pop();
+  const b = last ? null : cfg.bounds; // 新窗口继承上次保存的边界
+  const base = b || {};
+  const win = new BrowserWindow({
+    width: base.width || 1200,
+    height: base.height || 800,
+    x: base.x,
+    y: base.y,
     minWidth: 720,
     minHeight: 480,
     title: APP_NAME,
     show: false,
-    // 沉浸式标题栏仅 macOS；Windows 用系统默认标题栏
     ...(isMac ? { titleBarStyle: 'hiddenInset', trafficLightPosition: { x: 13, y: 10 } } : {}),
-    backgroundColor: (cfg.theme === 'dark' || (cfg.theme !== 'light' && nativeTheme.shouldUseDarkColors))
-      ? '#363B40' : '#ffffff',
+    backgroundColor: cfg.userTheme
+      ? '#ffffff'
+      : (cfg.theme === 'dark' || (cfg.theme !== 'light' && nativeTheme.shouldUseDarkColors))
+        ? '#363B40' : '#ffffff',
     webPreferences: {
       preload: path.join(__dirname, 'preload.js'),
       contextIsolation: true,
@@ -361,7 +409,9 @@ function createWindow() {
       spellcheck: false,
     },
   });
-  win.once('ready-to-show', () => win.show());
+  wins.set(win.webContents.id, win);
+  const wcId = win.webContents.id; // closed 触发时窗口已销毁，必须提前捕获 id
+  win.once('ready-to-show', () => { if (!win.isDestroyed()) win.show(); });
   win.loadURL('mdr://app/index.html');
   win.webContents.setWindowOpenHandler(({ url: u }) => {
     if (/^https?:/i.test(u)) shell.openExternal(u);
@@ -369,12 +419,13 @@ function createWindow() {
   });
   win.webContents.on('will-navigate', (e) => e.preventDefault());
   win.on('close', () => {
-    if (!win || win.isDestroyed()) return;
+    if (win.isDestroyed()) return;
     const gb = win.getBounds();
     cfg.bounds = { ...gb, maximized: win.isMaximized() };
     saveCfg();
   });
-  win.on('closed', () => { win = null; });
+  win.on('closed', () => wins.delete(wcId));
+  return win;
 }
 
 // ---------- 菜单 ----------
@@ -391,12 +442,22 @@ function buildMenu() {
   const themeItem = (label, val) => ({
     label,
     type: 'radio',
-    checked: (cfg.theme || 'auto') === val,
-    click: () => { cfg.theme = val; saveCfg(); send('menu:theme', val); },
+    checked: !cfg.userTheme && (cfg.theme || 'auto') === val,
+    click: () => { cfg.theme = val; cfg.userTheme = null; saveCfg(); sendAll('menu:theme', val, null); },
   });
+
+  const userThemes = listUserThemes();
+  const userThemeItems = userThemes.map((t) => ({
+    label: '　' + t.name,
+    type: 'radio',
+    checked: cfg.userTheme === t.file,
+    click: () => { cfg.userTheme = t.file; saveCfg(); sendAll('menu:theme', cfg.theme || 'auto', t.file); },
+  }));
 
   const helpItems = [
     { label: '打开配置目录', click: () => shell.openPath(app.getPath('userData')) },
+    { label: '打开主题文件夹', click: () => shell.openPath(ensureThemesDir()) },
+    { label: '导入主题 CSS…', click: () => importTheme() },
     { label: '样例文档', click: () => openPath(path.join(__dirname, 'samples', 'sample.md')) },
   ];
 
@@ -416,10 +477,9 @@ function buildMenu() {
     submenu: [
       {
         label: '关于 MDReader',
-        click: () => dialog.showMessageBox(win, {
-          type: 'info',
-          title: '关于 MDReader',
-          message: 'MDReader v1.0.0',
+        click: () => dialog.showMessageBox(BrowserWindow.getFocusedWindow(), {
+          type: 'info', title: '关于 MDReader',
+          message: 'MDReader v1.0.3',
           detail: 'Typora 风格的本地 Markdown 阅读器\n完全本地运行，无网络依赖',
         }),
       },
@@ -433,27 +493,27 @@ function buildMenu() {
     {
       label: '文件',
       submenu: [
-      { label: '打开…', accelerator: 'CmdOrCtrl+O', click: () => pickFile() },
-      { label: '打开文件夹…', accelerator: 'Alt+CmdOrCtrl+O', click: () => pickFolder() },
-      { label: '快速打开…', accelerator: 'Shift+CmdOrCtrl+O', click: () => send('menu:quick-open') },
-      { label: '全局搜索…', accelerator: 'Shift+CmdOrCtrl+F', click: () => send('menu:cross-search') },
-      { type: 'separator' },
-      {
-        label: '最近文件',
-        submenu: [
-          ...recentItems,
-          { type: 'separator' },
-          { label: '清空最近文件', click: () => { cfg.recent = []; saveCfg(); buildMenu(); } },
-        ],
-      },
-      { type: 'separator' },
-      { label: '打印…', accelerator: 'CmdOrCtrl+P', click: () => { if (win) win.webContents.print({}, () => {}); } },
-      { label: '导出 PDF…', accelerator: 'Shift+CmdOrCtrl+E', click: () => exportPDF() },
-      { label: '导出 HTML…', accelerator: 'Shift+CmdOrCtrl+H', click: () => exportHTML() },
-      { label: '导出长图 PNG…', accelerator: 'Shift+CmdOrCtrl+M', click: () => exportLongImage() },
-      { type: 'separator' },
-      { label: '关闭标签页', accelerator: 'CmdOrCtrl+W', click: () => send('menu:close-tab') },
-      { role: 'close', label: '关闭窗口' },
+        { label: '打开…', accelerator: 'CmdOrCtrl+O', click: () => pickFile(BrowserWindow.getFocusedWindow()) },
+        { label: '打开文件夹…', accelerator: 'Alt+CmdOrCtrl+O', click: () => pickFolder(BrowserWindow.getFocusedWindow()) },
+        { label: '快速打开…', accelerator: 'Shift+CmdOrCtrl+O', click: () => sendFocused('menu:quick-open') },
+        { label: '全局搜索…', accelerator: 'Shift+CmdOrCtrl+F', click: () => sendFocused('menu:cross-search') },
+        { label: '新窗口', accelerator: 'Shift+CmdOrCtrl+N', click: () => createWindow() },
+        { type: 'separator' },
+        {
+          label: '最近文件',
+          submenu: [
+            ...recentItems,
+            { type: 'separator' },
+            { label: '清空最近文件', click: () => { cfg.recent = []; saveCfg(); buildMenu(); } },
+          ],
+        },
+        { type: 'separator' },
+        { label: '打印…', accelerator: 'CmdOrCtrl+P', click: () => { const w = BrowserWindow.getFocusedWindow(); if (w) w.webContents.print({}, () => {}); } },
+        { label: '导出 PDF…', accelerator: 'Shift+CmdOrCtrl+E', click: () => exportPDF(BrowserWindow.getFocusedWindow()) },
+        { label: '导出 HTML…', accelerator: 'Shift+CmdOrCtrl+H', click: () => exportHTML(BrowserWindow.getFocusedWindow()) },
+        { label: '导出长图 PNG…', accelerator: 'Shift+CmdOrCtrl+M', click: () => exportLongImage(BrowserWindow.getFocusedWindow()) },
+        { type: 'separator' },
+        { role: 'close', label: isMac ? '关闭窗口' : '关闭窗口/标签页' },
       ],
     },
     {
@@ -467,32 +527,26 @@ function buildMenu() {
         { role: 'paste', label: '粘贴' },
         { role: 'selectAll', label: '全选' },
         { type: 'separator' },
-        { label: '页内搜索…', accelerator: 'CmdOrCtrl+F', click: () => send('menu:toggle-search') },
+        { label: '页内搜索…', accelerator: 'CmdOrCtrl+F', click: () => sendFocused('menu:toggle-search') },
       ],
     },
     {
       label: '视图',
       submenu: [
-        {
-          label: '显示侧栏',
-          type: 'checkbox',
-          checked: cfg.sidebar !== false,
-          accelerator: 'CmdOrCtrl+B',
-          click: (mi) => { cfg.sidebar = mi.checked; saveCfg(); send('menu:toggle-sidebar', mi.checked); },
-        },
+        { label: '显示侧栏', type: 'checkbox', checked: cfg.sidebar !== false, accelerator: 'CmdOrCtrl+B', click: (mi) => { cfg.sidebar = mi.checked; saveCfg(); sendAll('menu:toggle-sidebar', mi.checked); } },
         { type: 'separator' },
-        { label: '源代码模式', accelerator: 'CmdOrCtrl+/', click: () => send('menu:toggle-source') },
-        { label: '专注模式', accelerator: 'F8', click: () => send('menu:focus-mode') },
+        { label: '源代码模式', accelerator: 'CmdOrCtrl+/', click: () => sendFocused('menu:toggle-source') },
+        { label: '专注模式', accelerator: 'F8', click: () => sendFocused('menu:focus-mode') },
         { type: 'separator' },
-        { label: '标题自动编号', type: 'checkbox', checked: cfg.showNumbering === true, click: (mi) => { cfg.showNumbering = mi.checked; saveCfg(); send('menu:toggle-numbering', mi.checked); } },
-        { label: '中英文加空格', type: 'checkbox', checked: cfg.cjkSpacing === true, click: (mi) => { cfg.cjkSpacing = mi.checked; saveCfg(); send('menu:toggle-cjk-spacing', mi.checked); } },
+        { label: '标题自动编号', type: 'checkbox', checked: cfg.showNumbering === true, click: (mi) => { cfg.showNumbering = mi.checked; saveCfg(); sendAll('menu:toggle-numbering', mi.checked); } },
+        { label: '中英文加空格', type: 'checkbox', checked: cfg.cjkSpacing === true, click: (mi) => { cfg.cjkSpacing = mi.checked; saveCfg(); sendAll('menu:toggle-cjk-spacing', mi.checked); } },
         { type: 'separator' },
         {
           label: '侧栏面板',
           submenu: [
-            { label: '文件', accelerator: 'CmdOrCtrl+Control+1', click: () => send('menu:panel', 'files') },
-            { label: '大纲', accelerator: 'CmdOrCtrl+Control+2', click: () => send('menu:panel', 'outline') },
-            { label: '搜索', accelerator: 'CmdOrCtrl+Control+3', click: () => send('menu:panel', 'search') },
+            { label: '文件', accelerator: 'CmdOrCtrl+Control+1', click: () => sendFocused('menu:panel', 'files') },
+            { label: '大纲', accelerator: 'CmdOrCtrl+Control+2', click: () => sendFocused('menu:panel', 'outline') },
+            { label: '搜索', accelerator: 'CmdOrCtrl+Control+3', click: () => sendFocused('menu:panel', 'search') },
           ],
         },
         {
@@ -501,11 +555,11 @@ function buildMenu() {
             ...Array.from({ length: 9 }, (_, i) => ({
               label: `标签 ${i + 1}`,
               accelerator: `CmdOrCtrl+${i + 1}`,
-              click: () => send('menu:tab-index', i),
+              click: () => sendFocused('menu:tab-index', i),
             })),
             { type: 'separator' },
-            { label: '上一个标签', accelerator: 'CmdOrCtrl+Shift+[', click: () => send('menu:tab-prev') },
-            { label: '下一个标签', accelerator: 'CmdOrCtrl+Shift+]', click: () => send('menu:tab-next') },
+            { label: '上一个标签', accelerator: 'CmdOrCtrl+Shift+[', click: () => sendFocused('menu:tab-prev') },
+            { label: '下一个标签', accelerator: 'CmdOrCtrl+Shift+]', click: () => sendFocused('menu:tab-next') },
           ],
         },
         { type: 'separator' },
@@ -525,6 +579,10 @@ function buildMenu() {
         themeItem('浅色', 'light'),
         themeItem('深色', 'dark'),
         themeItem('跟随系统', 'auto'),
+        ...(userThemes.length ? [{ type: 'separator' }, ...userThemeItems] : [{ type: 'separator' }, { label: '（主题文件夹为空）', enabled: false }]),
+        { type: 'separator' },
+        { label: '打开主题文件夹', click: () => shell.openPath(ensureThemesDir()) },
+        { label: '导入主题 CSS…', click: () => importTheme() },
       ],
     },
     {
@@ -538,17 +596,29 @@ function buildMenu() {
           ]
         : [{ role: 'minimize', label: '最小化' }],
     },
-    ...(isMac
-      ? [{
-          label: '帮助',
-          submenu: helpItems,
-        }]
-      : []),
+    ...(isMac ? [{ label: '帮助', submenu: helpItems }] : []),
   ];
   Menu.setApplicationMenu(Menu.buildFromTemplate(template));
 }
 
-// ---------- IPC ----------
+async function importTheme() {
+  const parent = BrowserWindow.getFocusedWindow();
+  const r = await dialog.showOpenDialog(parent, {
+    title: '导入主题 CSS',
+    properties: ['openFile', 'multiSelections'],
+    filters: [{ name: 'CSS', extensions: ['css'] }],
+  });
+  if (r.canceled || !r.filePaths.length) return;
+  ensureThemesDir();
+  for (const src of r.filePaths) {
+    try { fs.copyFileSync(src, path.join(themesDir(), path.basename(src))); } catch {}
+  }
+  buildMenu();
+  const fw = BrowserWindow.getFocusedWindow();
+  if (fw) sendTo(fw, 'open:error', `已导入 ${r.filePaths.length} 个主题，菜单「主题」中选择启用`);
+}
+
+// ---------- IPC（按 sender 窗口路由） ----------
 function registerIpc() {
   ipcMain.handle('fs:readFile', async (e, raw) => {
     const p = nrm(raw);
@@ -583,10 +653,6 @@ function registerIpc() {
     }
   });
 
-  // 右键菜单（坐标为屏幕坐标）
-  ipcMain.on('ctx:tree', (e, x, y, info) => popupTreeMenu(x, y, info));
-  ipcMain.on('ctx:content', (e, x, y, info) => popupContentMenu(x, y, info));
-
   ipcMain.handle('fs:listAllMd', async (e, rawRoot) => {
     const root = nrm(rawRoot);
     const SKIP = new Set(['node_modules', '.git', 'dist-out', 'target', '.venv', '__pycache__', 'build']);
@@ -606,9 +672,6 @@ function registerIpc() {
     return { ok: true, entries: out };
   });
 
-  ipcMain.handle('app:watchTree', (e, root) => { watchTree(root); return true; });
-
-  // 跨文件搜索（全局搜索 ⇧⌘F）：在目录树根下所有 md 文件里按行匹配
   ipcMain.handle('fs:searchFolder', async (e, rawRoot, query) => {
     const root = nrm(rawRoot);
     const needle = String(query || '').trim().toLowerCase();
@@ -648,38 +711,53 @@ function registerIpc() {
     return { ok: true, results };
   });
 
-  ipcMain.handle('dialog:openFile', () => { pickFile(); return true; });
-  ipcMain.handle('dialog:openFolder', () => { pickFolder(); return true; });
-  ipcMain.handle('app:openPath', (e, p) => openPath(p));
+  ipcMain.handle('themes:list', () => ({ ok: true, themes: listUserThemes(), current: cfg.userTheme }));
+
+  ipcMain.handle('app:watchTree', (e, root) => { watchTree(root); return true; });
+  ipcMain.handle('app:openPath', (e, p) => openPath(p, BrowserWindow.fromWebContents(e.sender)));
   ipcMain.handle('app:activateTab', (e, p) => {
-    cfg.lastFile = p;
+    cfg.lastFile = nrm(p);
     saveCfg();
     watchFile(p);
     return true;
   });
-  ipcMain.handle('app:closeWindow', () => { if (win) win.close(); return true; });
+  ipcMain.handle('app:closeWindow', (e) => {
+    const w = BrowserWindow.fromWebContents(e.sender);
+    if (w) setTimeout(() => w.close(), 50); // 先让 invoke 返回，再关窗
+    return true;
+  });
+  ipcMain.handle('app:newWindow', () => { createWindow(); return true; });
+  ipcMain.handle('app:copyText', (e, text) => {
+    clipboard.writeText(String(text || ''));
+    return true;
+  });
+  ipcMain.handle('dialog:openFile', (e) => { pickFile(BrowserWindow.fromWebContents(e.sender)); return true; });
+  ipcMain.handle('dialog:openFolder', (e) => { pickFolder(BrowserWindow.fromWebContents(e.sender)); return true; });
   ipcMain.handle('shell:openExternal', (e, u) => {
     if (/^https?:\/\//i.test(u)) return shell.openExternal(u).then(() => true).catch(() => false);
     return false;
   });
   ipcMain.handle('shell:openPath', (e, p) => {
-    if (isMd(p)) return openPath(p);
+    if (isMd(nrm(p))) return openPath(nrm(p), BrowserWindow.fromWebContents(e.sender));
     return shell.openPath(p).then((msg) => (msg ? { ok: false, err: msg } : { ok: true }));
   });
   ipcMain.handle('cfg:get', () => cfg);
   ipcMain.handle('cfg:set', (e, patch) => {
-    for (const k of ['sidebar', 'sidebarWidth', 'lastFolder', 'treeSort', 'expandedDirs', 'showNumbering', 'cjkSpacing']) {
+    for (const k of ['sidebar', 'sidebarWidth', 'lastFolder', 'treeSort', 'expandedDirs', 'showNumbering', 'cjkSpacing', 'userTheme']) {
       if (patch && k in patch) cfg[k] = patch[k];
     }
     saveCfg();
-    if (patch && 'sidebar' in patch) buildMenu(); // 同步菜单勾选状态
+    if (patch && 'sidebar' in patch) buildMenu();
     return true;
   });
-  ipcMain.on('renderer:ready', () => {
-    if (pendingOpen) { const p = pendingOpen; pendingOpen = null; openPath(p); }
-    // 自动化测试钩子：MDR_TEST_EXPORT=<路径> 时自动导出长图
+  ipcMain.on('ctx:tree', (e, x, y, info) => popupTreeMenu(BrowserWindow.fromWebContents(e.sender), x, y, info));
+  ipcMain.on('ctx:content', (e, x, y, info) => popupContentMenu(BrowserWindow.fromWebContents(e.sender), x, y, info));
+  ipcMain.on('renderer:ready', (e) => {
+    const win = BrowserWindow.fromWebContents(e.sender);
+    if (cfg.lastFolder) watchTree(cfg.lastFolder);
+    if (pendingOpen) { const p = pendingOpen; pendingOpen = null; openPath(p, win); }
     if (process.env.MDR_TEST_EXPORT) {
-      setTimeout(() => exportLongImage(process.env.MDR_TEST_EXPORT).catch(() => {}), 1500);
+      setTimeout(() => exportLongImage(win, process.env.MDR_TEST_EXPORT).catch(() => {}), 1500);
     }
   });
 }
@@ -698,10 +776,12 @@ if (!gotLock) {
   app.quit();
 } else {
   app.on('second-instance', (e, argv) => {
-    if (win) {
-      if (win.isMinimized()) win.restore();
-      win.show();
-      win.focus();
+    const arr = [...wins.values()];
+    if (arr.length) {
+      const w = arr[arr.length - 1];
+      if (w.isMinimized()) w.restore();
+      w.show();
+      w.focus();
     }
     const f = findMdArg(argv);
     if (f) openPath(f);
@@ -709,7 +789,7 @@ if (!gotLock) {
 
   app.on('open-file', (e, p) => {
     e.preventDefault();
-    if (app.isReady() && win) openPath(p);
+    if (app.isReady() && wins.size) openPath(p);
     else pendingOpen = p;
   });
 
@@ -719,13 +799,10 @@ if (!gotLock) {
 
   app.whenReady().then(() => {
     loadCfg();
-    // 强制设置 Dock 图标（绕过系统图标缓存）。
-    // 注意：app.dock.setIcon 底层 nativeImage 只支持 PNG/JPEG，不支持 .icns
     if (process.platform === 'darwin' && app.dock) {
-      const dockIcon =
-        fs.existsSync(path.join(process.resourcesPath, 'MDReader-dock.png'))
-          ? path.join(process.resourcesPath, 'MDReader-dock.png')
-          : path.join(__dirname, 'packaging', 'MDReader-dock.png');
+      const dockIcon = fs.existsSync(path.join(process.resourcesPath, 'MDReader-dock.png'))
+        ? path.join(process.resourcesPath, 'MDReader-dock.png')
+        : path.join(__dirname, 'packaging', 'MDReader-dock.png');
       if (fs.existsSync(dockIcon)) {
         Promise.resolve(app.dock.setIcon(dockIcon))
           .then(() => console.log('[dock] icon set:', dockIcon))
@@ -738,13 +815,15 @@ if (!gotLock) {
     createWindow();
     const f = findMdArg(process.argv);
     if (f) pendingOpen = f;
-    // 深浅色切换时同步窗口底色（auto 模式防白闪）
-    nativeTheme.on('updated', () => {
-      if (!win || win.isDestroyed()) return;
-      win.setBackgroundColor(nativeTheme.shouldUseDarkColors ? '#363B40' : '#ffffff');
-    });
   });
 
-  app.on('activate', () => { if (!win) createWindow(); });
+  app.on('activate', () => {
+    if (wins.size === 0) createWindow();
+    else {
+      const arr = [...wins.values()];
+      const w = arr[arr.length - 1];
+      if (w && !w.isDestroyed()) { w.show(); w.focus(); }
+    }
+  });
   app.on('window-all-closed', () => app.quit());
 }

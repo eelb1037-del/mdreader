@@ -347,6 +347,23 @@ async function renderMermaidAll() {
   if (seq === renderSeq) applyScrollTarget();
 }
 
+// ---------- 图片尺寸语法：![alt|300x200](src) 或 ![](src "=300x200") ----------
+function applyImageSizes() {
+  $$('img', writeEl).forEach((img) => {
+    const altM = (img.getAttribute('alt') || '').match(/\|\s*(\d+)(?:x(\d+))?\s*$/);
+    const titM = (img.getAttribute('title') || '').match(/^=(\d+)(?:x(\d+))?$/);
+    if (altM) {
+      img.width = +altM[1];
+      if (altM[2]) img.height = +altM[2];
+      img.setAttribute('alt', (img.getAttribute('alt') || '').replace(/\|\s*\d+(?:x\d+)?\s*$/, '').trim());
+    } else if (titM) {
+      img.width = +titM[1];
+      if (titM[2]) img.height = +titM[2];
+      img.removeAttribute('title');
+    }
+  });
+}
+
 // ---------- GFM Callouts（> [!NOTE] 提示块，官方 1.8.6 语法） ----------
 const CALLOUT_TYPES = {
   note: { label: 'Note', color: '#4183C4' },
@@ -386,41 +403,38 @@ function applyCallouts() {
 }
 
 // ---------- markmap 思维导图（```markmap 围栏） ----------
+// 注意：svg 必须有显式像素宽高——markmap 的 fit 会读取 SVGLength.value，
+// 百分比长度会抛 NotSupportedError 并在每帧循环报错拖垮渲染进程
 let markmapTransformer = null;
+function createMarkmapIn(div) {
+  try {
+    const code = div.dataset.src || div.textContent || '';
+    div.dataset.src = code;
+    const { root } = (markmapTransformer ||= new MarkmapTransformer()).transform(code);
+    div.textContent = '';
+    const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+    svg.setAttribute('width', String(Math.max(300, Math.round(div.clientWidth) || 800)));
+    svg.setAttribute('height', '380');
+    div.appendChild(svg);
+    const mm = MarkmapView.create(svg, { autoFit: false, duration: 0 }, root);
+    requestAnimationFrame(() => { try { mm.fit(); } catch {} });
+    div.classList.remove('md-markmap-error');
+  } catch (e) {
+    div.classList.add('md-markmap-error');
+    div.textContent = 'markmap 渲染失败：' + (e?.message || e);
+  }
+}
 function renderMarkmaps() {
   $$('.md-markmap-src', writeEl).forEach((pre) => {
     const div = document.createElement('div');
     div.className = 'md-markmap';
+    div.dataset.src = pre.querySelector('code')?.textContent || '';
     pre.replaceWith(div);
-    try {
-      const code = div.textContent = pre.querySelector('code')?.textContent || '';
-      if (!markmapTransformer) markmapTransformer = new MarkmapTransformer();
-      const { root } = markmapTransformer.transform(code);
-      const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
-      div.textContent = '';
-      div.appendChild(svg);
-      MarkmapView.create(svg, { autoFit: true, duration: 0 }, root);
-      div.dataset.src = code;
-    } catch (e) {
-      div.className = 'md-markmap-error';
-      div.textContent = 'markmap 渲染失败：' + (e?.message || e);
-    }
+    requestAnimationFrame(() => createMarkmapIn(div));
   });
 }
 function rebuildMarkmaps() {
-  $$('.md-markmap', writeEl).forEach((div) => {
-    const code = div.dataset.src || '';
-    div.textContent = code;
-    try {
-      const { root } = (markmapTransformer ||= new MarkmapTransformer()).transform(code);
-      const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
-      div.textContent = '';
-      div.appendChild(svg);
-      MarkmapView.create(svg, { autoFit: true, duration: 0 }, root);
-    } catch (e) {
-      div.textContent = 'markmap 渲染失败';
-    }
-  });
+  $$('.md-markmap', writeEl).forEach(createMarkmapIn);
 }
 
 // ---------- 正文标题折叠（仿 typora_plugin collapse_section） ----------
@@ -864,6 +878,7 @@ async function renderFile(p) {
   }
   writeEl.innerHTML = html;
   fixMedia();
+  applyImageSizes();
   applyCallouts();
   // 块级公式 / mermaid / markmap 由 fence 通道进入，这里剥掉外层的 pre>code 外壳
   $$('pre > code', writeEl).forEach((code) => {
@@ -1154,7 +1169,24 @@ function resolvedTheme() {
   return themeMode;
 }
 function applyTheme() {
-  document.documentElement.dataset.theme = resolvedTheme();
+  const userTheme = cfg && cfg.userTheme;
+  if (userTheme) {
+    // 第三方主题：移除内置 data-theme，让主题 CSS 完全接管配色
+    document.documentElement.removeAttribute('data-theme');
+    let link = $('#user-theme-link');
+    if (!link) {
+      link = document.createElement('link');
+      link.id = 'user-theme-link';
+      link.rel = 'stylesheet';
+      document.head.appendChild(link);
+    }
+    const u = `mdr://themes/${encodeURIComponent(userTheme)}`;
+    if (link.getAttribute('href') !== u) link.setAttribute('href', u);
+  } else {
+    document.documentElement.dataset.theme = resolvedTheme();
+    const link = $('#user-theme-link');
+    if (link) link.remove();
+  }
   // 切换主题后 mermaid / markmap 需要用新配色重画
   if (!writeEl.hidden && mermaidTheme && mermaidTheme !== (resolvedTheme() === 'dark' ? 'dark' : 'default')) {
     mermaidTheme = null;
@@ -1311,7 +1343,7 @@ writeEl.addEventListener('click', (e) => {
     e.stopPropagation();
     const h = anchor.closest('h1, h2, h3, h4, h5, h6');
     if (h && currentFile) {
-      navigator.clipboard.writeText(`${currentFile}#${h.id}`).then(
+      mdr.copyText(`${currentFile}#${h.id}`).then(
         () => showToast('已复制标题链接'),
         () => showToast('复制失败'),
       );
@@ -1391,7 +1423,7 @@ function addCodeCopyButtons() {
     btn.textContent = '复制';
     btn.addEventListener('click', (e) => {
       e.stopPropagation();
-      navigator.clipboard.writeText(code.textContent).then(() => {
+      mdr.copyText(code.textContent).then(() => {
         btn.textContent = '已复制';
         setTimeout(() => { btn.textContent = '复制'; }, 1200);
       }, () => showToast('复制失败'));
@@ -1686,6 +1718,14 @@ $('#outline-filter').addEventListener('input', (e) => {
   outlineSel = null;
   renderOutline();
 });
+$('#btn-copy-outline').addEventListener('click', () => {
+  if (!outlineItems.length) { showToast('本文档没有标题'); return; }
+  const lines = outlineItems.map((i) => `${'  '.repeat(Math.min(i.level - 1, 5))}- [${i.text}](#${i.id})`);
+  mdr.copyText(lines.join('\n')).then(
+    () => showToast(`已复制大纲（${outlineItems.length} 项）`),
+    () => showToast('复制失败'),
+  );
+});
 
 $('#btn-refresh-tree').addEventListener('click', () => {
   dirCache.clear();
@@ -1787,8 +1827,9 @@ mdr.on('menu:close-tab', () => {
   else mdr.closeWindow();
 });
 mdr.on('menu:toggle-search', () => toggleFindBar());
-mdr.on('menu:theme', (mode) => {
+mdr.on('menu:theme', (mode, userFile) => {
   themeMode = mode;
+  if (cfg) cfg.userTheme = userFile || null;
   applyTheme();
 });
 

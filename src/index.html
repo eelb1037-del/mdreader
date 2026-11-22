@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8">
   <meta http-equiv="Content-Security-Policy"
-        content="default-src 'self'; img-src 'self' mdr: data: https: http:; media-src 'self' mdr: data: https: http:; style-src 'self' 'unsafe-inline'; script-src 'self'; font-src 'self' data:; connect-src 'self' mdr:;">
+        content="default-src 'self'; img-src 'self' mdr: data: https: http:; media-src 'self' mdr: data: https: http:; style-src 'self' mdr: 'unsafe-inline'; script-src 'self'; font-src 'self' mdr: data:; connect-src 'self' mdr:;">
   <title>MDReader</title>
   <link rel="stylesheet" href="./dist/katex.min.css">
   <link rel="stylesheet" href="./css/base.css">
@@ -36,7 +36,10 @@
       </div>
       <div id="panel-files" class="panel active"><div id="file-tree" class="tree"></div></div>
       <div id="panel-outline" class="panel">
-        <input id="outline-filter" type="text" placeholder="过滤标题…" spellcheck="false">
+        <div id="outline-toolbar">
+          <input id="outline-filter" type="text" placeholder="过滤标题…" spellcheck="false">
+          <button id="btn-copy-outline" title="复制大纲为 Markdown">⧉</button>
+        </div>
         <div id="outline-crumb" hidden></div>
         <div id="outline" class="tree" tabindex="0"></div>
       </div>
