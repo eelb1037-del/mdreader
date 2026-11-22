@@ -30,6 +30,8 @@ let cfg = {
   bounds: null,
   treeSort: 'name', // 'name' | 'mtime'
   expandedDirs: [],
+  showNumbering: false,
+  cjkSpacing: false,
 };
 const configPath = () => path.join(app.getPath('userData'), 'config.json');
 function loadCfg() {
@@ -238,6 +240,65 @@ async function exportHTML() {
   }
 }
 
+// ---------- 导出长图 PNG ----------
+const IMAGE_MAX_HEIGHT = 16000;
+
+async function exportLongImage(autoPath) {
+  if (!win) return;
+  try {
+    // 进入捕获模式（隐藏侧栏等，内容全展开），拿到正文矩形
+    await win.webContents.executeJavaScript('window.__mdrDebug.enterImageCapture()', true);
+    const dims = await win.webContents.executeJavaScript(
+      `(function(){ const r = document.getElementById('write').getBoundingClientRect();`
+      + ` return { x: r.left, y: r.top, w: r.width, h: r.height }; })()`,
+      true,
+    );
+    const cur = win.getContentSize();
+    const capW = Math.round(dims.w + 24);
+    const capH = Math.round(Math.min(dims.h + 40, IMAGE_MAX_HEIGHT));
+    await win.setContentSize(capW, capH);
+    await new Promise((r) => setTimeout(r, 350));
+    const rect = await win.webContents.executeJavaScript(
+      `(function(){ const r = document.getElementById('write').getBoundingClientRect();`
+      + ` return { x: r.left, y: r.top, w: r.width, h: r.height }; })()`,
+      true,
+    );
+    const img = await win.webContents.capturePage({
+      x: Math.max(0, Math.round(rect.x)),
+      y: Math.max(0, Math.round(rect.y)),
+      width: Math.round(rect.w),
+      height: Math.round(Math.min(rect.h, IMAGE_MAX_HEIGHT - 10)),
+    });
+    const png = img.toPNG();
+    await win.webContents.executeJavaScript('window.__mdrDebug.exitImageCapture()', true);
+    await win.setContentSize(cur[0], cur[1]);
+
+    if (autoPath) {
+      fs.writeFileSync(autoPath, png);
+      console.log('[export-png] saved:', autoPath, Math.round(png.length / 1024) + 'KB');
+      return;
+    }
+
+    const base = cfg.lastFile ? path.basename(cfg.lastFile, path.extname(cfg.lastFile)) : '文档';
+    const dlg = await dialog.showSaveDialog(win, {
+      title: '导出长图 PNG',
+      defaultPath: path.join(cfg.lastFolder || app.getPath('documents'), `${base}.png`),
+      filters: [{ name: 'PNG 图片', extensions: ['png'] }],
+    });
+    if (!dlg.canceled && dlg.filePath) {
+      fs.writeFileSync(dlg.filePath, png);
+      shell.showItemInFolder(dlg.filePath);
+      send('open:error', dims.h > IMAGE_MAX_HEIGHT
+        ? `已导出（文档超长，仅保存前 ${IMAGE_MAX_HEIGHT}px）：${dlg.filePath}`
+        : `已导出：${dlg.filePath}`);
+    }
+  } catch (err) {
+    try { await win.webContents.executeJavaScript('window.__mdrDebug.exitImageCapture()', true); } catch {}
+    try { win.setContentSize(1200, 800); } catch {}
+    send('open:error', `导出长图失败：${String((err && err.message) || err)}`);
+  }
+}
+
 // ---------- 右键菜单 ----------
 function popupTreeMenu(x, y, info) {
   // info: { path, isDir }
@@ -389,6 +450,7 @@ function buildMenu() {
       { label: '打印…', accelerator: 'CmdOrCtrl+P', click: () => { if (win) win.webContents.print({}, () => {}); } },
       { label: '导出 PDF…', accelerator: 'Shift+CmdOrCtrl+E', click: () => exportPDF() },
       { label: '导出 HTML…', accelerator: 'Shift+CmdOrCtrl+H', click: () => exportHTML() },
+      { label: '导出长图 PNG…', accelerator: 'Shift+CmdOrCtrl+M', click: () => exportLongImage() },
       { type: 'separator' },
       { label: '关闭标签页', accelerator: 'CmdOrCtrl+W', click: () => send('menu:close-tab') },
       { role: 'close', label: '关闭窗口' },
@@ -421,6 +483,9 @@ function buildMenu() {
         { type: 'separator' },
         { label: '源代码模式', accelerator: 'CmdOrCtrl+/', click: () => send('menu:toggle-source') },
         { label: '专注模式', accelerator: 'F8', click: () => send('menu:focus-mode') },
+        { type: 'separator' },
+        { label: '标题自动编号', type: 'checkbox', checked: cfg.showNumbering === true, click: (mi) => { cfg.showNumbering = mi.checked; saveCfg(); send('menu:toggle-numbering', mi.checked); } },
+        { label: '中英文加空格', type: 'checkbox', checked: cfg.cjkSpacing === true, click: (mi) => { cfg.cjkSpacing = mi.checked; saveCfg(); send('menu:toggle-cjk-spacing', mi.checked); } },
         { type: 'separator' },
         {
           label: '侧栏面板',
@@ -603,7 +668,7 @@ function registerIpc() {
   });
   ipcMain.handle('cfg:get', () => cfg);
   ipcMain.handle('cfg:set', (e, patch) => {
-    for (const k of ['sidebar', 'sidebarWidth', 'lastFolder', 'treeSort', 'expandedDirs']) {
+    for (const k of ['sidebar', 'sidebarWidth', 'lastFolder', 'treeSort', 'expandedDirs', 'showNumbering', 'cjkSpacing']) {
       if (patch && k in patch) cfg[k] = patch[k];
     }
     saveCfg();
@@ -612,6 +677,10 @@ function registerIpc() {
   });
   ipcMain.on('renderer:ready', () => {
     if (pendingOpen) { const p = pendingOpen; pendingOpen = null; openPath(p); }
+    // 自动化测试钩子：MDR_TEST_EXPORT=<路径> 时自动导出长图
+    if (process.env.MDR_TEST_EXPORT) {
+      setTimeout(() => exportLongImage(process.env.MDR_TEST_EXPORT).catch(() => {}), 1500);
+    }
   });
 }
 

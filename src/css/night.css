@@ -150,3 +150,6 @@ html[data-theme="dark"] .hljs-regexp { color: #d95050; }
 html[data-theme="dark"] .hljs-strong { color: #DEDEDE; font-weight: bold; }
 html[data-theme="dark"] .hljs-emphasis { font-style: italic; }
 html[data-theme="dark"] pre[data-lang]::after { color: #777; }
+
+html[data-theme="dark"] #write .md-markmap { background: #2b3035; border-color: #3f4549; }
+html[data-theme="dark"] #write .callout { background: color-mix(in srgb, var(--callout-color) 12%, transparent); }

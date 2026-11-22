@@ -3,10 +3,14 @@ import MarkdownIt from 'markdown-it';
 import anchorPlugin from 'markdown-it-anchor';
 import footnotePlugin from 'markdown-it-footnote';
 import taskListsPlugin from 'markdown-it-task-lists';
+import deflistPlugin from 'markdown-it-deflist';
 import hljs from 'highlight.js/lib/common';
 import mermaid from 'mermaid';
 import katex from 'katex';
 import renderMathInElement from 'katex/contrib/auto-render';
+import 'katex/dist/contrib/mhchem.mjs'; // \ce 化学公式支持（副作用注册）
+import { Transformer as MarkmapTransformer } from 'markmap-lib';
+import { Markmap as MarkmapView } from 'markmap-view';
 
 const mdr = window.mdr;
 const $ = (sel, root = document) => root.querySelector(sel);
@@ -158,6 +162,9 @@ const md = new MarkdownIt({
     if (langName === 'mermaid') {
       return `<pre class="md-mermaid-src"><code>${md.utils.escapeHtml(code)}</code></pre>`;
     }
+    if (langName === 'markmap') {
+      return `<pre class="md-markmap-src"><code>${md.utils.escapeHtml(code)}</code></pre>`;
+    }
     const attr = langName ? ` data-lang="${md.utils.escapeHtml(langName)}"` : '';
     if (langName && hljs.getLanguage(langName)) {
       try {
@@ -226,6 +233,7 @@ function preprocessMath(src) {
 md.use(anchorPlugin, { slugify, permalink: false, level: [1, 2, 3, 4, 5, 6] });
 md.use(footnotePlugin);
 md.use(taskListsPlugin);
+md.use(deflistPlugin);
 
 // ==高亮== → <mark>（Typora 语法支持）
 md.inline.ruler.after('emphasis', 'md_mark', (state, silent) => {
@@ -339,6 +347,155 @@ async function renderMermaidAll() {
   if (seq === renderSeq) applyScrollTarget();
 }
 
+// ---------- GFM Callouts（> [!NOTE] 提示块，官方 1.8.6 语法） ----------
+const CALLOUT_TYPES = {
+  note: { label: 'Note', color: '#4183C4' },
+  info: { label: 'Info', color: '#4183C4' },
+  tip: { label: 'Tip', color: '#2e9e5b' },
+  success: { label: 'Success', color: '#2e9e5b' },
+  important: { label: 'Important', color: '#8e5bc4' },
+  warning: { label: 'Warning', color: '#d9902b' },
+  caution: { label: 'Caution', color: '#d9534f' },
+  danger: { label: 'Danger', color: '#d9534f' },
+};
+function applyCallouts() {
+  $$('blockquote', writeEl).forEach((bq) => {
+    if (bq.dataset.calloutDone) return;
+    bq.dataset.calloutDone = '1';
+    const p = bq.querySelector(':scope > p');
+    if (!p) return;
+    const m = (p.textContent || '').match(/^\[!(NOTE|TIP|IMPORTANT|WARNING|CAUTION|DANGER|INFO|SUCCESS)\]\s*/i);
+    if (!m) return;
+    const type = CALLOUT_TYPES[m[1].toLowerCase()] || CALLOUT_TYPES.note;
+    // 去掉标记文本（可能横跨节点，逐节点清理）
+    let left = m[0].length;
+    for (const node of [...p.childNodes]) {
+      if (left <= 0) break;
+      const text = node.textContent;
+      if (text.length <= left) { left -= text.length; node.remove(); }
+      else { node.textContent = text.slice(left); left = 0; }
+    }
+    if (!p.textContent.trim()) p.remove();
+    bq.classList.add('callout', `callout-${m[1].toLowerCase()}`);
+    bq.style.setProperty('--callout-color', type.color);
+    const title = document.createElement('div');
+    title.className = 'callout-title';
+    title.textContent = type.label;
+    bq.insertBefore(title, bq.firstChild);
+  });
+}
+
+// ---------- markmap 思维导图（```markmap 围栏） ----------
+let markmapTransformer = null;
+function renderMarkmaps() {
+  $$('.md-markmap-src', writeEl).forEach((pre) => {
+    const div = document.createElement('div');
+    div.className = 'md-markmap';
+    pre.replaceWith(div);
+    try {
+      const code = div.textContent = pre.querySelector('code')?.textContent || '';
+      if (!markmapTransformer) markmapTransformer = new MarkmapTransformer();
+      const { root } = markmapTransformer.transform(code);
+      const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+      div.textContent = '';
+      div.appendChild(svg);
+      MarkmapView.create(svg, { autoFit: true, duration: 0 }, root);
+      div.dataset.src = code;
+    } catch (e) {
+      div.className = 'md-markmap-error';
+      div.textContent = 'markmap 渲染失败：' + (e?.message || e);
+    }
+  });
+}
+function rebuildMarkmaps() {
+  $$('.md-markmap', writeEl).forEach((div) => {
+    const code = div.dataset.src || '';
+    div.textContent = code;
+    try {
+      const { root } = (markmapTransformer ||= new MarkmapTransformer()).transform(code);
+      const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+      div.textContent = '';
+      div.appendChild(svg);
+      MarkmapView.create(svg, { autoFit: true, duration: 0 }, root);
+    } catch (e) {
+      div.textContent = 'markmap 渲染失败';
+    }
+  });
+}
+
+// ---------- 正文标题折叠（仿 typora_plugin collapse_section） ----------
+const sectionFoldByFile = new Map(); // path -> Set(折叠的 heading id)
+function getFoldSet() {
+  if (!currentFile) return new Set();
+  if (!sectionFoldByFile.has(currentFile)) sectionFoldByFile.set(currentFile, new Set());
+  return sectionFoldByFile.get(currentFile);
+}
+function addSectionCarets() {
+  const folded = getFoldSet();
+  for (const h of $$('h1, h2, h3, h4, h5, h6', writeEl).filter((x) => x.id)) {
+    if (h.querySelector(':scope > .section-caret')) continue;
+    if (!sectionSiblings(h).length) continue;
+    const caret = document.createElement('span');
+    caret.className = 'section-caret';
+    caret.textContent = folded.has(h.id) ? '▸' : '▾';
+    caret.title = folded.has(h.id) ? '展开本节' : '折叠本节';
+    caret.addEventListener('click', (e) => { e.stopPropagation(); toggleSectionFold(h.id); });
+    h.appendChild(caret);
+    if (folded.has(h.id)) foldSection(h, true);
+  }
+}
+function sectionSiblings(h) {
+  const out = [];
+  let sib = h.nextElementSibling;
+  while (sib && !(/^H[1-6]$/.test(sib.tagName) && +sib.tagName[1] <= +h.tagName[1])) {
+    out.push(sib);
+    sib = sib.nextElementSibling;
+  }
+  return out;
+}
+function foldSection(h, fold) {
+  for (const el of sectionSiblings(h)) el.style.display = fold ? 'none' : '';
+}
+function toggleSectionFold(id) {
+  const set = getFoldSet();
+  const h = document.getElementById(id) || writeEl.querySelector(`[id="${CSS.escape(id)}"]`);
+  if (!h) return;
+  const nowFold = !set.has(id);
+  if (nowFold) set.add(id); else set.delete(id);
+  foldSection(h, nowFold);
+  const caret = h.querySelector(':scope > .section-caret');
+  if (caret) caret.textContent = nowFold ? '▸' : '▾';
+}
+function restoreSectionFolds() {
+  const folded = getFoldSet();
+  if (!folded.size) return;
+  for (const id of folded) {
+    const h = document.getElementById(id);
+    if (h) { foldSection(h, true); const c = h.querySelector(':scope > .section-caret'); if (c) c.textContent = '▸'; }
+  }
+}
+
+// ---------- 中英文自动加空格（渲染层，可开关） ----------
+function applyCjkSpacing() {
+  if (!(cfg && cfg.cjkSpacing)) return;
+  const walker = document.createTreeWalker(writeEl, NodeFilter.SHOW_TEXT, {
+    acceptNode(n) {
+      const p = n.parentElement;
+      if (p && p.closest('pre, code, .katex, .md-mermaid, script, style, .md-meta-block')) return NodeFilter.FILTER_REJECT;
+      return n.nodeValue ? NodeFilter.FILTER_ACCEPT : NodeFilter.FILTER_REJECT;
+    },
+  });
+  const RE = /([\u4e00-\u9fff\u3000-\u303f\uff01-\uff5c])([A-Za-z0-9`@$%&*<]|https?:)|([A-Za-z0-9%@&*>;])([\u4e00-\u9fff\u3000-\u303f\uff01-\uff5c])/g;
+  let n;
+  let changed = false;
+  while ((n = walker.nextNode())) {
+    const v = n.nodeValue;
+    const nv = v.replace(RE, (m, a, b, c, d) => (a !== undefined ? `${a} ${b}` : `${c} ${d}`));
+    if (nv !== v) { n.nodeValue = nv; changed = true; }
+  }
+  return changed;
+}
+
 // ---------- 大纲 / [TOC] ----------
 let outlineQuery = '';
 let outlineSel = null; // 键盘选中项（区别于滚动跟随的 active）
@@ -382,7 +539,7 @@ function buildOutline() {
     .map((h) => ({
       id: h.id,
       level: +h.tagName[1],
-      text: h.textContent.replace(/¶$/, '').trim() || '(无标题)',
+      text: h.textContent.replace(/(?:¶|▾|▸)+\s*$/, '').trim() || '(无标题)',
       el: h,
     }));
   // 层级关系 + 每节字数（words 含子级；全文总数单独算）
@@ -669,6 +826,7 @@ async function renderFile(p) {
     writeEl.hidden = sourceMode;
     sourceViewEl.hidden = !sourceMode;
     if (sourceMode) setSourceMode(true); // 刷新源码视图（着色）
+    document.body.classList.toggle('show-numbering', cfg?.showNumbering === true);
     document.title = fileName(p);
     titlebarTitleEl.textContent = fileName(p);
     titlebarTitleEl.title = p;
@@ -706,10 +864,13 @@ async function renderFile(p) {
   }
   writeEl.innerHTML = html;
   fixMedia();
-  // 块级公式 / mermaid 由 fence 通道进入，这里剥掉外层的 pre>code 外壳
+  applyCallouts();
+  // 块级公式 / mermaid / markmap 由 fence 通道进入，这里剥掉外层的 pre>code 外壳
   $$('pre > code', writeEl).forEach((code) => {
     const inner = code.firstElementChild;
-    if (inner && (inner.classList.contains('md-mermaid-src') || inner.classList.contains('katex-display'))) {
+    if (inner && (inner.classList.contains('md-mermaid-src')
+      || inner.classList.contains('md-markmap-src')
+      || inner.classList.contains('katex-display'))) {
       const pre = code.parentElement;
       const frag = document.createDocumentFragment();
       while (code.firstChild) frag.appendChild(code.firstChild);
@@ -718,7 +879,10 @@ async function renderFile(p) {
   });
   renderMath();
   addHeadingAnchors();
+  addSectionCarets();
   addCodeCopyButtons();
+  applyCjkSpacing();
+  restoreSectionFolds();
   buildOutline();
   processTocPlaceholder();
   collectFocusBlocks();
@@ -727,6 +891,7 @@ async function renderFile(p) {
   writeEl.hidden = sourceMode;
   sourceViewEl.hidden = !sourceMode;
   if (sourceMode) sourceViewEl.textContent = rawContent;
+  document.body.classList.toggle('show-numbering', cfg?.showNumbering === true);
   document.title = fileName(p);
   titlebarTitleEl.textContent = fileName(p);
   titlebarTitleEl.title = p;
@@ -740,6 +905,7 @@ async function renderFile(p) {
   updateFooter();
 
   renderMermaidAll();
+  renderMarkmaps();
   applyScrollTarget();
 
   // 图片加载后高度变化，未滚动前重新对齐
@@ -989,11 +1155,12 @@ function resolvedTheme() {
 }
 function applyTheme() {
   document.documentElement.dataset.theme = resolvedTheme();
-  // 切换主题后 mermaid 需要用新配色重画
+  // 切换主题后 mermaid / markmap 需要用新配色重画
   if (!writeEl.hidden && mermaidTheme && mermaidTheme !== (resolvedTheme() === 'dark' ? 'dark' : 'default')) {
     mermaidTheme = null;
     renderMermaidAll();
   }
+  rebuildMarkmaps();
 }
 window.matchMedia('(prefers-color-scheme: dark)').addEventListener('change', () => {
   if (themeMode === 'auto') applyTheme();
@@ -1594,6 +1761,16 @@ mdr.on('menu:panel', (t) => switchPanel(t));
 mdr.on('menu:tab-index', (i) => { const t = openTabs[i]; if (t) switchTab(t); });
 mdr.on('menu:tab-prev', () => cycleTab(-1));
 mdr.on('menu:tab-next', () => cycleTab(1));
+function setNumbering(on) {
+  if (cfg) cfg.showNumbering = on;
+  document.body.classList.toggle('show-numbering', !!on);
+}
+function setCjkSpacing(on) {
+  if (cfg) cfg.cjkSpacing = on;
+  if (currentFile) { docCache.delete(currentFile); renderFile(currentFile); }
+}
+mdr.on('menu:toggle-numbering', (on) => setNumbering(on));
+mdr.on('menu:toggle-cjk-spacing', (on) => setCjkSpacing(on));
 mdr.on('file:changed', (p) => {
   if (p !== currentFile) return;
   docCache.delete(p); // 内容变了，缓存失效
@@ -1625,6 +1802,7 @@ async function init() {
   sidebarEl.classList.toggle('collapsed', cfg.sidebar === false);
   if (cfg.sidebarWidth) sidebarEl.style.width = `${cfg.sidebarWidth}px`;
   expandedDirs = new Set(cfg.expandedDirs || []);
+  document.body.classList.toggle('show-numbering', cfg.showNumbering === true);
   const sortBtn = $('#btn-sort');
   if (cfg.treeSort === 'mtime') {
     sortBtn.title = '排序：修改时间';
@@ -1645,6 +1823,16 @@ async function init() {
   mdr.ready(); // 通知主进程：可以处理双击/命令行带来的待打开文件
 }
 init();
+
+// 导出长图：捕获模式（隐藏所有 chrome、全展开），由主进程截取 #write 矩形
+function enterImageCapture() {
+  document.body.classList.add('capture-mode');
+  contentWrap.scrollTo(0, 0);
+}
+function exitImageCapture() {
+  document.body.classList.remove('capture-mode');
+  if (currentFile) contentWrap.scrollTop = scrollMemory.get(currentFile) || 0;
+}
 
 // 导出单文件 HTML（主进程经 executeJavaScript 调用）
 async function buildExportHtml() {
@@ -1724,6 +1912,10 @@ window.__mdrDebug = {
   focus: (on) => setFocusMode(on),
   quickOpen: (q) => { toggleQuickOpen(true); if (q !== undefined) { qoInput.value = q; doQoFilter(); } },
   buildExportHtml,
+  enterImageCapture,
+  exitImageCapture,
+  setNumbering,
+  setCjkSpacing,
   cacheInfo: () => ({ size: docCache.size, keys: [...docCache.keys()].map(fileName) }),
   state: () => ({
     currentFile,

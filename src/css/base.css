@@ -795,3 +795,19 @@ html[data-theme="dark"] ::highlight(mdr-search-cur) {
   background-color: rgba(199, 140, 60, 0.85);
   color: #eee;
 }
+
+/* ---------- 导出长图捕获模式：隐藏 chrome、全展开 ---------- */
+body.capture-mode #sidebar,
+body.capture-mode #resizer,
+body.capture-mode #tabbar,
+body.capture-mode #titlebar,
+body.capture-mode #footer,
+body.capture-mode #find-bar,
+body.capture-mode #quick-open,
+body.capture-mode #toast,
+body.capture-mode #link-preview { display: none !important; }
+body.capture-mode #app,
+body.capture-mode #app-body,
+body.capture-mode #content-col,
+body.capture-mode #content-wrap { display: block; height: auto; overflow: visible; }
+body.capture-mode #content-wrap ::-webkit-scrollbar { display: none; }

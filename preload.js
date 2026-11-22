@@ -17,6 +17,8 @@ const SAFE_EVENTS = new Set([
   'menu:tab-prev',
   'menu:tab-next',
   'menu:panel',
+  'menu:toggle-numbering',
+  'menu:toggle-cjk-spacing',
   'menu:theme',
 ]);
 
