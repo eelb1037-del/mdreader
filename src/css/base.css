@@ -50,6 +50,8 @@ html, body {
   position: relative;
   z-index: 20;
 }
+/* Windows：用系统标题栏，隐藏自绘区 */
+body.win32 #titlebar { display: none; }
 #titlebar-title {
   font-size: 13px;
   font-weight: 600;

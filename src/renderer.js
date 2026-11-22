@@ -12,6 +12,8 @@ const mdr = window.mdr;
 const $ = (sel, root = document) => root.querySelector(sel);
 const $$ = (sel, root = document) => Array.from(root.querySelectorAll(sel));
 const MD_RE = /\.(md|markdown|mdown|mkd|mdx)$/i;
+// Windows 路径统一为正斜杠（与主进程 nrm 对应）
+const nrmPath = (p) => String(p || '').replace(/\\/g, '/');
 
 // ---------- DOM ----------
 const sidebarEl = $('#sidebar');
@@ -657,7 +659,7 @@ async function renderFile(p) {
     parkCurrentDoc();
     userInteracted = false;
     currentFile = p;
-    currentDir = res.dir;
+    currentDir = nrmPath(res.dir);
     rawContent = res.content;
     resetSlugs();
     clearSearch();
@@ -692,7 +694,7 @@ async function renderFile(p) {
   parkCurrentDoc();
   userInteracted = false;
   currentFile = p;
-  currentDir = res.dir;
+  currentDir = nrmPath(res.dir);
   rawContent = res.content;
   resetSlugs();
   clearSearch();
@@ -1615,6 +1617,8 @@ mdr.on('menu:theme', (mode) => {
 
 // ---------- 启动 ----------
 async function init() {
+  // Windows：隐藏自绘标题栏（用系统默认标题栏）
+  if (/Windows/i.test(navigator.userAgent)) document.body.classList.add('win32');
   cfg = await mdr.getCfg();
   themeMode = ['light', 'dark'].includes(cfg.theme) ? cfg.theme : 'auto';
   applyTheme();

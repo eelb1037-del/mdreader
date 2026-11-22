@@ -16,6 +16,10 @@ app.setAboutPanelOptions({
 });
 
 // ---------- 配置持久化 ----------
+const isMac = process.platform === 'darwin';
+// Windows 路径统一为正斜杠（fs 全兼容，渲染进程字符串处理更简单）
+const nrm = (p) => String(p || '').replace(/\\/g, '/');
+
 let cfg = {
   theme: 'auto',
   sidebar: true,
@@ -109,7 +113,8 @@ async function exportPDF() {
 }
 
 // ---------- 打开路径（统一入口：菜单/拖拽/双击/树点击） ----------
-async function openPath(p) {
+async function openPath(rawPath) {
+  const p = nrm(rawPath);
   let st;
   try { st = await fsp.stat(p); } catch {
     send('open:error', `文件不存在：${p}`);
@@ -200,7 +205,9 @@ function mdrHandler(req) {
     return serveFile(p);
   }
   if (u.hostname === 'local') {
-    const p = '/' + decodeURIComponent(u.pathname).replace(/^\/+/, '');
+    let p = '/' + decodeURIComponent(u.pathname).replace(/^\/+/, '');
+    if (/^\/[A-Za-z]:[\/\\]/.test(p)) p = p.slice(1); // Windows 盘符路径去掉 URL 加的前导斜杠
+    p = nrm(p);
     if (!path.isAbsolute(p)) return new Response('bad path', { status: 400 });
     return serveFile(p);
   }
@@ -282,8 +289,8 @@ function createWindow() {
     minHeight: 480,
     title: APP_NAME,
     show: false,
-    titleBarStyle: 'hiddenInset', // macOS 沉浸式：交通灯嵌入，标题区由前端绘制
-    trafficLightPosition: { x: 13, y: 10 },
+    // 沉浸式标题栏仅 macOS；Windows 用系统默认标题栏
+    ...(isMac ? { titleBarStyle: 'hiddenInset', trafficLightPosition: { x: 13, y: 10 } } : {}),
     backgroundColor: (cfg.theme === 'dark' || (cfg.theme !== 'light' && nativeTheme.shouldUseDarkColors))
       ? '#363B40' : '#ffffff',
     webPreferences: {
@@ -327,19 +334,41 @@ function buildMenu() {
     click: () => { cfg.theme = val; saveCfg(); send('menu:theme', val); },
   });
 
+  const helpItems = [
+    { label: '打开配置目录', click: () => shell.openPath(app.getPath('userData')) },
+    { label: '样例文档', click: () => openPath(path.join(__dirname, 'samples', 'sample.md')) },
+  ];
+
+  const appMenu = isMac ? [{
+    label: APP_NAME,
+    submenu: [
+      { role: 'about', label: '关于 MDReader' },
+      { type: 'separator' },
+      { role: 'hide', label: '隐藏 MDReader' },
+      { role: 'hideOthers', label: '隐藏其他' },
+      { role: 'unhide', label: '全部显示' },
+      { type: 'separator' },
+      { role: 'quit', label: '退出 MDReader' },
+    ],
+  }] : [{
+    label: '帮助',
+    submenu: [
+      {
+        label: '关于 MDReader',
+        click: () => dialog.showMessageBox(win, {
+          type: 'info',
+          title: '关于 MDReader',
+          message: 'MDReader v1.0.0',
+          detail: 'Typora 风格的本地 Markdown 阅读器\n完全本地运行，无网络依赖',
+        }),
+      },
+      { type: 'separator' },
+      ...helpItems,
+    ],
+  }];
+
   const template = [
-    {
-      label: APP_NAME,
-      submenu: [
-        { role: 'about', label: '关于 MDReader' },
-        { type: 'separator' },
-        { role: 'hide', label: '隐藏 MDReader' },
-        { role: 'hideOthers', label: '隐藏其他' },
-        { role: 'unhide', label: '全部显示' },
-        { type: 'separator' },
-        { role: 'quit', label: '退出 MDReader' },
-      ],
-    },
+    ...appMenu,
     {
       label: '文件',
       submenu: [
@@ -435,44 +464,47 @@ function buildMenu() {
     },
     {
       label: '窗口',
-      submenu: [
-        { role: 'minimize', label: '最小化' },
-        { role: 'zoom', label: '缩放' },
-        { type: 'separator' },
-        { role: 'front', label: '前置全部窗口' },
-      ],
+      submenu: isMac
+        ? [
+            { role: 'minimize', label: '最小化' },
+            { role: 'zoom', label: '缩放' },
+            { type: 'separator' },
+            { role: 'front', label: '前置全部窗口' },
+          ]
+        : [{ role: 'minimize', label: '最小化' }],
     },
-    {
-      label: '帮助',
-      submenu: [
-        { label: '打开配置目录', click: () => shell.openPath(app.getPath('userData')) },
-        { label: '样例文档', click: () => openPath(path.join(__dirname, 'samples', 'sample.md')) },
-      ],
-    },
+    ...(isMac
+      ? [{
+          label: '帮助',
+          submenu: helpItems,
+        }]
+      : []),
   ];
   Menu.setApplicationMenu(Menu.buildFromTemplate(template));
 }
 
 // ---------- IPC ----------
 function registerIpc() {
-  ipcMain.handle('fs:readFile', async (e, p) => {
+  ipcMain.handle('fs:readFile', async (e, raw) => {
+    const p = nrm(raw);
     try {
       const st = await fsp.stat(p);
       if (!st.isFile()) return { ok: false, err: '不是普通文件' };
       const content = await fsp.readFile(p, 'utf8');
-      return { ok: true, content, dir: path.dirname(path.resolve(p)), mtimeMs: st.mtimeMs, size: st.size };
+      return { ok: true, content, dir: nrm(path.dirname(path.resolve(p))), mtimeMs: st.mtimeMs, size: st.size };
     } catch (err) {
       return { ok: false, err: String((err && err.message) || err) };
     }
   });
 
-  ipcMain.handle('fs:listDir', async (e, p) => {
+  ipcMain.handle('fs:listDir', async (e, raw) => {
+    const p = nrm(raw);
     try {
       const dirents = await fsp.readdir(p, { withFileTypes: true });
       const out = [];
       for (const d of dirents) {
         if (d.name.startsWith('.')) continue;
-        const full = path.join(p, d.name);
+        const full = nrm(path.join(p, d.name));
         if (d.isDirectory()) out.push({ name: d.name, path: full, isDir: true, mtimeMs: 0 });
         else if (d.isFile() && isMd(d.name)) {
           let mtimeMs = 0;
@@ -490,7 +522,8 @@ function registerIpc() {
   ipcMain.on('ctx:tree', (e, x, y, info) => popupTreeMenu(x, y, info));
   ipcMain.on('ctx:content', (e, x, y, info) => popupContentMenu(x, y, info));
 
-  ipcMain.handle('fs:listAllMd', async (e, root) => {
+  ipcMain.handle('fs:listAllMd', async (e, rawRoot) => {
+    const root = nrm(rawRoot);
     const SKIP = new Set(['node_modules', '.git', 'dist-out', 'target', '.venv', '__pycache__', 'build']);
     const out = [];
     async function walk(dir, depth) {
@@ -499,7 +532,7 @@ function registerIpc() {
       try { dirents = await fsp.readdir(dir, { withFileTypes: true }); } catch { return; }
       for (const d of dirents) {
         if (d.name.startsWith('.') || SKIP.has(d.name)) continue;
-        const full = path.join(dir, d.name);
+        const full = nrm(path.join(dir, d.name));
         if (d.isDirectory()) await walk(full, depth + 1);
         else if (d.isFile() && isMd(d.name)) out.push({ name: d.name, path: full, dir: path.dirname(full) });
       }
@@ -511,7 +544,8 @@ function registerIpc() {
   ipcMain.handle('app:watchTree', (e, root) => { watchTree(root); return true; });
 
   // 跨文件搜索（全局搜索 ⇧⌘F）：在目录树根下所有 md 文件里按行匹配
-  ipcMain.handle('fs:searchFolder', async (e, root, query) => {
+  ipcMain.handle('fs:searchFolder', async (e, rawRoot, query) => {
+    const root = nrm(rawRoot);
     const needle = String(query || '').trim().toLowerCase();
     if (!needle) return { ok: true, results: [] };
     const SKIP = new Set(['node_modules', '.git', 'dist-out', 'target', '.venv', '__pycache__', 'build']);
@@ -522,7 +556,7 @@ function registerIpc() {
       try { dirents = await fsp.readdir(dir, { withFileTypes: true }); } catch { return; }
       for (const d of dirents) {
         if (d.name.startsWith('.') || SKIP.has(d.name)) continue;
-        const full = path.join(dir, d.name);
+        const full = nrm(path.join(dir, d.name));
         if (d.isDirectory()) await walk(full, depth + 1);
         else if (d.isFile() && isMd(d.name)) files.push(full);
       }

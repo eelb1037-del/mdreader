@@ -2,7 +2,9 @@
 
 以阅读为主的本地 Markdown 阅读器，界面与排版复刻 Typora 官方主题（浅色 GitHub 主题 / 深色 Night 主题）。
 
-## 安装（macOS Apple Silicon）
+## 安装
+
+### macOS Apple Silicon
 
 1. 到 [Releases](../../releases) 下载 `MDReader-vX.X.X-macOS-arm64.zip` 并解压
 2. 应用未做公证签名，首次打开前先解除 Gatekeeper 隔离（终端执行）：
@@ -11,7 +13,21 @@
    ```
 3. 拖入「应用程序」文件夹，双击任意 `.md` 即可用它打开（或右键 → 打开方式 → 全部更改设为默认）
 
-> 仅支持 Apple Silicon（arm64）。应用完全本地运行，无网络依赖、无遥测。
+### Windows 11 / 10（x64，免安装）
+
+1. 到 [Releases](../../releases) 下载 `MDReader-windows-x64-portable.zip` 并解压到任意目录
+2. 双击 `MDReader.exe` 直接运行（免安装、可放 U 盘）
+3. 首次运行可能弹出 SmartScreen 提示（应用未公证签名）：点「更多信息」→「仍要运行」
+4. 想设为 .md 默认打开方式：右键 .md 文件 → 打开方式 → 选择 MDReader → 始终
+
+1. 到 [Releases](../../releases) 下载 `MDReader-vX.X.X-macOS-arm64.zip` 并解压
+2. 应用未做公证签名，首次打开前先解除 Gatekeeper 隔离（终端执行）：
+   ```bash
+   xattr -cr MDReader.app
+   ```
+3. 拖入「应用程序」文件夹，双击任意 `.md` 即可用它打开（或右键 → 打开方式 → 全部更改设为默认）
+
+> 应用完全本地运行，无网络依赖、无遥测。GitHub Actions 在原生 Windows 构建机上打包。
 
 ## 从源码构建
 
