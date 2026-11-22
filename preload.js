@@ -1,0 +1,53 @@
+const { contextBridge, ipcRenderer, webUtils } = require('electron');
+
+const SAFE_EVENTS = new Set([
+  'open:path',
+  'open:folder',
+  'open:error',
+  'file:changed',
+  'tree:refresh',
+  'menu:toggle-sidebar',
+  'menu:toggle-search',
+  'menu:toggle-source',
+  'menu:focus-mode',
+  'menu:quick-open',
+  'menu:cross-search',
+  'menu:close-tab',
+  'menu:tab-index',
+  'menu:tab-prev',
+  'menu:tab-next',
+  'menu:panel',
+  'menu:theme',
+]);
+
+contextBridge.exposeInMainWorld('mdr', {
+  // 文件系统
+  readFile: (p) => ipcRenderer.invoke('fs:readFile', p),
+  listDir: (p) => ipcRenderer.invoke('fs:listDir', p),
+  listAllMd: (root) => ipcRenderer.invoke('fs:listAllMd', root),
+  searchFolder: (root, query) => ipcRenderer.invoke('fs:searchFolder', root, query),
+  watchTree: (p) => ipcRenderer.invoke('app:watchTree', p),
+  openPath: (p) => ipcRenderer.invoke('app:openPath', p),
+  activateTab: (p) => ipcRenderer.invoke('app:activateTab', p),
+  closeWindow: () => ipcRenderer.invoke('app:closeWindow'),
+  openFileDlg: () => ipcRenderer.invoke('dialog:openFile'),
+  openFolderDlg: () => ipcRenderer.invoke('dialog:openFolder'),
+  // 系统交互
+  openExternal: (u) => ipcRenderer.invoke('shell:openExternal', u),
+  openSystem: (p) => ipcRenderer.invoke('shell:openPath', p),
+  showTreeMenu: (x, y, info) => ipcRenderer.send('ctx:tree', x, y, info),
+  showContentMenu: (x, y, info) => ipcRenderer.send('ctx:content', x, y, info),
+  // 配置
+  getCfg: () => ipcRenderer.invoke('cfg:get'),
+  setCfg: (patch) => ipcRenderer.invoke('cfg:set', patch),
+  // 拖拽文件路径
+  pathForFile: (file) => {
+    try { return webUtils.getPathForFile(file); } catch { return null; }
+  },
+  // 主进程事件
+  on: (channel, cb) => {
+    if (!SAFE_EVENTS.has(channel)) return;
+    ipcRenderer.on(channel, (e, ...args) => cb(...args));
+  },
+  ready: () => ipcRenderer.send('renderer:ready'),
+});

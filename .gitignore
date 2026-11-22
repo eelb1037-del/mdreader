@@ -1,0 +1,10 @@
+node_modules/
+dist-out/
+src/dist/
+.DS_Store
+.verify/
+/tmp/
+# Typora 官方主题原始 CSS（仅本地参考底稿，不随仓库分发）
+packaging/typora-*-orig.css
+# 渲染预览产物
+packaging/*.svg.png

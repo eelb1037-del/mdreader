@@ -1,0 +1,313 @@
+/* github.css — 浅色主题
+   排版数值复刻 Typora 官方默认主题：
+   typora/typora-default-themes · themes/github.css
+   代码高亮配色为 Typora 使用的经典 highlight.js github 配色 */
+
+/* Open Sans 内嵌字体（同 Typora 内置版本，仅拉丁字符，中文走系统 PingFang） */
+@font-face {
+  font-family: 'Open Sans';
+  font-style: normal;
+  font-weight: normal;
+  src: url('../fonts/open-sans-400.woff') format('woff');
+  unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+2000-206F, U+2074, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD, U+0100-024F, U+0259, U+1E00-1EFF, U+2020, U+20A0-20AB, U+20AD-20CF, U+2113, U+2C60-2C7F, U+A720-A7FF;
+}
+@font-face {
+  font-family: 'Open Sans';
+  font-style: italic;
+  font-weight: normal;
+  src: url('../fonts/open-sans-400i.woff') format('woff');
+  unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+2000-206F, U+2074, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD, U+0100-024F, U+0259, U+1E00-1EFF, U+2020, U+20A0-20AB, U+20AD-20CF, U+2113, U+2C60-2C7F, U+A720-A7FF;
+}
+@font-face {
+  font-family: 'Open Sans';
+  font-style: normal;
+  font-weight: bold;
+  src: url('../fonts/open-sans-700.woff') format('woff');
+  unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+2000-206F, U+2074, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD, U+0100-024F, U+0259, U+1E00-1EFF, U+2020, U+20A0-20AB, U+20AD-20CF, U+2113, U+2C60-2C7F, U+A720-A7FF;
+}
+@font-face {
+  font-family: 'Open Sans';
+  font-style: italic;
+  font-weight: bold;
+  src: url('../fonts/open-sans-700i.woff') format('woff');
+  unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+2000-206F, U+2074, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD, U+0100-024F, U+0259, U+1E00-1EFF, U+2020, U+20A0-20AB, U+20AD-20CF, U+2113, U+2C60-2C7F, U+A720-A7FF;
+}
+
+html {
+  font-size: 16px;
+  -webkit-font-smoothing: antialiased;
+}
+
+:root {
+  --md-bg: #ffffff;
+  --md-text: rgb(51, 51, 51);
+  --md-link: #4183C4;
+  --md-h6: #777;
+  --md-heading-border: #eee;
+  --md-hr: #e7e7e7;
+  --md-quote-border: #dfe2e5;
+  --md-quote-text: #777777;
+  --md-table-border: #dfe2e5;
+  --md-table-bg: #f8f8f8;
+  --md-code-bg: #f3f4f4;
+  --md-code-border: #e7eaed;
+  --md-fence-bg: #f8f8f8;
+  --md-fence-border: #e7eaed;
+  --md-code-text: #333;
+  --md-mark-bg: #ffff00;
+}
+
+body {
+  font-family: "Open Sans", "Clear Sans", "Helvetica Neue", Helvetica, Arial, 'Segoe UI Emoji', sans-serif;
+  color: var(--md-text);
+  line-height: 1.6;
+}
+
+/* 与官方一致：860px 居中内容列，宽屏逐步放宽 */
+#write {
+  max-width: 860px;
+  margin: 0 auto;
+  padding: 30px;
+  padding-bottom: 100px;
+}
+@media only screen and (min-width: 1400px) {
+  #write { max-width: 1024px; }
+}
+@media only screen and (min-width: 1800px) {
+  #write { max-width: 1200px; }
+}
+
+#write > ul:first-child,
+#write > ol:first-child {
+  margin-top: 30px;
+}
+
+a { color: var(--md-link); }
+#write a { text-decoration: none; }
+#write a:hover { text-decoration: underline; }
+
+/* ---------- 标题 ---------- */
+h1, h2, h3, h4, h5, h6 {
+  position: relative;
+  margin-top: 1rem;
+  margin-bottom: 1rem;
+  font-weight: bold;
+  line-height: 1.4;
+}
+h1 code, h2 code, h3 code, h4 code, h5 code, h6 code,
+h1 tt, h2 tt, h3 tt, h4 tt, h5 tt, h6 tt { font-size: inherit; }
+
+h1 {
+  font-size: 2.25em;
+  line-height: 1.2;
+  border-bottom: 1px solid var(--md-heading-border);
+}
+h2 {
+  font-size: 1.75em;
+  line-height: 1.225;
+  border-bottom: 1px solid var(--md-heading-border);
+}
+h3 { font-size: 1.5em; line-height: 1.43; }
+h4 { font-size: 1.25em; }
+h5 { font-size: 1em; }
+h6 { font-size: 1em; color: var(--md-h6); }
+
+/* ---------- 段落级元素 ---------- */
+p, blockquote, ul, ol, dl, table { margin: 0.8em 0; }
+li > ol, li > ul { margin: 0; }
+
+hr {
+  height: 2px;
+  padding: 0;
+  margin: 16px 0;
+  background-color: var(--md-hr);
+  border: 0 none;
+  overflow: hidden;
+  box-sizing: content-box;
+}
+
+ul, ol { padding-left: 30px; }
+ul:first-child, ol:first-child { margin-top: 0; }
+ul:last-child, ol:last-child { margin-bottom: 0; }
+
+blockquote {
+  border-left: 4px solid var(--md-quote-border);
+  padding: 0 15px;
+  color: var(--md-quote-text);
+}
+blockquote blockquote { padding-right: 0; }
+
+/* ---------- 表格（官方：条纹 + #dfe2e5 边框） ---------- */
+table {
+  padding: 0;
+  word-break: initial;
+  border-collapse: collapse;
+  border-spacing: 0;
+  max-width: 100%;
+}
+table tr {
+  border: 1px solid var(--md-table-border);
+  margin: 0;
+  padding: 0;
+}
+table tr:nth-child(2n),
+table thead { background-color: var(--md-table-bg); }
+table th {
+  font-weight: bold;
+  border: 1px solid var(--md-table-border);
+  border-bottom: 0;
+  margin: 0;
+  padding: 6px 13px;
+}
+table td {
+  border: 1px solid var(--md-table-border);
+  margin: 0;
+  padding: 6px 13px;
+}
+table th:first-child, table td:first-child { margin-top: 0; }
+table th:last-child, table td:last-child { margin-bottom: 0; }
+table tbody tr:hover { background-color: rgba(65, 131, 196, 0.06); }
+
+/* ---------- 代码 ---------- */
+pre, code, tt, kbd {
+  font-family: SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", "Courier New", monospace;
+}
+
+code, tt {
+  border: 1px solid var(--md-code-border);
+  background-color: var(--md-code-bg);
+  border-radius: 3px;
+  padding: 2px 4px 0;
+  font-size: 0.9em;
+}
+
+pre {
+  position: relative;
+  border: 1px solid var(--md-fence-border);
+  background-color: var(--md-fence-bg);
+  border-radius: 3px;
+  margin: 15px 0;
+  padding: 10px 14px 8px;
+  font-size: 0.9em;
+  line-height: 1.45;
+  overflow: auto;
+}
+pre > code {
+  display: block;
+  border: none;
+  background: none;
+  padding: 0;
+  font-size: 1em;
+  white-space: pre;
+}
+
+/* 语言角标：悬停时显示在右下角（经典 Typora 位置） */
+pre[data-lang]::after {
+  content: attr(data-lang);
+  position: absolute;
+  bottom: 5px;
+  right: 8px;
+  font-size: 11px;
+  color: #999;
+  font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif;
+  opacity: 0;
+  transition: opacity 0.15s;
+  pointer-events: none;
+}
+pre[data-lang]:hover::after { opacity: 1; }
+
+/* 经典 GitHub 高亮配色 */
+.hljs { color: var(--md-code-text); }
+.hljs-comment, .hljs-quote { color: #998; font-style: italic; }
+.hljs-keyword, .hljs-selector-tag, .hljs-subst { color: #333; font-weight: 600; }
+.hljs-number, .hljs-literal, .hljs-variable, .hljs-template-variable, .hljs-tag .hljs-attr { color: #008080; }
+.hljs-string, .hljs-doctag { color: #d14; }
+.hljs-title, .hljs-section, .hljs-selector-id { color: #900; font-weight: 600; }
+.hljs-type, .hljs-class .hljs-title { color: #458; font-weight: 600; }
+.hljs-tag, .hljs-name, .hljs-attribute { color: #000080; font-weight: 400; }
+.hljs-regexp, .hljs-link { color: #009926; }
+.hljs-symbol, .hljs-bullet { color: #990073; }
+.hljs-built_in, .hljs-builtin-name { color: #0086B3; }
+.hljs-meta { color: #999; }
+.hljs-emphasis { font-style: italic; }
+.hljs-strong { font-weight: bold; }
+
+/* ---------- 任务列表 ---------- */
+.task-list-item { list-style-type: none; }
+.task-list-item input {
+  margin-left: -1.3em;
+  margin-top: 0.3em;
+  vertical-align: middle;
+}
+
+/* ---------- 其他内联元素 ---------- */
+img, video { max-width: 100%; }
+#write img {
+  border-radius: 3px;
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.08);
+}
+img.md-img-error { outline: 1px dashed #d9534f; padding: 4px 8px; min-width: 60px; min-height: 22px; box-shadow: none; }
+mark { background: var(--md-mark-bg); color: inherit; }
+
+/* ---------- YAML front matter（Typora pre.md-meta-block 原样式） ---------- */
+#write pre.md-meta-block {
+  padding: 1rem;
+  font-size: 85%;
+  line-height: 1.45;
+  background-color: #f7f7f7;
+  border: 0;
+  border-radius: 3px;
+  color: #777777;
+  margin-top: 0 !important;
+  font-family: SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+}
+#write pre.md-meta-block code {
+  background: none;
+  border: none;
+  padding: 0;
+  font-size: inherit;
+  white-space: pre-wrap;
+}
+kbd {
+  padding: 2px 5px;
+  font-size: 85%;
+  color: #333;
+  background-color: #f7f7f7;
+  border: 1px solid #ccc;
+  border-bottom-width: 2px;
+  border-radius: 3px;
+}
+del, s { color: #999; }
+
+/* ---------- 脚注 ---------- */
+#write .footnotes { font-size: 0.9em; color: #666; }
+#write .footnotes-list { padding-left: 24px; }
+#write .footnote-backref { text-decoration: none; }
+sup a, a.footnote-ref { text-decoration: none; }
+
+/* ---------- [TOC] ---------- */
+.md-toc { margin: 20px 0; }
+#write .md-toc-list { list-style: none; padding-left: 0; margin: 0; }
+#write .md-toc-list li { list-style: none; margin: 2px 0; }
+.md-toc-h1 { padding-left: 0; font-weight: bold; }
+.md-toc-h2 { padding-left: 18px; }
+.md-toc-h3 { padding-left: 36px; }
+.md-toc-h4 { padding-left: 54px; font-size: 0.95em; }
+.md-toc-h5 { padding-left: 72px; font-size: 0.92em; }
+.md-toc-h6 { padding-left: 90px; font-size: 0.9em; color: var(--md-h6); }
+.md-toc a { color: var(--md-link); text-decoration: none; }
+.md-toc a:hover { text-decoration: underline; }
+
+/* ---------- 数学公式 ---------- */
+.katex-display {
+  overflow-x: auto;
+  overflow-y: hidden;
+  padding: 2px 0;
+}
+
+/* ---------- Mermaid 图 ---------- */
+.md-mermaid {
+  text-align: center;
+  margin: 15px 0;
+}
+.md-mermaid svg { max-width: 100%; height: auto; }

@@ -1,0 +1,101 @@
+# MDReader 验证样例
+
+这是一篇覆盖全部渲染元素的样例文档，用于验收阅读器效果。中文正文、English mixed、行内代码 `const x = 1`、**加粗**、*斜体*、~~删除线~~、==高亮== 都应该正常显示。
+
+[toc]
+
+## 文本样式
+
+普通段落支持 GFM 换行。这一行以两个空格结尾
+所以应该在这里换行（Typora 默认宽松换行行为）。
+
+> 这是一段引用文字。Typora 的 GitHub 主题中，引用有 4px 灰色左边框、灰色文字。
+>
+> > 支持嵌套引用。
+
+链接测试：[相对路径跳转到 README](../../README.md) · [外部链接](https://github.com/typora/typora-default-themes) · [页内锚点跳转](#表格)
+
+脚注测试：这是一段带脚注的文字[^1]。
+
+[^1]: 脚注内容显示在文档底部，点击编号可跳回。
+
+## 列表
+
+1. 有序列表第一项
+2. 有序列表第二项
+   - 嵌套无序项
+   - 另一个嵌套项
+3. 有序列表第三项
+
+任务列表：
+
+- [x] 已完成：安装依赖
+- [x] 已完成：编写渲染管线
+- [ ] 待办：打包 .app
+- [ ] 待办：双击关联 .md
+
+## 表格
+
+| 函数 | 时间复杂度 | 说明 |
+| :--- | :---: | :--- |
+| FlashAttention | O(n·d) | IO-aware 精确注意力 |
+| 标准注意力 | O(n²·d) | 内存爆炸的朴素实现 |
+| FlashDecoding | O(n·d) | 解码阶段并行优化 |
+
+## 代码块
+
+```js
+// highlight.js 高亮 + 悬停显示语言角标
+export function softmax(logits, temperature = 1.0) {
+  const scaled = logits.map((x) => x / temperature);
+  const max = Math.max(...scaled);
+  const exps = scaled.map((x) => Math.exp(x - max));
+  const sum = exps.reduce((a, b) => a + b, 0);
+  return exps.map((x) => x / sum);
+}
+```
+
+```python
+# 中文注释：KV Cache 复用
+def kv_cache_forward(model, tokens, past_kv=None):
+    outputs = model(tokens, past_key_values=past_kv)
+    return outputs.logits, outputs.past_key_values
+```
+
+```
+无语言标注的代码块，不做高亮，只保留等宽字体与底色。
+```
+
+行内代码对比：`GET /api/v1/status` 与 `~/.zshrc`。
+
+## 数学公式
+
+行内公式：质能方程 $E = mc^2$，以及 $\nabla \cdot \mathbf{E} = \rho/\varepsilon_0$。
+
+块级公式（attention 的 softmax）：
+
+$$
+\mathrm{Attention}(Q, K, V) = \mathrm{softmax}\!\left(\frac{QK^{\mathsf T}}{\sqrt{d_k}}\right)V
+$$
+
+## Mermaid 图
+
+```mermaid
+flowchart LR
+    a["用户打开 .md 文件"] --> b["主进程读取文件"]
+    b --> c["markdown-it 渲染"]
+    c --> d["高亮 / 公式 / 图表"]
+    d --> e["内容列显示"]
+```
+
+## 图片
+
+相对路径图片（引用工作区根目录的文件）：
+
+![示例图片](../../qwen21-panda.png)
+
+## 换行与分隔线
+
+---
+
+上面是一条水平分割线。这份样例到此结束 —— 如果你看到了正确的标题层级、表格条纹、代码底色和居中的图表，说明渲染管线工作正常。

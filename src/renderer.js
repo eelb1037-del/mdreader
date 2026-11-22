@@ -1,0 +1,1741 @@
+// renderer.js — MDReader 渲染管线与界面交互
+import MarkdownIt from 'markdown-it';
+import anchorPlugin from 'markdown-it-anchor';
+import footnotePlugin from 'markdown-it-footnote';
+import taskListsPlugin from 'markdown-it-task-lists';
+import hljs from 'highlight.js/lib/common';
+import mermaid from 'mermaid';
+import katex from 'katex';
+import renderMathInElement from 'katex/contrib/auto-render';
+
+const mdr = window.mdr;
+const $ = (sel, root = document) => root.querySelector(sel);
+const $$ = (sel, root = document) => Array.from(root.querySelectorAll(sel));
+const MD_RE = /\.(md|markdown|mdown|mkd|mdx)$/i;
+
+// ---------- DOM ----------
+const sidebarEl = $('#sidebar');
+const treeEl = $('#file-tree');
+const outlineEl = $('#outline');
+const treeRootNameEl = $('#tree-root-name');
+const contentWrap = $('#content-wrap');
+const writeEl = $('#write');
+const welcomeEl = $('#welcome');
+const findBarEl = $('#find-bar');
+const findInput = $('#find-input');
+const findCountEl = $('#find-count');
+const toastEl = $('#toast');
+const resizerEl = $('#resizer');
+const sourceViewEl = $('#source-view');
+const footerEl = $('#footer');
+const footerWordsEl = $('#footer-words');
+const footerProgressEl = $('#footer-progress');
+const qoEl = $('#quick-open');
+const qoInput = $('#qo-input');
+const qoResults = $('#qo-results');
+const tabbarEl = $('#tabbar');
+const titlebarTitleEl = $('#titlebar-title');
+const linkPreviewEl = $('#link-preview');
+
+// ---------- 状态 ----------
+let cfg = null;
+let currentFile = null;
+let currentDir = null;
+let treeRoot = null;
+let expandedDirs = new Set();
+const dirCache = new Map();
+let themeMode = 'auto';
+let mermaidTheme = null;
+let pendingAnchor = null;
+let outlineItems = [];
+let userInteracted = false;
+let toastTimer = null;
+let renderSeq = 0;
+const scrollMemory = new Map();
+let sourceMode = false;
+let focusMode = false;
+let rawContent = null;
+let focusBlocks = [];
+let qoEntries = [];
+let qoFiltered = [];
+let qoActive = 0;
+let openTabs = [];
+// 已渲染文档 LRU 缓存：切换标签零重绘（含 Mermaid/KaTeX 产物）
+const docCache = new Map(); // path -> { container: HTMLDivElement|null, mtimeMs }
+const DOC_CACHE_MAX = 6;
+
+function parkCurrentDoc() {
+  if (!currentFile) return;
+  let entry = docCache.get(currentFile);
+  if (!entry) { entry = { container: null, mtimeMs: 0 }; docCache.set(currentFile, entry); }
+  if (!entry.container) entry.container = document.createElement('div');
+  while (writeEl.firstChild) entry.container.appendChild(writeEl.firstChild);
+  docCache.delete(currentFile); // LRU bump
+  docCache.set(currentFile, entry);
+  evictDocCache();
+}
+function evictDocCache() {
+  while (docCache.size > DOC_CACHE_MAX) {
+    const oldest = docCache.keys().next().value;
+    const e = docCache.get(oldest);
+    if (e && e.container) e.container.replaceChildren(); // 释放内存
+    docCache.delete(oldest);
+  }
+}
+
+// ---------- YAML front matter ----------
+function extractFrontMatter(src) {
+  if (!/^---\r?\n/.test(src)) return { meta: null, body: src };
+  const rest = src.slice(src.match(/^---\r?\n/)[0].length);
+  const end = rest.search(/^(---|\.\.\.)\r?\n?/m);
+  if (end === -1) return { meta: null, body: src };
+  const meta = rest.slice(0, end);
+  const after = rest.slice(end).replace(/^(---|\.\.\.)\r?\n?/, '');
+  return { meta, body: after.replace(/^\r?\n+/, '') };
+}
+
+// slug 去重（每次渲染重置；保留中文原文，只去掉对 id 有害的字符）
+let slugUsed = new Map();
+function resetSlugs() { slugUsed = new Map(); }
+function slugify(s) {
+  let base = String(s)
+    .trim()
+    .toLowerCase()
+    .replace(/\s+/g, '-')
+    .replace(/["'`/\\?%*:|<>.(){}\[\]$#@!&+=,;~^]/g, '')
+    .replace(/-+/g, '-')
+    .replace(/^-|-$/g, '') || 'section';
+  let id = base;
+  let i = 1;
+  while (slugUsed.has(id)) { id = `${base}-${i}`; i++; }
+  slugUsed.set(id, true);
+  return id;
+}
+
+// ---------- 路径工具 ----------
+function dirOf(p) {
+  const i = p.lastIndexOf('/');
+  return i <= 0 ? '/' : p.slice(0, i);
+}
+function fileName(p) {
+  const i = p.lastIndexOf('/');
+  return i === -1 ? p : p.slice(i + 1);
+}
+function pathJoin(base, rel) {
+  const isAbs = rel.startsWith('/');
+  const parts = (isAbs ? rel : `${base}/${rel}`).split('/');
+  const out = [];
+  for (const seg of parts) {
+    if (!seg || seg === '.') continue;
+    if (seg === '..') out.pop();
+    else out.push(seg);
+  }
+  return '/' + out.join('/');
+}
+function decodePart(s) {
+  try { return decodeURIComponent(s); } catch { return s; }
+}
+function mdrUrlFor(abs) {
+  return 'mdr://local/' + encodeURIComponent(abs);
+}
+
+// ---------- MarkdownIt ----------
+const md = new MarkdownIt({
+  html: true,
+  linkify: true,
+  breaks: true,
+  typographer: false,
+  highlight(code, lang) {
+    const langName = (lang || '').trim().split(/\s+/)[0];
+    if (langName === '!mathblock') {
+      // 块级公式（由 preprocessMath 转入），直接用 KaTeX 渲染
+      try {
+        return katex.renderToString(code, { displayMode: true, throwOnError: false });
+      } catch {}
+    }
+    if (langName === 'mermaid') {
+      return `<pre class="md-mermaid-src"><code>${md.utils.escapeHtml(code)}</code></pre>`;
+    }
+    const attr = langName ? ` data-lang="${md.utils.escapeHtml(langName)}"` : '';
+    if (langName && hljs.getLanguage(langName)) {
+      try {
+        return `<pre${attr}><code class="hljs language-${md.utils.escapeHtml(langName)}">`
+          + hljs.highlight(code, { language: langName, ignoreIllegals: true }).value
+          + '</code></pre>';
+      } catch {}
+    }
+    return `<pre${attr}><code class="hljs">${md.utils.escapeHtml(code)}</code></pre>`;
+  },
+});
+
+// 把块级 $$...$$ 公式转换为内部 fence '!mathblock'：
+// breaks:true 会把段落内换行变成 <br>，导致 KaTeX auto-render 无法跨文本节点匹配 $$，
+// 所以在渲染前先做这一步（跳过代码围栏内的内容）。
+function preprocessMath(src) {
+  const lines = src.split('\n');
+  const out = [];
+  let inFence = false;
+  let mathBuf = null;
+  const FENCE_RE = /^\s*(`{3,}|~{3,})/;
+  for (const line of lines) {
+    if (mathBuf === null) {
+      if (!inFence && FENCE_RE.test(line)) {
+        inFence = true;
+        out.push(line);
+        continue;
+      }
+      if (inFence) {
+        if (FENCE_RE.test(line)) inFence = false;
+        out.push(line);
+        continue;
+      }
+      // 独占一行的 $$ → 开始/结束块级公式收集
+      if (line.trim() === '$$') {
+        mathBuf = [];
+        continue;
+      }
+      // 单行 $$...$$
+      const single = line.match(/^\s*\$\$(.+)\$\$\s*$/);
+      if (single && single[1].trim()) {
+        out.push('```!mathblock');
+        out.push(single[1]);
+        out.push('```');
+        continue;
+      }
+      out.push(line);
+    } else {
+      if (line.trim() === '$$') {
+        out.push('```!mathblock');
+        out.push(mathBuf.join('\n'));
+        out.push('```');
+        mathBuf = null;
+        continue;
+      }
+      mathBuf.push(line);
+    }
+  }
+  // 未闭合的 $$：原样输出剩余内容
+  if (mathBuf !== null) {
+    out.push('$$');
+    out.push(...mathBuf);
+  }
+  return out.join('\n');
+}
+md.use(anchorPlugin, { slugify, permalink: false, level: [1, 2, 3, 4, 5, 6] });
+md.use(footnotePlugin);
+md.use(taskListsPlugin);
+
+// ==高亮== → <mark>（Typora 语法支持）
+md.inline.ruler.after('emphasis', 'md_mark', (state, silent) => {
+  const src = state.src;
+  const pos = state.pos;
+  if (src.charCodeAt(pos) !== 0x3d || src.charCodeAt(pos + 1) !== 0x3d) return false;
+  const end = src.indexOf('==', pos + 2);
+  if (end === -1 || end === pos + 2) return false;
+  if (src.charCodeAt(pos + 2) === 0x20 || src.charCodeAt(end - 1) === 0x20) return false;
+  if (!silent) {
+    const open = state.push('mark_open', 'mark', 1);
+    open.markup = '==';
+    const text = state.push('text', '', 0);
+    text.content = src.slice(pos + 2, end);
+    const close = state.push('mark_close', 'mark', -1);
+    close.markup = '==';
+  }
+  state.pos = end + 2;
+  return true;
+});
+
+// 去掉 md 内嵌 HTML 中的危险内容（保留 <br>、<details> 等无害标签）
+function sanitizeHtml(html) {
+  const t = document.createElement('template');
+  t.innerHTML = html;
+  $$('script, iframe, frame, frameset, object, embed, link, meta, base, form, input[type=hidden]', t.content)
+    .forEach((el) => el.remove());
+  $$('*', t.content).forEach((el) => {
+    for (const attr of [...el.attributes]) {
+      const n = attr.name.toLowerCase();
+      if (n.startsWith('on')) el.removeAttribute(attr.name);
+      else if ((n === 'src' || n === 'href' || n === 'xlink:href' || n === 'srcset')
+        && /^\s*javascript:/i.test(attr.value)) el.removeAttribute(attr.name);
+    }
+  });
+  return t.innerHTML;
+}
+
+// 本地图片/媒体路径 → mdr://local/
+function fixMedia() {
+  $$('img, video, audio, source', writeEl).forEach((el) => {
+    const raw = el.getAttribute('src');
+    if (!raw || /^(https?|data|mdr|blob):/i.test(raw)) return;
+    let p = raw;
+    if (/^file:\/\//i.test(raw)) p = decodePart(raw.replace(/^file:\/\//i, ''));
+    else if (!raw.startsWith('/')) p = pathJoin(currentDir, decodePart(raw));
+    el.setAttribute('src', mdrUrlFor(p));
+  });
+  $$('img', writeEl).forEach((img) => {
+    img.addEventListener('error', () => img.classList.add('md-img-error'), { once: true });
+  });
+}
+
+// ---------- 数学公式 ----------
+function renderMath() {
+  try {
+    renderMathInElement(writeEl, {
+      delimiters: [
+        { left: '$$', right: '$$', display: true },
+        { left: '\\[', right: '\\]', display: true },
+        { left: '$', right: '$', display: false },
+        { left: '\\(', right: '\\)', display: false },
+      ],
+      ignoredTags: ['script', 'noscript', 'style', 'textarea', 'pre', 'code', 'option'],
+      ignoredClasses: ['md-mermaid', 'hljs', 'md-toc', 'katex'],
+      throwOnError: false,
+    });
+  } catch (e) {
+    console.warn('katex:', e);
+  }
+}
+
+// ---------- Mermaid ----------
+async function renderMermaidAll() {
+  const seq = renderSeq;
+  $$('.md-mermaid-src', writeEl).forEach((pre) => {
+    const div = document.createElement('div');
+    div.className = 'md-mermaid';
+    div.textContent = (pre.querySelector('code') || {}).textContent || '';
+    pre.replaceWith(div);
+  });
+  const divs = $$('.md-mermaid', writeEl);
+  if (!divs.length) return;
+  const theme = resolvedTheme() === 'dark' ? 'dark' : 'default';
+  if (mermaidTheme !== theme) {
+    try {
+      mermaid.initialize({
+        startOnLoad: false,
+        theme,
+        securityLevel: 'strict',
+        flowchart: { curve: 'basis' },
+        fontFamily: 'Helvetica Neue, PingFang SC, sans-serif',
+      });
+      mermaidTheme = theme;
+    } catch (e) {
+      console.warn('mermaid init:', e);
+      return;
+    }
+  }
+  divs.forEach((d) => {
+    if (!d.dataset.src) d.dataset.src = d.textContent;
+    else d.textContent = d.dataset.src;
+    d.removeAttribute('data-processed');
+  });
+  try {
+    await mermaid.run({ nodes: divs, suppressErrors: true });
+  } catch (e) {
+    console.warn('mermaid:', e);
+  }
+  // 图表渲染会改变高度，重新对齐滚动位置
+  if (seq === renderSeq) applyScrollTarget();
+}
+
+// ---------- 大纲 / [TOC] ----------
+let outlineQuery = '';
+let outlineSel = null; // 键盘选中项（区别于滚动跟随的 active）
+let visibleOutlineIds = []; // 当前可见的项（受折叠/过滤影响），供键盘导航
+const outlineCollapsedByFile = new Map(); // path -> Set(折叠的 heading id)，会话级
+const crumbEl = $('#outline-crumb');
+
+function getCollapsedSet() {
+  if (!currentFile) return new Set();
+  if (!outlineCollapsedByFile.has(currentFile)) outlineCollapsedByFile.set(currentFile, new Set());
+  return outlineCollapsedByFile.get(currentFile);
+}
+
+// 章节字数：统计 startEl 之后、endEl 之前（不含图表/公式/meta 块）
+function countSectionWords(startEl, endEl) {
+  let cjk = 0;
+  let words = 0;
+  const follows = (a, b) => !!(a.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING);
+  const walker = document.createTreeWalker(writeEl, NodeFilter.SHOW_TEXT, {
+    acceptNode(n) {
+      const p = n.parentElement;
+      if (p && p.closest('.md-mermaid, .katex, pre.md-meta-block')) return NodeFilter.FILTER_REJECT;
+      return n.nodeValue.trim() ? NodeFilter.FILTER_ACCEPT : NodeFilter.FILTER_REJECT;
+    },
+  });
+  let n;
+  while ((n = walker.nextNode())) {
+    if (!follows(startEl, n)) continue; // 标题之前（含标题自身文本）
+    if (endEl && follows(endEl, n)) break; // 下一同级/更高级标题之后 → 出界
+    const s = n.nodeValue;
+    cjk += (s.match(/[\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]/g) || []).length;
+    words += (s.match(/[A-Za-z0-9_'-]+/g) || []).length;
+  }
+  return cjk + words;
+}
+const fmtCount = (n) => (n >= 1000 ? `${(n / 1000).toFixed(1).replace(/\.0$/, '')}k` : String(n));
+
+function buildOutline() {
+  outlineItems = $$('h1, h2, h3, h4, h5, h6', writeEl)
+    .filter((h) => h.id)
+    .map((h) => ({
+      id: h.id,
+      level: +h.tagName[1],
+      text: h.textContent.replace(/¶$/, '').trim() || '(无标题)',
+      el: h,
+    }));
+  // 层级关系 + 每节字数（words 含子级；全文总数单独算）
+  for (let i = 0; i < outlineItems.length; i++) {
+    const it = outlineItems[i];
+    const next = outlineItems[i + 1];
+    it.hasChildren = !!(next && next.level > it.level);
+    const endEl = (outlineItems.slice(i + 1).find((x) => x.level <= it.level) || {}).el || null;
+    it.words = countSectionWords(it.el, endEl);
+  }
+  outlineTotal = countSectionWords(writeEl.firstChild || writeEl, null);
+  renderOutline();
+}
+let outlineTotal = 0;
+
+function renderOutline() {
+  outlineEl.innerHTML = '';
+  if (!outlineItems.length) {
+    outlineEl.innerHTML = '<div class="empty-hint">（本文档没有标题）</div>';
+    visibleOutlineIds = [];
+    return;
+  }
+  const q = outlineQuery.trim().toLowerCase();
+  const collapsed = getCollapsedSet();
+  const list = q
+    ? outlineItems.filter((i) => i.text.toLowerCase().includes(q))
+    : outlineItems;
+  if (!list.length) {
+    outlineEl.innerHTML = '<div class="empty-hint">（无匹配标题）</div>';
+    visibleOutlineIds = [];
+    return;
+  }
+  // 非过滤模式：按折叠状态裁剪层级
+  const visible = [];
+  if (!q) {
+    let hideAboveLevel = 0;
+    for (const it of outlineItems) {
+      if (hideAboveLevel && it.level > hideAboveLevel) continue;
+      hideAboveLevel = 0;
+      visible.push(it);
+      if (it.hasChildren && collapsed.has(it.id)) hideAboveLevel = it.level;
+    }
+  } else visible.push(...list);
+  visibleOutlineIds = visible.map((i) => i.id);
+
+  const frag = document.createDocumentFragment();
+  for (const it of visible) {
+    const row = document.createElement('div');
+    row.className = `outline-item lv${it.level}`;
+    row.dataset.id = it.id;
+
+    const caret = document.createElement('span');
+    caret.className = 'o-caret';
+    if (it.hasChildren) {
+      caret.textContent = collapsed.has(it.id) ? '▸' : '▾';
+      caret.classList.add('clickable');
+      caret.title = collapsed.has(it.id) ? '展开子级' : '折叠子级';
+      caret.addEventListener('click', (e) => {
+        e.stopPropagation();
+        toggleOutlineCollapse(it.id);
+      });
+    } else caret.innerHTML = '&nbsp;';
+
+    const text = document.createElement('span');
+    text.className = 'o-text';
+    text.textContent = it.text;
+    row.title = it.hasChildren
+      ? `${it.text}（含子级约 ${fmtCount(it.words)} 字）`
+      : `${it.text}（约 ${fmtCount(it.words)} 字）`;
+
+    const count = document.createElement('span');
+    count.className = 'o-count';
+    count.textContent = fmtCount(it.words);
+
+    row.appendChild(caret);
+    row.appendChild(text);
+    row.appendChild(count);
+    row.addEventListener('click', () => {
+      outlineSel = it.id;
+      markOutlineSelection();
+      scrollToHeading(it.id, true);
+    });
+    frag.appendChild(row);
+  }
+  outlineEl.appendChild(frag);
+  markOutlineSelection();
+  updateOutlineActive();
+}
+
+function toggleOutlineCollapse(id) {
+  const set = getCollapsedSet();
+  if (set.has(id)) set.delete(id);
+  else set.add(id);
+  renderOutline();
+}
+
+function markOutlineSelection() {
+  $$('#outline .outline-item').forEach((r) => r.classList.toggle('selected', r.dataset.id === outlineSel));
+  const row = outlineEl.querySelector(`.outline-item[data-id="${CSS.escape(outlineSel || '')}"]`);
+  if (row) row.scrollIntoView({ block: 'nearest' });
+}
+
+// 当前章节祖先链（面包屑 + 自动展开用）
+function outlineChainTo(idx) {
+  const chain = [];
+  let level = outlineItems[idx]?.level || 0;
+  for (let i = idx; i >= 0 && level > 0; i--) {
+    if (outlineItems[i].level < level) {
+      chain.unshift(outlineItems[i]);
+      level = outlineItems[i].level;
+    }
+  }
+  return chain;
+}
+
+function updateCrumb(activeId) {
+  if (!outlineItems.length || !activeId) { crumbEl.hidden = true; crumbEl.innerHTML = ''; return; }
+  const idx = outlineItems.findIndex((i) => i.id === activeId);
+  if (idx === -1) { crumbEl.hidden = true; return; }
+  const chain = [...outlineChainTo(idx), outlineItems[idx]];
+  crumbEl.innerHTML = '';
+  crumbEl.hidden = false;
+  crumbEl.title = `全文约 ${fmtCount(outlineTotal)} 字`;
+  chain.forEach((it, i) => {
+    if (i > 0) {
+      const sep = document.createElement('span');
+      sep.className = 'crumb-sep';
+      sep.textContent = '›';
+      crumbEl.appendChild(sep);
+    }
+    const seg = document.createElement('span');
+    const isLast = i === chain.length - 1;
+    seg.className = isLast ? 'crumb-cur' : 'crumb-seg';
+    seg.textContent = it.text;
+    seg.title = it.text;
+    if (!isLast) seg.addEventListener('click', () => scrollToHeading(it.id, true));
+    crumbEl.appendChild(seg);
+  });
+}
+
+function processTocPlaceholder() {
+  $$('p', writeEl).forEach((p) => {
+    if (p.textContent.trim().toLowerCase() !== '[toc]') return;
+    const div = document.createElement('div');
+    div.className = 'md-toc';
+    const ul = document.createElement('ul');
+    ul.className = 'md-toc-list';
+    for (const it of outlineItems) {
+      const li = document.createElement('li');
+      li.className = `md-toc-h${it.level}`;
+      const a = document.createElement('a');
+      a.href = `#${it.id}`;
+      a.textContent = it.text;
+      li.appendChild(a);
+      ul.appendChild(li);
+    }
+    div.appendChild(ul);
+    p.replaceWith(div);
+  });
+}
+
+function scrollToHeading(id, smooth) {
+  const el = document.getElementById(id) || writeEl.querySelector(`[id="${CSS.escape(id)}"]`);
+  if (!el) return false;
+  const y = el.getBoundingClientRect().top
+    - contentWrap.getBoundingClientRect().top
+    + contentWrap.scrollTop - 20;
+  contentWrap.scrollTo({ top: Math.max(0, y), behavior: smooth ? 'smooth' : 'auto' });
+  updateOutlineActive();
+  return true;
+}
+
+let spyTick = false;
+contentWrap.addEventListener('scroll', () => {
+  if (currentFile) scrollMemory.set(currentFile, contentWrap.scrollTop);
+  if (spyTick) return;
+  spyTick = true;
+  requestAnimationFrame(() => {
+    spyTick = false;
+    updateOutlineActive();
+    updateFooterProgress();
+    updateFocusBlock();
+  });
+});
+
+function updateOutlineActive() {
+  if (!outlineItems.length) { updateCrumb(null); return; }
+  let active = null;
+  let activeIdx = -1;
+  for (let i = 0; i < outlineItems.length; i++) {
+    if (outlineItems[i].el.getBoundingClientRect().top <= 90) { active = outlineItems[i].id; activeIdx = i; }
+    else break;
+  }
+  // 自动展开当前章节的祖先链（不碰用户在别处的手动折叠）
+  if (active && !outlineQuery.trim()) {
+    const chain = outlineChainTo(activeIdx);
+    const collapsed = getCollapsedSet();
+    let changed = false;
+    for (const anc of chain) {
+      if (collapsed.has(anc.id)) { collapsed.delete(anc.id); changed = true; }
+    }
+    if (changed) renderOutline(); // 重渲染后下方重新查询行
+  }
+  $$('#outline .outline-item.active').forEach((x) => x.classList.remove('active'));
+  updateCrumb(active);
+  if (!active) return;
+  const row = outlineEl.querySelector(`.outline-item[data-id="${CSS.escape(active)}"]`);
+  if (row) {
+    row.classList.add('active');
+    // 保证活动行在侧栏可视范围内
+    const r = row.getBoundingClientRect();
+    const box = outlineEl.getBoundingClientRect();
+    if (r.top < box.top || r.bottom > box.bottom) {
+      outlineEl.scrollTop += r.top - box.top - box.height / 3;
+    }
+  }
+}
+
+// ---------- 大纲键盘导航（↑↓ 移动 / ↩ 跳转 / ⇥ 展开 / ⇤ 折叠 / 空格 切换） ----------
+outlineEl.addEventListener('keydown', (e) => {
+  const keys = ['ArrowDown', 'ArrowUp', 'ArrowRight', 'ArrowLeft', 'Enter', ' '];
+  if (!keys.includes(e.key)) return;
+  e.preventDefault();
+  if (!visibleOutlineIds.length) return;
+  if (outlineSel === null || !visibleOutlineIds.includes(outlineSel)) {
+    outlineSel = visibleOutlineIds[0];
+    markOutlineSelection();
+    return;
+  }
+  const i = visibleOutlineIds.indexOf(outlineSel);
+  const item = outlineItems.find((x) => x.id === outlineSel);
+  if (e.key === 'ArrowDown') outlineSel = visibleOutlineIds[Math.min(visibleOutlineIds.length - 1, i + 1)];
+  else if (e.key === 'ArrowUp') outlineSel = visibleOutlineIds[Math.max(0, i - 1)];
+  else if (e.key === 'Enter') { scrollToHeading(outlineSel, true); return; }
+  else if (e.key === 'ArrowRight' || e.key === 'ArrowLeft' || e.key === ' ') {
+    const collapsed = getCollapsedSet();
+    const isCollapsed = collapsed.has(outlineSel);
+    const want = e.key === 'ArrowRight' ? false : e.key === 'ArrowLeft' ? true : !isCollapsed;
+    if (item && item.hasChildren && want !== isCollapsed) {
+      if (want) collapsed.add(outlineSel); else collapsed.delete(outlineSel);
+      renderOutline();
+      markOutlineSelection();
+      return;
+    }
+    if (e.key === 'ArrowRight') scrollToHeading(outlineSel, true); // 无子级时 → 键跳转
+    return;
+  }
+  markOutlineSelection();
+});
+
+// ---------- 渲染主流程 ----------
+function applyScrollTarget() {
+  if (pendingAnchor) {
+    if (scrollToHeading(pendingAnchor, false)) { pendingAnchor = null; return; }
+  }
+  if (!userInteracted && currentFile) {
+    contentWrap.scrollTop = scrollMemory.get(currentFile) || 0;
+  }
+}
+
+async function renderFile(p) {
+  const res = await mdr.readFile(p);
+  if (!res.ok) {
+    // 优雅降级：文件被删/不可读时提示并自动关掉对应标签
+    showToast(`文件无法读取或已删除：${fileName(p)}`);
+    if (openTabs.includes(p)) closeTab(p);
+    return;
+  }
+  const seq = ++renderSeq;
+
+  // ---------- 缓存命中：零重绘直接挂回 ----------
+  const cached = docCache.get(p);
+  if (cached && cached.container && cached.mtimeMs === res.mtimeMs) {
+    parkCurrentDoc();
+    userInteracted = false;
+    currentFile = p;
+    currentDir = res.dir;
+    rawContent = res.content;
+    resetSlugs();
+    clearSearch();
+    while (cached.container.firstChild) writeEl.appendChild(cached.container.firstChild);
+
+    welcomeEl.classList.remove('show');
+    writeEl.hidden = sourceMode;
+    sourceViewEl.hidden = !sourceMode;
+    if (sourceMode) setSourceMode(true); // 刷新源码视图（着色）
+    document.title = fileName(p);
+    titlebarTitleEl.textContent = fileName(p);
+    titlebarTitleEl.title = p;
+    buildOutline();
+    collectFocusBlocks();
+    updateFooter();
+    if (!findBarEl.hidden) doSearch(findInput.value);
+    if (pendingSearch) {
+      toggleFindBar(true);
+      doSearch(pendingSearch);
+      pendingSearch = null;
+    }
+    if (pendingAnchor) { scrollToHeading(pendingAnchor, false); pendingAnchor = null; }
+    else contentWrap.scrollTop = scrollMemory.get(p) || 0;
+    ensureVisibleInTree(p);
+    syncTreeActive(p);
+    if (!openTabs.includes(p)) openTabs.push(p);
+    updateTabBar();
+    return;
+  }
+
+  // ---------- 常规渲染 ----------
+  parkCurrentDoc();
+  userInteracted = false;
+  currentFile = p;
+  currentDir = res.dir;
+  rawContent = res.content;
+  resetSlugs();
+  clearSearch();
+
+  const { meta, body } = extractFrontMatter(res.content);
+  let html = sanitizeHtml(md.render(preprocessMath(body)));
+  if (meta) {
+    html = `<pre class="md-meta-block"><code>${md.utils.escapeHtml(meta)}</code></pre>` + html;
+  }
+  writeEl.innerHTML = html;
+  fixMedia();
+  // 块级公式 / mermaid 由 fence 通道进入，这里剥掉外层的 pre>code 外壳
+  $$('pre > code', writeEl).forEach((code) => {
+    const inner = code.firstElementChild;
+    if (inner && (inner.classList.contains('md-mermaid-src') || inner.classList.contains('katex-display'))) {
+      const pre = code.parentElement;
+      const frag = document.createDocumentFragment();
+      while (code.firstChild) frag.appendChild(code.firstChild);
+      pre.replaceWith(frag);
+    }
+  });
+  renderMath();
+  addHeadingAnchors();
+  addCodeCopyButtons();
+  buildOutline();
+  processTocPlaceholder();
+  collectFocusBlocks();
+
+  welcomeEl.classList.remove('show');
+  writeEl.hidden = sourceMode;
+  sourceViewEl.hidden = !sourceMode;
+  if (sourceMode) sourceViewEl.textContent = rawContent;
+  document.title = fileName(p);
+  titlebarTitleEl.textContent = fileName(p);
+  titlebarTitleEl.title = p;
+  if (!findBarEl.hidden) doSearch(findInput.value);
+  // 跨文件搜索点进来时，自动用关键词打开页内搜索
+  if (pendingSearch) {
+    toggleFindBar(true);
+    doSearch(pendingSearch);
+    pendingSearch = null;
+  }
+  updateFooter();
+
+  renderMermaidAll();
+  applyScrollTarget();
+
+  // 图片加载后高度变化，未滚动前重新对齐
+  $$('img', writeEl).forEach((img) => {
+    if (!img.complete) {
+      img.addEventListener('load', () => { if (seq === renderSeq) applyScrollTarget(); }, { once: true });
+    }
+  });
+
+  ensureVisibleInTree(p);
+  syncTreeActive(p);
+  if (!openTabs.includes(p)) openTabs.push(p);
+  updateTabBar();
+
+  // 登记缓存条目（container 在切走时由 parkCurrentDoc 填充）
+  docCache.delete(p);
+  docCache.set(p, { container: null, mtimeMs: res.mtimeMs });
+  evictDocCache();
+}
+
+function syncTreeActive(p) {
+  $$('#file-tree .tree-row').forEach((r) => r.classList.toggle('active', r.dataset.path === p));
+}
+
+// ---------- 标签页 ----------
+function setSidebarVisible(v) {
+  sidebarEl.classList.toggle('collapsed', !v);
+  mdr.setCfg({ sidebar: v }); // 主进程同步菜单勾选状态
+  updateTabBar();
+}
+
+function updateTabBar() {
+  tabbarEl.innerHTML = '';
+  const collapsed = sidebarEl.classList.contains('collapsed');
+  const toggle = document.createElement('button');
+  toggle.className = 'tabbar-toggle';
+  toggle.title = collapsed ? '展开侧栏 (⌘B)' : '收起侧栏 (⌘B)';
+  toggle.textContent = collapsed ? '☰' : '⇤';
+  toggle.addEventListener('click', () => setSidebarVisible(collapsed));
+  tabbarEl.appendChild(toggle);
+  for (const p of openTabs) {
+    const tab = document.createElement('div');
+    tab.className = 'tab-file' + (p === currentFile ? ' active' : '');
+    tab.title = p;
+    const name = document.createElement('span');
+    name.className = 'tab-name';
+    name.textContent = fileName(p);
+    const close = document.createElement('span');
+    close.className = 'tab-close';
+    close.textContent = '×';
+    close.title = '关闭标签页';
+    close.addEventListener('click', (e) => { e.stopPropagation(); closeTab(p); });
+    tab.appendChild(name);
+    tab.appendChild(close);
+    tab.addEventListener('click', () => switchTab(p));
+    tab.addEventListener('auxclick', (e) => { if (e.button === 1) closeTab(p); }); // 中键关闭
+    tabbarEl.appendChild(tab);
+  }
+}
+
+function switchTab(p) {
+  if (!openTabs.includes(p) || p === currentFile) return;
+  if (currentFile) scrollMemory.set(currentFile, contentWrap.scrollTop);
+  mdr.activateTab(p);
+  renderFile(p); // 注册的标签保持原位，仅刷新激活态
+}
+
+function cycleTab(dir) {
+  if (openTabs.length < 2) return;
+  const i = openTabs.indexOf(currentFile);
+  const next = openTabs[(i + dir + openTabs.length) % openTabs.length];
+  switchTab(next);
+}
+
+function closeTab(p) {
+  const idx = openTabs.indexOf(p);
+  if (idx === -1) return;
+  openTabs.splice(idx, 1);
+  scrollMemory.delete(p);
+  docCache.delete(p); // 释放缓存
+  if (p === currentFile) {
+    const next = openTabs[Math.min(idx, openTabs.length - 1)];
+    if (next) { switchTab(next); return; }
+    // 所有标签都关闭 → 回到欢迎页
+    writeEl.replaceChildren(); // 直接清空（缓存条目已删，勿再 park）
+    currentFile = null;
+    currentDir = null;
+    rawContent = null;
+    sourceMode = false;
+    writeEl.hidden = true;
+    sourceViewEl.hidden = true;
+    welcomeEl.classList.add('show');
+    footerEl.hidden = true;
+    document.title = 'MDReader';
+    titlebarTitleEl.textContent = 'MDReader';
+    titlebarTitleEl.title = '';
+    clearSearch();
+    renderRecentChips();
+  }
+  updateTabBar();
+}
+
+function openMarkdown(p, anchor) {
+  pendingAnchor = anchor || null;
+  mdr.openPath(p);
+}
+
+// ---------- 文件树 ----------
+const ICON_DIR_SVG = '<svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round"><path d="M1.5 3.5c0-.6.4-1 1-1h3.2l1.4 1.6h7.4c.6 0 1 .4 1 1v7.4c0 .6-.4 1-1 1H2.5c-.6 0-1-.4-1-1v-8z"/></svg>';
+const ICON_FILE_SVG = '<svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round"><path d="M4 1.5h5L13 5.5v9c0 .6-.4 1-1 1H4c-.6 0-1-.4-1-1v-12c0-.6.4-1 1-1z"/><path d="M9 1.5v4h4"/></svg>';
+
+function persistExpanded() {
+  mdr.setCfg({ expandedDirs: [...expandedDirs] });
+}
+
+function sortEntries(entries) {
+  const by = (cfg && cfg.treeSort) || 'name';
+  return [...entries].sort((a, b) => {
+    if (a.isDir !== b.isDir) return a.isDir ? -1 : 1; // 目录恒在前
+    if (by === 'mtime' && a.mtimeMs && b.mtimeMs && a.mtimeMs !== b.mtimeMs) return b.mtimeMs - a.mtimeMs;
+    return a.name.localeCompare(b.name, 'zh-Hans-CN', { numeric: true });
+  });
+}
+
+async function loadDir(p) {
+  if (dirCache.has(p)) return dirCache.get(p);
+  const r = await mdr.listDir(p);
+  const entries = r.ok ? r.entries : [];
+  if (r.ok) dirCache.set(p, entries);
+  else showToast(`无法读取目录：${r.err || p}`);
+  return entries;
+}
+
+async function renderDir(dirPath, container, depth) {
+  const entries = sortEntries(await loadDir(dirPath));
+  if (!entries.length && depth === 0) {
+    container.innerHTML = '<div class="empty-hint">（此文件夹没有 Markdown 文件）</div>';
+  }
+  for (const en of entries) {
+    const row = document.createElement('div');
+    row.className = 'tree-row' + (en.isDir ? ' is-dir' : '');
+    row.style.paddingLeft = `${8 + depth * 16}px`;
+    row.dataset.path = en.path;
+    if (en.isDir) {
+      const caret = document.createElement('span');
+      caret.className = 'caret';
+      caret.textContent = expandedDirs.has(en.path) ? '▾' : '▸';
+      row.appendChild(caret);
+      const icon = document.createElement('span');
+      icon.className = 'row-icon';
+      icon.innerHTML = ICON_DIR_SVG;
+      row.appendChild(icon);
+      const name = document.createElement('span');
+      name.className = 'name';
+      name.textContent = en.name;
+      row.appendChild(name);
+      row.addEventListener('click', () => {
+        if (expandedDirs.has(en.path)) expandedDirs.delete(en.path);
+        else expandedDirs.add(en.path);
+        persistExpanded();
+        renderTree();
+      });
+      row.addEventListener('contextmenu', (e) => {
+        e.preventDefault();
+        mdr.showTreeMenu(e.screenX, e.screenY, { path: en.path, isDir: true });
+      });
+      container.appendChild(row);
+      if (expandedDirs.has(en.path)) {
+        const childBox = document.createElement('div');
+        childBox.className = 'tree-children';
+        container.appendChild(childBox);
+        await renderDir(en.path, childBox, depth + 1);
+      }
+    } else {
+      // 占位 caret 保持文件名与目录名左对齐
+      const caret = document.createElement('span');
+      caret.className = 'caret';
+      caret.innerHTML = '&nbsp;';
+      row.appendChild(caret);
+      const icon = document.createElement('span');
+      icon.className = 'row-icon';
+      icon.innerHTML = ICON_FILE_SVG;
+      row.appendChild(icon);
+      const name = document.createElement('span');
+      name.className = 'name';
+      name.textContent = en.name;
+      row.appendChild(name);
+      row.addEventListener('click', () => openMarkdown(en.path));
+      row.addEventListener('contextmenu', (e) => {
+        e.preventDefault();
+        mdr.showTreeMenu(e.screenX, e.screenY, { path: en.path, isDir: false });
+      });
+      if (en.path === currentFile) row.classList.add('active');
+      container.appendChild(row);
+    }
+  }
+}
+
+let treeRenderSeq = 0;
+async function renderTree() {
+  const seq = ++treeRenderSeq;
+  treeEl.innerHTML = '';
+  if (!treeRoot) {
+    treeRootNameEl.textContent = '';
+    treeRootNameEl.title = '';
+    treeEl.innerHTML = '<div class="empty-hint">按 ⇧⌘O 打开文件夹<br>打开文件后自动定位所在目录</div>';
+    return;
+  }
+  treeRootNameEl.textContent = fileName(treeRoot);
+  treeRootNameEl.title = treeRoot;
+  await renderDir(treeRoot, treeEl, 0);
+  if (seq === treeRenderSeq && currentFile) syncTreeActive(currentFile);
+}
+
+function setTreeRoot(root) {
+  treeRoot = root;
+  // 保留属于新根的展开状态（跨重启恢复；旧根的展开项自然失效）
+  expandedDirs = new Set([...expandedDirs].filter((d) => d === root || d.startsWith(root.endsWith('/') ? root : root + '/')));
+  applyTreeWatch();
+  renderTree();
+}
+
+// 打开文件时让它在树里可见：必要时切换根目录并展开祖先
+function ensureVisibleInTree(file) {
+  const under = treeRoot && (file === treeRoot || file.startsWith(treeRoot.endsWith('/') ? treeRoot : treeRoot + '/'));
+  if (!under) {
+    treeRoot = dirOf(file);
+    expandedDirs = new Set([...expandedDirs].filter((d) => d.startsWith(treeRoot)));
+    dirCache.delete(treeRoot);
+    applyTreeWatch();
+  }
+  let d = dirOf(file);
+  let changed = false;
+  while (d && d.startsWith(treeRoot) && d !== treeRoot) {
+    if (!expandedDirs.has(d)) { expandedDirs.add(d); changed = true; }
+    d = dirOf(d);
+  }
+  if (!under || changed) renderTree();
+}
+
+// ---------- 主题 ----------
+function resolvedTheme() {
+  if (themeMode === 'auto') {
+    return window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
+  }
+  return themeMode;
+}
+function applyTheme() {
+  document.documentElement.dataset.theme = resolvedTheme();
+  // 切换主题后 mermaid 需要用新配色重画
+  if (!writeEl.hidden && mermaidTheme && mermaidTheme !== (resolvedTheme() === 'dark' ? 'dark' : 'default')) {
+    mermaidTheme = null;
+    renderMermaidAll();
+  }
+}
+window.matchMedia('(prefers-color-scheme: dark)').addEventListener('change', () => {
+  if (themeMode === 'auto') applyTheme();
+});
+
+// ---------- 页内搜索 ----------
+let searchRanges = [];
+let searchIdx = -1;
+const hasHighlightApi = !!(window.CSS && CSS.highlights && window.Highlight);
+
+function toggleFindBar(force) {
+  const show = force !== undefined ? force : findBarEl.hidden;
+  findBarEl.hidden = !show;
+  if (show) {
+    findInput.focus();
+    findInput.select();
+    doSearch(findInput.value);
+  } else {
+    clearSearch();
+  }
+}
+
+function clearSearch() {
+  if (hasHighlightApi) {
+    CSS.highlights.delete('mdr-search');
+    CSS.highlights.delete('mdr-search-cur');
+  }
+  searchRanges = [];
+  searchIdx = -1;
+  findCountEl.textContent = '0/0';
+}
+
+function doSearch(q) {
+  clearSearch();
+  const container = sourceMode ? sourceViewEl : writeEl;
+  if (!q || container.hidden || !hasHighlightApi) return;
+  const needle = q.toLowerCase();
+  const walker = document.createTreeWalker(container, NodeFilter.SHOW_TEXT, {
+    acceptNode(n) {
+      const p = n.parentElement;
+      if (p && p.closest('.md-mermaid, .katex, script, style')) return NodeFilter.FILTER_REJECT;
+      return n.nodeValue ? NodeFilter.FILTER_ACCEPT : NodeFilter.FILTER_REJECT;
+    },
+  });
+  const ranges = [];
+  let node;
+  while ((node = walker.nextNode())) {
+    const lower = node.nodeValue.toLowerCase();
+    let i = 0;
+    while ((i = lower.indexOf(needle, i)) !== -1) {
+      const r = document.createRange();
+      r.setStart(node, i);
+      r.setEnd(node, i + needle.length);
+      ranges.push(r);
+      i += needle.length;
+    }
+  }
+  searchRanges = ranges;
+  if (ranges.length) {
+    CSS.highlights.set('mdr-search', new Highlight(...ranges));
+    searchIdx = 0;
+    focusSearchCurrent();
+  } else {
+    findCountEl.textContent = '0/0';
+  }
+}
+
+function focusSearchCurrent() {
+  if (!searchRanges.length) return;
+  const r = searchRanges[searchIdx];
+  if (hasHighlightApi) CSS.highlights.set('mdr-search-cur', new Highlight(r));
+  const rect = r.getBoundingClientRect();
+  const cRect = contentWrap.getBoundingClientRect();
+  if (rect.top < cRect.top + 10 || rect.bottom > cRect.bottom - 10) {
+    contentWrap.scrollTop += rect.top - cRect.top - cRect.height / 3;
+  }
+  findCountEl.textContent = `${searchIdx + 1}/${searchRanges.length}`;
+}
+
+function searchNext() {
+  if (!searchRanges.length) return;
+  searchIdx = (searchIdx + 1) % searchRanges.length;
+  focusSearchCurrent();
+}
+function searchPrev() {
+  if (!searchRanges.length) return;
+  searchIdx = (searchIdx - 1 + searchRanges.length) % searchRanges.length;
+  focusSearchCurrent();
+}
+
+findInput.addEventListener('input', () => doSearch(findInput.value));
+findInput.addEventListener('keydown', (e) => {
+  if (e.key === 'Enter') { e.preventDefault(); e.shiftKey ? searchPrev() : searchNext(); }
+});
+$('#find-prev').addEventListener('click', searchPrev);
+$('#find-next').addEventListener('click', searchNext);
+$('#find-close').addEventListener('click', () => toggleFindBar(false));
+
+document.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape') {
+    if (!lightboxEl.hidden) lightboxEl.hidden = true;
+    else if (!qoEl.hidden) toggleQuickOpen(false);
+    else if (!findBarEl.hidden) toggleFindBar(false);
+  }
+});
+
+// 用户主动滚动后不再自动对齐
+contentWrap.addEventListener('wheel', () => { userInteracted = true; }, { passive: true });
+
+// ---------- 链接 hover 浮条（Typora behavior：左下角显示目标地址） ----------
+function resolveHrefText(href) {
+  if (/^(https?|mailto|tel):/i.test(href)) return href;
+  if (href.startsWith('#')) return `# ${decodePart(href.slice(1))}`;
+  const hashIdx = href.indexOf('#');
+  let filePart = hashIdx === -1 ? href : href.slice(0, hashIdx);
+  const isAbs = filePart.startsWith('/');
+  return isAbs ? filePart : pathJoin(currentDir || '/', decodePart(filePart));
+}
+writeEl.addEventListener('mouseover', (e) => {
+  const a = e.target.closest('a');
+  if (!a || !currentFile) return;
+  const href = a.getAttribute('href') || '';
+  if (!href) return;
+  linkPreviewEl.textContent = resolveHrefText(href);
+  linkPreviewEl.hidden = false;
+});
+writeEl.addEventListener('mouseout', (e) => {
+  if (e.target.closest('a')) linkPreviewEl.hidden = true;
+});
+
+// ---------- 内容右键菜单 ----------
+writeEl.addEventListener('contextmenu', (e) => {
+  e.preventDefault();
+  const a = e.target.closest('a');
+  const sel = window.getSelection();
+  mdr.showContentMenu(e.screenX, e.screenY, {
+    link: a ? (a.getAttribute('href') || '') : null,
+    hasSelection: !!(sel && sel.toString()),
+    file: currentFile,
+  });
+});
+
+// ---------- 链接点击 ----------
+writeEl.addEventListener('click', (e) => {
+  const anchor = e.target.closest('a.heading-anchor');
+  if (anchor) {
+    e.preventDefault();
+    e.stopPropagation();
+    const h = anchor.closest('h1, h2, h3, h4, h5, h6');
+    if (h && currentFile) {
+      navigator.clipboard.writeText(`${currentFile}#${h.id}`).then(
+        () => showToast('已复制标题链接'),
+        () => showToast('复制失败'),
+      );
+    }
+    return;
+  }
+  const a = e.target.closest('a');
+  if (!a || !currentFile) return;
+  const href = a.getAttribute('href') || '';
+  if (!href || href.startsWith('mdr:')) return;
+  e.preventDefault();
+
+  if (href.startsWith('#')) {
+    scrollToHeading(decodePart(href.slice(1)), true);
+    return;
+  }
+  if (/^https?:/i.test(href)) {
+    mdr.openExternal(href);
+    return;
+  }
+  if (/^(mailto|tel):/i.test(href)) {
+    mdr.openExternal(href);
+    return;
+  }
+  const hashIdx = href.indexOf('#');
+  let filePart = hashIdx === -1 ? href : href.slice(0, hashIdx);
+  const hash = hashIdx === -1 ? '' : decodePart(href.slice(hashIdx + 1));
+  if (/^file:\/\//i.test(filePart)) filePart = decodePart(filePart.replace(/^file:\/\//i, ''));
+  if (!filePart) {
+    scrollToHeading(hash, true);
+    return;
+  }
+  const isAbs = filePart.startsWith('/');
+  const abs = isAbs ? filePart : pathJoin(currentDir, decodePart(filePart));
+  if (MD_RE.test(filePart)) {
+    openMarkdown(abs, hash || null);
+  } else {
+    mdr.openSystem(abs); // 图片/PDF 等交给系统默认应用
+  }
+});
+
+// ---------- 拖拽打开 ----------
+['dragover', 'dragenter'].forEach((ev) => {
+  document.addEventListener(ev, (e) => {
+    e.preventDefault();
+    e.dataTransfer.dropEffect = 'copy';
+  });
+});
+document.addEventListener('drop', async (e) => {
+  e.preventDefault();
+  for (const f of e.dataTransfer.files) {
+    const p = mdr.pathForFile(f);
+    if (!p) continue;
+    if (MD_RE.test(p)) {
+      openMarkdown(p);
+      return;
+    }
+    // 文件夹 → 设为文件树根
+    const r = await mdr.listDir(p);
+    if (r.ok) {
+      setTreeRoot(p);
+      showToast(`已切换目录：${fileName(p) || p}`);
+      return;
+    }
+  }
+  showToast('仅支持拖入 .md 文件或文件夹');
+});
+
+// ---------- 代码块复制按钮（社区高频增强） ----------
+function addCodeCopyButtons() {
+  $$('pre', writeEl).forEach((pre) => {
+    const code = pre.querySelector('code');
+    if (!code || pre.classList.contains('md-mermaid-src') || pre.querySelector('.code-copy-btn')) return;
+    const btn = document.createElement('button');
+    btn.className = 'code-copy-btn';
+    btn.type = 'button';
+    btn.textContent = '复制';
+    btn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      navigator.clipboard.writeText(code.textContent).then(() => {
+        btn.textContent = '已复制';
+        setTimeout(() => { btn.textContent = '复制'; }, 1200);
+      }, () => showToast('复制失败'));
+    });
+    pre.appendChild(btn);
+  });
+}
+
+// ---------- 图片灯箱（点击放大，Esc/点击关闭） ----------
+const lightboxEl = $('#lightbox');
+const lightboxImg = $('#lightbox-img');
+writeEl.addEventListener('click', (e) => {
+  const img = e.target.closest('img');
+  if (!img || img.closest('a')) return;
+  lightboxImg.src = img.currentSrc || img.src;
+  lightboxEl.hidden = false;
+});
+lightboxEl.addEventListener('click', () => { lightboxEl.hidden = true; });
+
+// ---------- 标题 ¶ 锚点（Typora 交互） ----------
+function addHeadingAnchors() {
+  $$('h1, h2, h3, h4, h5, h6', writeEl).forEach((h) => {
+    if (!h.id || h.querySelector(':scope > .heading-anchor')) return;
+    const a = document.createElement('a');
+    a.className = 'heading-anchor';
+    a.href = `#${h.id}`;
+    a.textContent = '¶';
+    a.title = '点击复制标题链接';
+    h.appendChild(a);
+  });
+}
+
+// ---------- 底部状态栏（字数 / 阅读进度） ----------
+function countText(text) {
+  const cjk = (text.match(/[\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]/g) || []).length;
+  const words = (text.match(/[A-Za-z0-9_'-]+/g) || []).length;
+  return { cjk, words, total: cjk + words, chars: text.replace(/\s/g, '').length };
+}
+function updateFooter() {
+  if (!currentFile || (writeEl.hidden && sourceViewEl.hidden)) { footerEl.hidden = true; return; }
+  footerEl.hidden = false;
+  const text = sourceMode ? (sourceViewEl.textContent || '') : (writeEl.textContent || '');
+  const c = countText(text);
+  const minutes = Math.max(1, Math.round(c.total / 400));
+  footerWordsEl.textContent = sourceMode ? `${c.chars} 字符` : `${c.total} 字 · ≈${minutes} 分钟`;
+  footerWordsEl.title = sourceMode
+    ? `${c.chars} 字符（不含空白）`
+    : `中文 ${c.cjk} · 英文单词 ${c.words} · 非空白字符 ${c.chars} · 按 400 字/分钟估算`;
+  updateFooterProgress();
+}
+function updateFooterProgress() {
+  const max = contentWrap.scrollHeight - contentWrap.clientHeight;
+  const pct = max > 0 ? Math.min(100, Math.round((contentWrap.scrollTop / max) * 100)) : 100;
+  footerProgressEl.textContent = `${pct}%`;
+}
+
+// ---------- 源代码模式（⌘/，带语法着色，位置保持——同 Typora） ----------
+function setSourceMode(on) {
+  if (on && !rawContent) return;
+  sourceMode = on;
+  writeEl.hidden = on;
+  sourceViewEl.hidden = !on;
+  if (on) {
+    try {
+      sourceViewEl.innerHTML = hljs.highlight(rawContent, { language: 'markdown', ignoreIllegals: true }).value;
+    } catch {
+      sourceViewEl.textContent = rawContent;
+    }
+  }
+  updateFooter();
+}
+
+// ---------- 专注模式（F8，仿 Typora：非当前块变暗） ----------
+function setFocusMode(on) {
+  focusMode = on;
+  document.body.classList.toggle('focus-mode', on);
+  updateFocusBlock();
+}
+function collectFocusBlocks() {
+  focusBlocks = $$(':scope > *', writeEl).filter((el) =>
+    /^(P|H1|H2|H3|H4|H5|H6|BLOCKQUOTE|UL|OL|TABLE|PRE)$/.test(el.tagName)
+    || el.classList.contains('md-mermaid')
+    || el.classList.contains('md-toc')
+    || el.classList.contains('katex-display')
+    || el.classList.contains('footnotes')
+  );
+}
+function updateFocusBlock() {
+  if (!focusMode || writeEl.hidden || !focusBlocks.length) return;
+  const box = contentWrap.getBoundingClientRect();
+  const mid = box.top + box.height / 2;
+  let active = null;
+  for (const el of focusBlocks) {
+    if (!el.isConnected) continue;
+    const r = el.getBoundingClientRect();
+    if (r.top <= mid && r.bottom >= mid) { active = el; break; }
+    if (r.top > mid) { active = el; break; }
+  }
+  $$('.md-focus', writeEl).forEach((x) => x.classList.remove('md-focus'));
+  (active || focusBlocks[focusBlocks.length - 1])?.classList.add('md-focus');
+}
+
+// ---------- 快速打开（⌘P，仿 Typora Quick Open） ----------
+function applyTreeWatch() { if (treeRoot) mdr.watchTree(treeRoot); }
+
+function baseQoEntries() {
+  const recents = ((cfg && cfg.recent) || [])
+    .map((p) => qoEntries.find((e) => e.path === p))
+    .filter(Boolean);
+  const rest = qoEntries.filter((e) => !recents.includes(e));
+  return [...recents, ...rest].slice(0, 50);
+}
+
+function fuzzyScore(query, str) {
+  const q = query.toLowerCase();
+  const s = str.toLowerCase();
+  let score = 0;
+  let qi = 0;
+  let consecutive = 0;
+  for (let i = 0; i < s.length && qi < q.length; i++) {
+    if (s[i] === q[qi]) {
+      consecutive++;
+      score += 2 + consecutive;
+      if (i === 0 || /[-_. /]/.test(s[i - 1])) score += 8; // 边界匹配加权
+      qi++;
+    } else {
+      consecutive = 0;
+    }
+  }
+  if (qi < q.length) return null;
+  return score;
+}
+
+function renderQo(list) {
+  qoFiltered = list;
+  qoActive = 0;
+  qoResults.innerHTML = '';
+  if (!list.length) {
+    qoResults.innerHTML = '<div class="qo-hint">无匹配文件</div>';
+    return;
+  }
+  list.forEach((e, i) => {
+    const row = document.createElement('div');
+    row.className = 'qo-row' + (i === 0 ? ' active' : '');
+    const name = document.createElement('span');
+    name.className = 'qo-name';
+    name.textContent = e.name;
+    const dir = document.createElement('span');
+    dir.className = 'qo-dir';
+    dir.textContent = e.dir;
+    row.appendChild(name);
+    row.appendChild(dir);
+    row.addEventListener('click', () => { toggleQuickOpen(false); openMarkdown(e.path); });
+    qoResults.appendChild(row);
+  });
+}
+
+async function toggleQuickOpen(force) {
+  const show = force !== undefined ? force : qoEl.hidden;
+  if (show) {
+    qoEl.hidden = false;
+    qoInput.value = '';
+    const root = treeRoot || currentDir;
+    if (!root) {
+      qoEntries = [];
+      renderQo([]);
+      qoResults.innerHTML = '<div class="qo-hint">先打开一个文件夹（⇧⌘O）再使用快速打开</div>';
+    } else {
+      qoResults.innerHTML = '<div class="qo-hint">加载中…</div>';
+      const r = await mdr.listAllMd(root);
+      qoEntries = r.ok ? r.entries.slice(0, 3000) : [];
+      renderQo(baseQoEntries());
+    }
+    qoInput.focus();
+  } else {
+    qoEl.hidden = true;
+  }
+}
+
+function doQoFilter() {
+  const q = qoInput.value.trim();
+  if (!q) { renderQo(baseQoEntries()); return; }
+  const scored = [];
+  for (const e of qoEntries) {
+    const m = fuzzyScore(q, e.name);
+    if (m) scored.push({ e, score: m });
+    else {
+      const m2 = fuzzyScore(q, e.path);
+      if (m2) scored.push({ e, score: m2 * 0.4 });
+    }
+  }
+  scored.sort((a, b) => b.score - a.score);
+  renderQo(scored.slice(0, 30).map((x) => x.e));
+}
+
+function qoMove(dir) {
+  if (!qoFiltered.length) return;
+  qoActive = (qoActive + dir + qoFiltered.length) % qoFiltered.length;
+  const rows = $$('#qo-results .qo-row');
+  rows.forEach((r, i) => r.classList.toggle('active', i === qoActive));
+  rows[qoActive]?.scrollIntoView({ block: 'nearest' });
+}
+
+qoInput.addEventListener('input', doQoFilter);
+qoInput.addEventListener('keydown', (e) => {
+  if (e.key === 'ArrowDown') { e.preventDefault(); qoMove(1); }
+  else if (e.key === 'ArrowUp') { e.preventDefault(); qoMove(-1); }
+  else if (e.key === 'Enter') {
+    e.preventDefault();
+    const t = qoFiltered[qoActive];
+    if (t) { toggleQuickOpen(false); openMarkdown(t.path); }
+  } else if (e.key === 'Escape') {
+    toggleQuickOpen(false);
+  }
+});
+
+// ---------- 跨文件搜索（侧栏「搜索」Tab，⇧⌘F） ----------
+const crossInput = $('#cross-search-input');
+const crossResults = $('#cross-results');
+let pendingSearch = null;
+
+function escapeHtml(s) {
+  return s.replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+}
+
+async function runCrossSearch() {
+  const root = treeRoot || currentDir;
+  const q = crossInput.value.trim();
+  if (!root) { crossResults.innerHTML = '<div class="empty-hint">先打开一个文件夹</div>'; return; }
+  if (!q) { crossResults.innerHTML = ''; return; }
+  crossResults.innerHTML = '<div class="empty-hint">搜索中…</div>';
+  const r = await mdr.searchFolder(root, q);
+  crossResults.innerHTML = '';
+  if (!r.ok || !r.results.length) {
+    crossResults.innerHTML = '<div class="empty-hint">（无匹配结果）</div>';
+    return;
+  }
+  // 按文件分组渲染
+  const re = new RegExp(q.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'gi');
+  const groups = new Map();
+  for (const m of r.results) {
+    if (!groups.has(m.path)) groups.set(m.path, []);
+    groups.get(m.path).push(m);
+  }
+  for (const [p, matches] of groups) {
+    const fileRow = document.createElement('div');
+    fileRow.className = 'cr-file';
+    fileRow.textContent = matches[0].name;
+    fileRow.title = p;
+    fileRow.addEventListener('click', () => { openMarkdown(p); });
+    crossResults.appendChild(fileRow);
+    for (const m of matches) {
+      const row = document.createElement('div');
+      row.className = 'cr-match';
+      const lineNo = document.createElement('span');
+      lineNo.className = 'cr-line';
+      lineNo.textContent = String(m.line);
+      const text = document.createElement('span');
+      text.className = 'cr-text';
+      text.innerHTML = escapeHtml(m.text).replace(re, (mm) => `<mark>${mm}</mark>`);
+      row.appendChild(lineNo);
+      row.appendChild(text);
+      row.title = `第 ${m.line} 行 — 点击打开`;
+      row.addEventListener('click', () => { openMarkdown(p); });
+      crossResults.appendChild(row);
+    }
+  }
+}
+
+crossInput.addEventListener('keydown', (e) => {
+  if (e.key === 'Enter') runCrossSearch();
+  if (e.key === 'Escape') crossInput.blur();
+});
+
+// ---------- 侧栏交互 ----------
+$('#tab-files').addEventListener('click', () => switchPanel('files'));
+$('#tab-outline').addEventListener('click', () => { switchPanel('outline'); outlineEl.focus({ preventScroll: true }); });
+$('#tab-search').addEventListener('click', () => { switchPanel('search'); $('#cross-search-input').focus(); });
+function switchPanel(tab) {
+  $('#tab-files').classList.toggle('active', tab === 'files');
+  $('#tab-outline').classList.toggle('active', tab === 'outline');
+  $('#tab-search').classList.toggle('active', tab === 'search');
+  $('#panel-files').classList.toggle('active', tab === 'files');
+  $('#panel-outline').classList.toggle('active', tab === 'outline');
+  $('#panel-search').classList.toggle('active', tab === 'search');
+  if (tab === 'outline') outlineEl.focus({ preventScroll: true });
+}
+switchPanel('files');
+
+$('#outline-filter').addEventListener('input', (e) => {
+  outlineQuery = e.target.value.trim();
+  outlineSel = null;
+  renderOutline();
+});
+
+$('#btn-refresh-tree').addEventListener('click', () => {
+  dirCache.clear();
+  renderTree();
+});
+$('#btn-open-folder').addEventListener('click', () => mdr.openFolderDlg());
+$('#btn-sort').addEventListener('click', () => {
+  cfg.treeSort = cfg.treeSort === 'name' ? 'mtime' : 'name';
+  mdr.setCfg({ treeSort: cfg.treeSort });
+  $('#btn-sort').title = `排序：${cfg.treeSort === 'name' ? '名称' : '修改时间'}`;
+  $('#btn-sort').textContent = cfg.treeSort === 'name' ? '⇅' : '⏱';
+  renderTree();
+});
+
+let resizing = false;
+resizerEl.addEventListener('mousedown', (e) => {
+  resizing = true;
+  resizerEl.classList.add('dragging');
+  e.preventDefault();
+});
+window.addEventListener('mousemove', (e) => {
+  if (!resizing) return;
+  sidebarEl.style.width = `${Math.min(520, Math.max(200, e.clientX))}px`;
+});
+window.addEventListener('mouseup', () => {
+  if (!resizing) return;
+  resizing = false;
+  resizerEl.classList.remove('dragging');
+  mdr.setCfg({ sidebarWidth: parseInt(sidebarEl.style.width, 10) || 280 });
+});
+
+// ---------- Toast ----------
+function showToast(msg, ms = 2600) {
+  toastEl.textContent = msg;
+  toastEl.hidden = false;
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => { toastEl.hidden = true; }, ms);
+}
+
+// ---------- 欢迎页 ----------
+$('#welcome-open-file').addEventListener('click', () => mdr.openFileDlg());
+$('#welcome-open-folder').addEventListener('click', () => mdr.openFolderDlg());
+
+function renderRecentChips() {
+  const box = $('#welcome-recent');
+  box.innerHTML = '';
+  const items = ((cfg && cfg.recent) || []).slice(0, 8);
+  if (!items.length) return;
+  const t = document.createElement('div');
+  t.className = 'recent-title';
+  t.textContent = '最近打开';
+  box.appendChild(t);
+  for (const p of items) {
+    const c = document.createElement('div');
+    c.className = 'recent-chip';
+    c.textContent = fileName(p);
+    c.title = p;
+    c.addEventListener('click', () => openMarkdown(p));
+    box.appendChild(c);
+  }
+}
+
+// ---------- 主进程事件 ----------
+mdr.on('open:path', (p) => renderFile(p));
+mdr.on('open:folder', (p) => setTreeRoot(p));
+mdr.on('open:error', (msg) => showToast(msg));
+mdr.on('tree:refresh', () => { dirCache.clear(); renderTree(); });
+mdr.on('menu:quick-open', () => toggleQuickOpen());
+mdr.on('menu:cross-search', () => { switchPanel('search'); $('#cross-search-input').focus(); });
+mdr.on('menu:toggle-source', () => setSourceMode(!sourceMode));
+mdr.on('menu:focus-mode', () => setFocusMode(!focusMode));
+mdr.on('menu:panel', (t) => switchPanel(t));
+mdr.on('menu:tab-index', (i) => { const t = openTabs[i]; if (t) switchTab(t); });
+mdr.on('menu:tab-prev', () => cycleTab(-1));
+mdr.on('menu:tab-next', () => cycleTab(1));
+mdr.on('file:changed', (p) => {
+  if (p !== currentFile) return;
+  docCache.delete(p); // 内容变了，缓存失效
+  if (currentFile) scrollMemory.set(currentFile, contentWrap.scrollTop);
+  renderFile(p);
+});
+mdr.on('menu:toggle-sidebar', (visible) => {
+  const show = visible !== undefined ? visible : sidebarEl.classList.contains('collapsed');
+  sidebarEl.classList.toggle('collapsed', !show);
+  updateTabBar();
+});
+mdr.on('menu:close-tab', () => {
+  if (openTabs.length) closeTab(currentFile);
+  else mdr.closeWindow();
+});
+mdr.on('menu:toggle-search', () => toggleFindBar());
+mdr.on('menu:theme', (mode) => {
+  themeMode = mode;
+  applyTheme();
+});
+
+// ---------- 启动 ----------
+async function init() {
+  cfg = await mdr.getCfg();
+  themeMode = ['light', 'dark'].includes(cfg.theme) ? cfg.theme : 'auto';
+  applyTheme();
+  sidebarEl.classList.toggle('collapsed', cfg.sidebar === false);
+  if (cfg.sidebarWidth) sidebarEl.style.width = `${cfg.sidebarWidth}px`;
+  expandedDirs = new Set(cfg.expandedDirs || []);
+  const sortBtn = $('#btn-sort');
+  if (cfg.treeSort === 'mtime') {
+    sortBtn.title = '排序：修改时间';
+    sortBtn.textContent = '⏱';
+  }
+  updateTabBar();
+  renderRecentChips();
+  if (cfg.lastFolder) {
+    treeRoot = cfg.lastFolder;
+    applyTreeWatch();
+    renderTree();
+  }
+  if (cfg.lastFile) {
+    const r = await mdr.readFile(cfg.lastFile);
+    if (r.ok) mdr.openPath(cfg.lastFile);
+    else showToast('上次的文件已不存在');
+  }
+  mdr.ready(); // 通知主进程：可以处理双击/命令行带来的待打开文件
+}
+init();
+
+// 导出单文件 HTML（主进程经 executeJavaScript 调用）
+async function buildExportHtml() {
+  if (!currentFile || writeEl.hidden) return null;
+  const clone = writeEl.cloneNode(true);
+  // 去掉交互元素
+  clone.querySelectorAll('.code-copy-btn, .heading-anchor').forEach((el) => el.remove());
+  clone.querySelectorAll('.md-img-error').forEach((el) => el.removeAttribute('class'));
+
+  // 主题 CSS 全量内联
+  let css = '';
+  for (const n of ['base.css', 'github.css', 'night.css']) {
+    css += `\n/* ===== ${n} ===== */\n` + await (await fetch(`./css/${n}`)).text();
+  }
+  // KaTeX CSS + 字体转 data URI
+  let katexCss = await (await fetch('./dist/katex.min.css')).text();
+  const fontUrls = [...katexCss.matchAll(/url\((?:'|")?fonts\/([^)'"]+\.woff2)(?:'|")?\)/g)];
+  for (const m of fontUrls) {
+    try {
+      const r = await fetch(`./dist/fonts/${m[1]}`);
+      const blob = await r.blob();
+      const dataUri = await new Promise((res) => {
+        const fr = new FileReader();
+        fr.onload = () => res(fr.result);
+        fr.readAsDataURL(blob);
+      });
+      katexCss = katexCss.split(m[0]).join(`url(${dataUri})`);
+    } catch {}
+  }
+  css += `\n/* ===== katex ===== */\n${katexCss}`;
+
+  // 图片内联
+  for (const img of clone.querySelectorAll('img')) {
+    const src = img.getAttribute('src') || '';
+    if (/^data:/.test(src)) continue;
+    try {
+      const r = await fetch(src);
+      const blob = await r.blob();
+      img.src = await new Promise((res) => {
+        const fr = new FileReader();
+        fr.onload = () => res(fr.result);
+        fr.readAsDataURL(blob);
+      });
+    } catch {}
+  }
+
+  const theme = resolvedTheme();
+  const title = fileName(currentFile);
+  const esc = (s) => s.replace(/[&<>]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;' }[c]));
+  return `<!DOCTYPE html>
+<html lang="zh-CN" data-theme="${theme}">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>${esc(title)}</title>
+<style>
+html,body{margin:0;padding:0;height:auto;overflow:auto;background:${theme === 'dark' ? '#363B40' : '#ffffff'};}
+#app,#app-body,#content-col,#content-wrap{display:block !important;height:auto !important;overflow:visible !important;}
+#write{display:block !important;}
+${css}
+</style>
+</head>
+<body>
+<div id="app"><div id="app-body"><div id="content-col"><div id="content-wrap">${clone.innerHTML}</div></div></div></div>
+</body>
+</html>`;
+}
+
+// 供 CDP 自动化验收使用的调试钩子（不影响正常使用）
+window.__mdrDebug = {
+  open: openMarkdown,
+  openFolder: setTreeRoot,
+  find: (q) => { toggleFindBar(true); doSearch(q || ''); },
+  findClose: () => toggleFindBar(false),
+  setTheme: (m) => { themeMode = m; applyTheme(); },
+  source: (on) => setSourceMode(on),
+  focus: (on) => setFocusMode(on),
+  quickOpen: (q) => { toggleQuickOpen(true); if (q !== undefined) { qoInput.value = q; doQoFilter(); } },
+  buildExportHtml,
+  cacheInfo: () => ({ size: docCache.size, keys: [...docCache.keys()].map(fileName) }),
+  state: () => ({
+    currentFile,
+    treeRoot,
+    theme: document.documentElement.dataset.theme,
+    outlineCount: outlineItems.length,
+    mermaidCount: $$('.md-mermaid svg', writeEl).length,
+    findVisible: !findBarEl.hidden,
+    sourceMode,
+    focusMode,
+    qoVisible: !qoEl.hidden,
+    qoCount: qoFiltered.length,
+    footerVisible: !footerEl.hidden,
+    footerText: footerWordsEl.textContent,
+    openTabs,
+    titlebar: titlebarTitleEl.textContent,
+    treeSort: (cfg && cfg.treeSort) || 'name',
+  }),
+};

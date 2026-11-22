@@ -1,0 +1,5 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512">
+  <rect width="512" height="512" rx="112" fill="#363B40"/>
+  <text x="96" y="352" font-family="Helvetica Neue, Arial, sans-serif" font-size="256" font-weight="bold" fill="#ffffff">M</text>
+  <text x="312" y="352" font-family="Helvetica Neue, Arial, sans-serif" font-size="220" fill="#6dc1e7">↓</text>
+</svg>
