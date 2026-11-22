@@ -58,12 +58,13 @@ func makeIcon(name: String, frame: Bool, badge: Bool) {
   ctx.fillPath()
 
   // 照片裁进内缩的八角形（留出白框宽度）
-  let inset: CGFloat = frame ? 34 : 0
+  let inset: CGFloat = frame ? 14 : 0
   ctx.addPath(octagonPath(inset))
   ctx.clip()
   // 照片 cover 填充：等比放大至铺满 1024
   let pw = CGFloat(photo.width), ph = CGFloat(photo.height)
-  let scale = max(S / pw, S / ph)
+  var scale = max(S / pw, S / ph)
+  scale *= 1.15 // 上移脸部前先放大，确保底部不露白
   let dw = pw * scale, dh = ph * scale
   // 脸部偏上：垂直方向向上偏移 6%
   let dx = (S - dw) / 2
@@ -73,9 +74,9 @@ func makeIcon(name: String, frame: Bool, badge: Bool) {
 
   if frame {
     // 白框内侧再来一圈深色细线，让框更立体
-    ctx.addPath(octagonPath(30))
+    ctx.addPath(octagonPath(10))
     ctx.setStrokeColor(CGColor(srgbRed: 0.16, green: 0.19, blue: 0.22, alpha: 0.9))
-    ctx.setLineWidth(6)
+    ctx.setLineWidth(5)
     ctx.strokePath()
   }
 
