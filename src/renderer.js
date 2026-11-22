@@ -255,6 +255,33 @@ md.inline.ruler.after('emphasis', 'md_mark', (state, silent) => {
   return true;
 });
 
+// [[wiki 链接]] → 跳转到文件夹内同名文档（支持 [[文件名|显示文本]]）
+md.inline.ruler.before('link', 'wiki_link', (state, silent) => {
+  const src = state.src;
+  const pos = state.pos;
+  if (src.charCodeAt(pos) !== 0x5b || src.charCodeAt(pos + 1) !== 0x5b) return false;
+  const end = src.indexOf(']]', pos + 2);
+  if (end === -1) return false;
+  const inner = src.slice(pos + 2, end);
+  if (!inner.trim() || inner.includes('\n') || inner.includes('[')) return false;
+  const parts = inner.split('|');
+  const target = (parts[0] || '').trim();
+  const label = (parts[1] || target).trim();
+  if (!target || !label) return false;
+  if (!silent) {
+    const t = state.push('wiki_link', '', 0);
+    t.markup = '[[]]';
+    t.content = label;
+    t.meta = { target };
+  }
+  state.pos = end + 2;
+  return true;
+});
+md.renderer.rules.wiki_link = (tokens, idx) => {
+  const t = tokens[idx];
+  return `<a class="wiki-link" data-wiki="${md.utils.escapeHtml(t.meta.target)}" href="#">${md.utils.escapeHtml(t.content)}</a>`;
+};
+
 // 去掉 md 内嵌 HTML 中的危险内容（保留 <br>、<details> 等无害标签）
 function sanitizeHtml(html) {
   const t = document.createElement('template');
@@ -363,6 +390,40 @@ function applyImageSizes() {
     }
   });
 }
+
+// ---------- wiki 链接解析：[[文件名]] 在当前文件夹内模糊匹配 ----------
+const mdIndexCache = new Map(); // root -> entries
+async function wikiIndex(root) {
+  if (mdIndexCache.has(root)) return mdIndexCache.get(root);
+  const r = await mdr.listAllMd(root);
+  const entries = r.ok ? r.entries : [];
+  mdIndexCache.set(root, entries);
+  return entries;
+}
+const baseNoExt = (p) => fileName(p).replace(/\.(md|markdown|mdown|mkd|mdx)$/i, '');
+async function resolveWiki(target) {
+  if (mdIndexCache.size === 0 && treeRoot) await wikiIndex(treeRoot);
+  const pool = mdIndexCache.get(treeRoot || currentDir) || [];
+  const key = target.toLowerCase();
+  let hit = pool.find((e) => baseNoExt(e.path).toLowerCase() === key)
+    || pool.find((e) => baseNoExt(e.path).toLowerCase().includes(key))
+    || pool.find((e) => e.path.toLowerCase().endsWith('/' + key));
+  return hit ? hit.path : null;
+}
+writeEl.addEventListener('click', (e) => {
+  const w = e.target.closest('a.wiki-link');
+  if (!w || !currentFile) return;
+  e.preventDefault();
+  const target = w.dataset.wiki;
+  (async () => {
+    const pool = await wikiIndex(treeRoot || currentDir);
+    const key = target.toLowerCase();
+    const hit = pool.find((x) => baseNoExt(x.path).toLowerCase() === key)
+      || pool.find((x) => baseNoExt(x.path).toLowerCase().includes(key));
+    if (hit) openMarkdown(hit.path);
+    else showToast(`未找到文档：[[${target}]]`);
+  })();
+});
 
 // ---------- GFM Callouts（> [!NOTE] 提示块，官方 1.8.6 语法） ----------
 const CALLOUT_TYPES = {
@@ -509,6 +570,242 @@ function applyCjkSpacing() {
   }
   return changed;
 }
+
+// ---------- 表格增强：表头排序 + 列宽拖拽 ----------
+let tableSortState = null;
+function enhanceTables() {
+  $$('table', writeEl).forEach((table) => {
+    if (table.dataset.enhanced) return;
+    table.dataset.enhanced = '1';
+    const ths = $$('thead th', table);
+    ths.forEach((th, i) => {
+      th.addEventListener('click', (e) => {
+        if (e.target.classList.contains('col-resizer')) return;
+        sortTableByCol(table, i, th);
+      });
+      const rz = document.createElement('span');
+      rz.className = 'col-resizer';
+      rz.title = '拖拽调整列宽';
+      rz.addEventListener('mousedown', (e) => startColResize(e, table, ths, th));
+      th.appendChild(rz);
+    });
+  });
+}
+function sortTableByCol(table, idx, th) {
+  const tbody = table.querySelector('tbody') || table;
+  const rows = [...tbody.querySelectorAll('tr')];
+  if (!rows.length) return;
+  const prev = (tableSortState && tableSortState.table === table && tableSortState.idx === idx)
+    ? tableSortState.dir : 'none';
+  const dir = prev === 'asc' ? 'desc' : 'asc';
+  const val = (tr) => (tr.children[idx]?.textContent || '').trim();
+  const numeric = rows.every((tr) => val(tr) !== '' && /^[-+]?[\d.,]+%?$/.test(val(tr)));
+  rows.sort((a, b) => {
+    const va = val(a), vb = val(b);
+    const cmp = numeric
+      ? (parseFloat(va.replace(/,/g, '')) || 0) - (parseFloat(vb.replace(/,/g, '')) || 0)
+      : va.localeCompare(vb, 'zh-Hans-CN', { numeric: true });
+    return dir === 'asc' ? cmp : -cmp;
+  });
+  rows.forEach((tr) => tbody.appendChild(tr));
+  $$('thead th', table).forEach((x) => x.classList.remove('sort-asc', 'sort-desc'));
+  th.classList.add(dir === 'asc' ? 'sort-asc' : 'sort-desc');
+  tableSortState = { table, idx, dir };
+}
+function startColResize(e, table, ths, th) {
+  e.preventDefault();
+  e.stopPropagation();
+  const startX = e.clientX;
+  const widths = ths.map((t) => t.getBoundingClientRect().width);
+  table.style.tableLayout = 'fixed';
+  table.style.width = table.getBoundingClientRect().width + 'px';
+  ths.forEach((t, i) => { t.style.width = widths[i] + 'px'; });
+  const idx = ths.indexOf(th);
+  const w0 = widths[idx];
+  const move = (ev) => { th.style.width = Math.max(40, w0 + ev.clientX - startX) + 'px'; };
+  const up = () => { window.removeEventListener('mousemove', move); window.removeEventListener('mouseup', up); };
+  window.addEventListener('mousemove', move);
+  window.addEventListener('mouseup', up);
+}
+
+// ---------- 演示模式（F10）：按 h1/h2 分页放映 ----------
+let presentMode = false;
+let presentSlides = [];
+let presentIdx = 0;
+let blackoutOn = false;
+let outlineOverlayOn = false;
+let presentBarEl = null;
+let presentOutlineEl = null;
+let blackoutEl = null;
+
+function ensurePresentDom() {
+  if (!presentBarEl) {
+    presentBarEl = document.createElement('div');
+    presentBarEl.id = 'present-bar';
+    document.body.appendChild(presentBarEl);
+  }
+  if (!blackoutEl) {
+    blackoutEl = document.createElement('div');
+    blackoutEl.id = 'blackout';
+    blackoutEl.hidden = true;
+    blackoutEl.addEventListener('click', toggleBlackout);
+    document.body.appendChild(blackoutEl);
+  }
+  if (!presentOutlineEl) {
+    presentOutlineEl = document.createElement('div');
+    presentOutlineEl.id = 'present-outline';
+    document.body.appendChild(presentOutlineEl);
+  }
+}
+function enterPresent() {
+  if (writeEl.hidden || presentMode) return;
+  ensurePresentDom();
+  presentMode = true;
+  document.body.classList.add('present-mode');
+  presentSlides = outlineItems.filter((i) => i.level <= 2);
+  if (!presentSlides.length) presentSlides = outlineItems.slice(0, 1);
+  if (!presentSlides.length) { exitPresent(); return; }
+  // 从当前滚动位置就近开始
+  const st = contentWrap.scrollTop;
+  presentIdx = 0;
+  presentSlides.forEach((s, i) => {
+    const top = s.el.getBoundingClientRect().top + contentWrap.scrollTop
+      - contentWrap.getBoundingClientRect().top;
+    if (top <= st + 60) presentIdx = i;
+  });
+  try { document.documentElement.requestFullscreen(); } catch {}
+  updatePresentBar();
+  renderPresentOutline();
+  goToSlide(presentIdx, false);
+  showToast('演示模式：→/空格 下一页 · ← 上一页 · O 大纲 · B 黑屏 · Esc 退出', 4000);
+}
+function exitPresent() {
+  presentMode = false;
+  blackoutOn = false;
+  outlineOverlayOn = false;
+  document.body.classList.remove('present-mode', 'blackout');
+  if (presentBarEl) presentBarEl.hidden = true;
+  if (blackoutEl) blackoutEl.hidden = true;
+  if (presentOutlineEl) presentOutlineEl.hidden = true;
+  if (document.fullscreenElement) document.exitFullscreen().catch(() => {});
+  if (currentFile) contentWrap.scrollTop = scrollMemory.get(currentFile) || contentWrap.scrollTop;
+}
+function goToSlide(i) {
+  if (!presentSlides.length) return;
+  presentIdx = Math.max(0, Math.min(presentSlides.length - 1, i));
+  const el = presentSlides[presentIdx].el;
+  if (el) {
+    const y = el.getBoundingClientRect().top - contentWrap.getBoundingClientRect().top
+      + contentWrap.scrollTop;
+    contentWrap.scrollTo({ top: Math.max(0, y), behavior: 'auto' });
+  }
+  updatePresentBar();
+  updatePresentOutline();
+}
+function presentStep(dir) { goToSlide(presentIdx + dir); }
+function updatePresentBar() {
+  if (!presentBarEl) return;
+  presentBarEl.hidden = false;
+  presentBarEl.textContent = `${presentIdx + 1} / ${presentSlides.length} · ${presentSlides[presentIdx].text}`;
+}
+function updatePresentOutline() {
+  if (!presentOutlineEl) return;
+  presentOutlineEl.hidden = !outlineOverlayOn;
+  presentOutlineEl.innerHTML = '';
+  for (let i = 0; i < presentSlides.length; i++) {
+    const row = document.createElement('div');
+    row.className = 'po-row' + (i === presentIdx ? ' active' : '');
+    row.textContent = `${i + 1}. ${presentSlides[i].text}`;
+    row.addEventListener('click', () => goToSlide(i));
+    presentOutlineEl.appendChild(row);
+  }
+}
+function toggleBlackout() {
+  blackoutOn = !blackoutOn;
+  if (blackoutEl) blackoutEl.hidden = !blackoutOn;
+}
+function togglePresentOutline() {
+  outlineOverlayOn = !outlineOverlayOn;
+  updatePresentOutline();
+}
+
+// ---------- 偏好设置面板（⌘,）：字号 / 行距 / 内容宽度 ----------
+function applyPrefs() {
+  const html = document.documentElement;
+  if (cfg && cfg.fontSize) html.style.setProperty('--pref-fs', `${cfg.fontSize}px`);
+  else html.style.removeProperty('--pref-fs');
+  if (cfg && cfg.lineHeight) html.style.setProperty('--pref-lh', String(cfg.lineHeight));
+  else html.style.removeProperty('--pref-lh');
+  if (cfg && cfg.contentWidth) html.style.setProperty('--pref-w', `${cfg.contentWidth}px`);
+  else html.style.removeProperty('--pref-w');
+}
+
+// ---------- 大纲右键菜单 ----------
+function computeSectionSource(it) {
+  if (!rawContent) return '';
+  const lines = rawContent.split('\n');
+  const prefix = '#'.repeat(it.level) + ' ';
+  let start = -1;
+  for (let i = 0; i < lines.length; i++) {
+    const t = lines[i].trim();
+    if (t.startsWith(prefix) && t.slice(prefix.length).trim() === it.text) { start = i; break; }
+  }
+  if (start === -1) return '';
+  let end = lines.length;
+  for (let i = start + 1; i < lines.length; i++) {
+    const t = lines[i].trim();
+    if (/^#{1,6}\s/.test(t)) {
+      const lv = t.match(/^#+/)[0].length;
+      if (lv <= it.level) { end = i; break; }
+    }
+  }
+  return lines.slice(start, end).join('\n');
+}
+
+// ---------- mini-map 密度条 ----------
+let miniBlocksBuilt = false;
+function buildMiniMap() {
+  const box = $('#outline-mini');
+  const blocks = $('#mini-blocks');
+  if (!box || !blocks) return;
+  if (writeEl.hidden || !outlineItems.length) { box.hidden = true; return; }
+  box.hidden = false;
+  const total = writeEl.scrollHeight || 1;
+  blocks.innerHTML = '';
+  let prevTop = 0;
+  for (let i = 0; i < outlineItems.length; i++) {
+    const it = outlineItems[i];
+    const top = it.el.offsetTop;
+    const nextTop = outlineItems[i + 1]?.el.offsetTop ?? total;
+    const h = Math.max(3, ((nextTop - prevTop) / total) * 100);
+    const seg = document.createElement('div');
+    seg.className = 'mini-seg' + (it.level <= 2 ? ' major' : '');
+    seg.style.height = h + '%';
+    seg.title = `${it.text}（${fmtCount(it.words || 0)} 字）`;
+    seg.dataset.id = it.id;
+    seg.addEventListener('click', () => scrollToHeading(it.id, true));
+    blocks.appendChild(seg);
+    prevTop = top;
+  }
+  miniBlocksBuilt = true;
+  updateMiniMarker();
+}
+function updateMiniMarker() {
+  const box = $('#outline-mini');
+  const marker = $('#mini-marker');
+  if (!box || box.hidden || !marker) return;
+  const max = contentWrap.scrollHeight - contentWrap.clientHeight;
+  const frac = max > 0 ? contentWrap.scrollTop / max : 0;
+  const viewFrac = contentWrap.clientHeight / contentWrap.scrollHeight;
+  marker.style.top = (frac * 100) + '%';
+  marker.style.height = (Math.min(100, viewFrac * 100)) + '%';
+}
+$('#outline-mini')?.addEventListener('click', (e) => {
+  const rect = $('#mini-blocks').getBoundingClientRect();
+  const frac = Math.max(0, Math.min(1, (e.clientY - rect.top) / rect.height));
+  const max = contentWrap.scrollHeight - contentWrap.clientHeight;
+  contentWrap.scrollTo({ top: frac * max, behavior: 'auto' });
+});
 
 // ---------- 大纲 / [TOC] ----------
 let outlineQuery = '';
@@ -879,6 +1176,7 @@ async function renderFile(p) {
   writeEl.innerHTML = html;
   fixMedia();
   applyImageSizes();
+  enhanceTables();
   applyCallouts();
   // 块级公式 / mermaid / markmap 由 fence 通道进入，这里剥掉外层的 pre>code 外壳
   $$('pre > code', writeEl).forEach((code) => {
@@ -1292,11 +1590,26 @@ $('#find-next').addEventListener('click', searchNext);
 $('#find-close').addEventListener('click', () => toggleFindBar(false));
 
 document.addEventListener('keydown', (e) => {
+  if (presentMode) {
+    if (e.key === 'Escape') { exitPresent(); e.preventDefault(); return; }
+    if (e.key === 'ArrowRight' || e.key === ' ' || e.key === 'PageDown') { presentStep(1); e.preventDefault(); return; }
+    if (e.key === 'ArrowLeft' || e.key === 'PageUp') { presentStep(-1); e.preventDefault(); return; }
+    if (e.key.toLowerCase() === 'b') { toggleBlackout(); e.preventDefault(); return; }
+    if (e.key.toLowerCase() === 'o') { togglePresentOutline(); e.preventDefault(); return; }
+    return;
+  }
   if (e.key === 'Escape') {
     if (!lightboxEl.hidden) lightboxEl.hidden = true;
     else if (!qoEl.hidden) toggleQuickOpen(false);
     else if (!findBarEl.hidden) toggleFindBar(false);
   }
+});
+
+// 演示模式点击翻页（链接/按钮除外）
+writeEl.addEventListener('click', (e) => {
+  if (!presentMode) return;
+  if (e.target.closest('a, button, .col-resizer, .heading-anchor')) return;
+  presentStep(1);
 });
 
 // 用户主动滚动后不再自动对齐
@@ -1765,6 +2078,54 @@ function showToast(msg, ms = 2600) {
   toastTimer = setTimeout(() => { toastEl.hidden = true; }, ms);
 }
 
+// ---------- 偏好设置面板（⌘,）：字号 / 行距 / 内容宽度 ----------
+const settingsEl = $('#settings');
+function toggleSettings(force) {
+  const show = force !== undefined ? force : settingsEl.hidden;
+  settingsEl.hidden = !show;
+  if (show) syncSettingsUI();
+}
+function syncSettingsUI() {
+  $('#set-fs').value = cfg.fontSize || 16;
+  $('#set-lh').value = Math.round((cfg.lineHeight || 1.6) * 100);
+  $('#set-cw').value = cfg.contentWidth || 860;
+  $('#val-fs').textContent = cfg.fontSize ? cfg.fontSize + 'px' : '默认';
+  $('#val-lh').textContent = (cfg.lineHeight || 1.6).toFixed(2);
+  $('#val-cw').textContent = cfg.contentWidth ? cfg.contentWidth + 'px' : '默认';
+}
+$('#set-fs').addEventListener('input', (e) => {
+  cfg.fontSize = +e.target.value;
+  applyPrefs(); syncSettingsUI(); mdr.setCfg({ fontSize: cfg.fontSize });
+});
+$('#set-lh').addEventListener('input', (e) => {
+  cfg.lineHeight = +e.target.value / 100;
+  applyPrefs(); syncSettingsUI(); mdr.setCfg({ lineHeight: cfg.lineHeight });
+});
+$('#set-cw').addEventListener('input', (e) => {
+  cfg.contentWidth = +e.target.value;
+  applyPrefs(); syncSettingsUI(); mdr.setCfg({ contentWidth: cfg.contentWidth });
+});
+$('#set-reset').addEventListener('click', () => {
+  cfg.fontSize = null; cfg.lineHeight = null; cfg.contentWidth = null;
+  mdr.setCfg({ fontSize: null, lineHeight: null, contentWidth: null });
+  applyPrefs(); syncSettingsUI();
+});
+
+// ---------- 大纲右键菜单 ----------
+outlineEl.addEventListener('contextmenu', (e) => {
+  const row = e.target.closest('.outline-item');
+  if (!row) return;
+  e.preventDefault();
+  const it = outlineItems.find((i) => i.id === row.dataset.id);
+  if (!it || !currentFile) return;
+  mdr.showOutlineMenu(e.screenX, e.screenY, {
+    id: it.id,
+    text: it.text,
+    file: currentFile,
+    sectionSource: computeSectionSource(it),
+  });
+});
+
 // ---------- 欢迎页 ----------
 $('#welcome-open-file').addEventListener('click', () => mdr.openFileDlg());
 $('#welcome-open-folder').addEventListener('click', () => mdr.openFolderDlg());
@@ -1798,6 +2159,8 @@ mdr.on('menu:cross-search', () => { switchPanel('search'); $('#cross-search-inpu
 mdr.on('menu:toggle-source', () => setSourceMode(!sourceMode));
 mdr.on('menu:focus-mode', () => setFocusMode(!focusMode));
 mdr.on('menu:panel', (t) => switchPanel(t));
+mdr.on('menu:toggle-settings', () => toggleSettings());
+mdr.on('menu:present', () => enterPresent());
 mdr.on('menu:tab-index', (i) => { const t = openTabs[i]; if (t) switchTab(t); });
 mdr.on('menu:tab-prev', () => cycleTab(-1));
 mdr.on('menu:tab-next', () => cycleTab(1));
@@ -1844,6 +2207,7 @@ async function init() {
   if (cfg.sidebarWidth) sidebarEl.style.width = `${cfg.sidebarWidth}px`;
   expandedDirs = new Set(cfg.expandedDirs || []);
   document.body.classList.toggle('show-numbering', cfg.showNumbering === true);
+  applyPrefs();
   const sortBtn = $('#btn-sort');
   if (cfg.treeSort === 'mtime') {
     sortBtn.title = '排序：修改时间';
@@ -1957,6 +2321,10 @@ window.__mdrDebug = {
   exitImageCapture,
   setNumbering,
   setCjkSpacing,
+  enterPresent,
+  exitPresent,
+  toggleBlackout,
+  togglePresentOutline,
   cacheInfo: () => ({ size: docCache.size, keys: [...docCache.keys()].map(fileName) }),
   state: () => ({
     currentFile,

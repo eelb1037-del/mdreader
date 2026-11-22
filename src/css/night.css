@@ -153,3 +153,9 @@ html[data-theme="dark"] pre[data-lang]::after { color: #777; }
 
 html[data-theme="dark"] #write .md-markmap { background: #2b3035; border-color: #3f4549; }
 html[data-theme="dark"] #write .callout { background: color-mix(in srgb, var(--callout-color) 12%, transparent); }
+
+html[data-theme="dark"] #write a.wiki-link {
+  color: #a3d5fe;
+  border-bottom: 1px dashed rgba(163, 213, 254, 0.5);
+}
+html[data-theme="dark"] #write table thead th { box-shadow: inset 0 -1px 0 var(--md-table-border); }

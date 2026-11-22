@@ -17,6 +17,8 @@ const SAFE_EVENTS = new Set([
   'menu:tab-prev',
   'menu:tab-next',
   'menu:panel',
+  'menu:toggle-settings',
+  'menu:present',
   'menu:toggle-numbering',
   'menu:toggle-cjk-spacing',
   'menu:theme',
@@ -41,6 +43,7 @@ contextBridge.exposeInMainWorld('mdr', {
   openSystem: (p) => ipcRenderer.invoke('shell:openPath', p),
   showTreeMenu: (x, y, info) => ipcRenderer.send('ctx:tree', x, y, info),
   showContentMenu: (x, y, info) => ipcRenderer.send('ctx:content', x, y, info),
+  showOutlineMenu: (x, y, info) => ipcRenderer.send('ctx:outline', x, y, info),
   // 配置
   getCfg: () => ipcRenderer.invoke('cfg:get'),
   setCfg: (patch) => ipcRenderer.invoke('cfg:set', patch),

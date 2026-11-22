@@ -13,6 +13,10 @@ const nrm = (p) => String(p || '').replace(/\\/g, '/');
 process.env.ELECTRON_DISABLE_SECURITY_WARNINGS = 'true';
 
 app.setName(APP_NAME);
+// 测试隔离：MDR_TEST=1 时使用独立 userData（不与用户正式会话争单实例锁/配置）
+if (process.env.MDR_TEST) {
+  app.setPath('userData', path.join(app.getPath('userData'), 'test-profile'));
+}
 app.setAboutPanelOptions({
   applicationName: APP_NAME,
   applicationVersion: '1.0.3',
@@ -383,6 +387,15 @@ function popupContentMenu(win, x, y, info) {
   Menu.buildFromTemplate(items).popup({ window: win, x, y });
 }
 
+function popupOutlineMenu(win, x, y, info) {
+  if (!win || win.isDestroyed()) return;
+  Menu.buildFromTemplate([
+    { label: '复制标题文本', click: () => clipboard.writeText(info.text) },
+    { label: '复制锚点链接', click: () => clipboard.writeText(`${info.file}#${info.id}`) },
+    { label: '复制整节源码', click: () => clipboard.writeText(info.sectionSource || '') },
+  ]).popup({ window: win, x, y });
+}
+
 // ---------- 窗口 ----------
 function createWindow() {
   const last = [...wins.values()].pop();
@@ -537,6 +550,9 @@ function buildMenu() {
         { type: 'separator' },
         { label: '源代码模式', accelerator: 'CmdOrCtrl+/', click: () => sendFocused('menu:toggle-source') },
         { label: '专注模式', accelerator: 'F8', click: () => sendFocused('menu:focus-mode') },
+        { label: '演示模式', accelerator: 'F10', click: () => sendFocused('menu:present') },
+        { type: 'separator' },
+        { label: '偏好设置…', accelerator: 'CmdOrCtrl+,', click: () => sendFocused('menu:toggle-settings') },
         { type: 'separator' },
         { label: '标题自动编号', type: 'checkbox', checked: cfg.showNumbering === true, click: (mi) => { cfg.showNumbering = mi.checked; saveCfg(); sendAll('menu:toggle-numbering', mi.checked); } },
         { label: '中英文加空格', type: 'checkbox', checked: cfg.cjkSpacing === true, click: (mi) => { cfg.cjkSpacing = mi.checked; saveCfg(); sendAll('menu:toggle-cjk-spacing', mi.checked); } },
@@ -752,6 +768,7 @@ function registerIpc() {
   });
   ipcMain.on('ctx:tree', (e, x, y, info) => popupTreeMenu(BrowserWindow.fromWebContents(e.sender), x, y, info));
   ipcMain.on('ctx:content', (e, x, y, info) => popupContentMenu(BrowserWindow.fromWebContents(e.sender), x, y, info));
+  ipcMain.on('ctx:outline', (e, x, y, info) => popupOutlineMenu(BrowserWindow.fromWebContents(e.sender), x, y, info));
   ipcMain.on('renderer:ready', (e) => {
     const win = BrowserWindow.fromWebContents(e.sender);
     if (cfg.lastFolder) watchTree(cfg.lastFolder);

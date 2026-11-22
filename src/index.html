@@ -42,6 +42,7 @@
         </div>
         <div id="outline-crumb" hidden></div>
         <div id="outline" class="tree" tabindex="0"></div>
+        <div id="outline-mini" hidden><div id="mini-blocks"></div><div id="mini-marker"></div></div>
       </div>
       <div id="panel-search" class="panel">
         <input id="cross-search-input" type="text" placeholder="在当前文件夹所有文档中搜索…" spellcheck="false">
@@ -87,6 +88,13 @@
     <button id="find-prev" title="上一个 (⇧↩)">↑</button>
     <button id="find-next" title="下一个 (↩)">↓</button>
     <button id="find-close" title="关闭 (Esc)">✕</button>
+  </div>
+
+  <div id="settings" hidden>
+    <div class="set-row"><label>字号 <span id="val-fs">默认</span></label><input id="set-fs" type="range" min="13" max="24" step="1"></div>
+    <div class="set-row"><label>行距 <span id="val-lh">1.60</span></label><input id="set-lh" type="range" min="140" max="220" step="5"></div>
+    <div class="set-row"><label>内容宽度 <span id="val-cw">默认</span></label><input id="set-cw" type="range" min="700" max="1400" step="20"></div>
+    <button id="set-reset">恢复默认</button>
   </div>
 
   <div id="lightbox" hidden><img id="lightbox-img" alt=""></div>

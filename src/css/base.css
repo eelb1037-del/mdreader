@@ -826,3 +826,139 @@ body.capture-mode #app-body,
 body.capture-mode #content-col,
 body.capture-mode #content-wrap { display: block; height: auto; overflow: visible; }
 body.capture-mode #content-wrap ::-webkit-scrollbar { display: none; }
+
+
+/* ---------- 演示模式（F10） ---------- */
+body.present-mode #sidebar,
+body.present-mode #resizer,
+body.present-mode #tabbar,
+body.present-mode #titlebar,
+body.present-mode #footer,
+body.present-mode #find-bar,
+body.present-mode #quick-open,
+body.present-mode #toast,
+body.present-mode #link-preview,
+body.present-mode #settings { display: none !important; }
+body.present-mode #app-body,
+body.present-mode #content-col,
+body.present-mode #content-wrap { display: block; height: 100%; overflow: auto; }
+body.present-mode #write { max-width: none; padding: 14vh 16vw 30vh; zoom: 1.35; }
+body.present-mode #write h1, body.present-mode #write h2 { margin-top: 45vh; }
+body.present-mode #write h1:first-child { margin-top: 0; }
+#present-bar {
+  position: fixed;
+  bottom: 18px;
+  left: 50%;
+  transform: translateX(-50%);
+  max-width: 70%;
+  padding: 6px 16px;
+  border-radius: 6px;
+  background: rgba(40, 44, 48, 0.85);
+  color: #ddd;
+  font-size: 13px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  z-index: 300;
+  user-select: none;
+}
+#present-bar[hidden] { display: none; }
+#blackout {
+  position: fixed;
+  inset: 0;
+  background: #000;
+  z-index: 500;
+  cursor: pointer;
+}
+#blackout[hidden] { display: none; }
+#present-outline {
+  position: fixed;
+  right: 4vw;
+  top: 12vh;
+  bottom: 12vh;
+  width: 340px;
+  overflow: auto;
+  background: rgba(40, 44, 48, 0.94);
+  border-radius: 10px;
+  padding: 14px;
+  z-index: 300;
+}
+#present-outline[hidden] { display: none; }
+#present-outline .po-row {
+  padding: 8px 12px;
+  color: #ccc;
+  font-size: 15px;
+  cursor: pointer;
+  border-radius: 6px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+#present-outline .po-row:hover { background: rgba(255, 255, 255, 0.1); }
+#present-outline .po-row.active { color: #fff; background: rgba(77, 139, 219, 0.55); }
+
+/* ---------- 偏好设置面板 ---------- */
+#settings {
+  position: fixed;
+  top: 56px;
+  right: 18px;
+  width: 300px;
+  padding: 14px 16px;
+  border-radius: 10px;
+  background: var(--side-bg);
+  border: 1px solid var(--side-border);
+  box-shadow: 0 8px 30px rgba(0, 0, 0, 0.25);
+  z-index: 150;
+  font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif;
+}
+#settings[hidden] { display: none; }
+#settings .set-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 10px 0;
+  font-size: 12px;
+  color: var(--side-text);
+}
+#settings .set-row label { flex: none; width: 104px; }
+#settings .set-row input[type=range] { flex: 1; accent-color: var(--accent); }
+#settings .set-row span { min-width: 52px; text-align: right; color: var(--side-text-dim); }
+#set-reset {
+  width: 100%;
+  margin-top: 6px;
+  padding: 6px;
+  border: 1px solid var(--side-border);
+  background: transparent;
+  color: var(--side-text-dim);
+  border-radius: 6px;
+  font-size: 12px;
+  cursor: pointer;
+}
+#set-reset:hover { color: var(--accent); border-color: var(--accent); }
+
+/* ---------- mini-map 密度条 ---------- */
+#panel-outline { display: flex; flex-direction: column; }
+#panel-outline #outline { flex: 1; min-height: 0; overflow: auto; }
+#outline-mini {
+  flex: none;
+  height: 52px;
+  margin: 0 8px 8px;
+  border: 1px solid var(--side-border);
+  border-radius: 5px;
+  position: relative;
+  overflow: hidden;
+  cursor: pointer;
+}
+#outline-mini[hidden] { display: none; }
+#mini-blocks { position: absolute; inset: 0; display: flex; flex-direction: column; }
+#mini-blocks .mini-seg { width: 100%; background: color-mix(in srgb, var(--side-text-dim) 28%, transparent); }
+#mini-blocks .mini-seg.major { background: color-mix(in srgb, var(--accent) 40%, transparent); }
+#mini-marker {
+  position: absolute;
+  left: 0;
+  right: 0;
+  background: color-mix(in srgb, var(--accent) 30%, transparent);
+  border-top: 1px solid var(--accent);
+  border-bottom: 1px solid var(--accent);
+  pointer-events: none;
+}
