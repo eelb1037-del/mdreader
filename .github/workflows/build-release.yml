@@ -1,0 +1,85 @@
+name: build-release
+
+on:
+  workflow_dispatch:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    strategy:
+      matrix:
+        include:
+          - runner: macos-15
+            artifact: MDReader-macOS-arm64
+            archive: dist-out/MDReader-darwin-arm64/MDReader-v*-macOS-arm64.zip
+          - runner: windows-latest
+            artifact: MDReader-windows-x64-portable
+            archive: MDReader-windows-x64-portable.zip
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+
+      - name: 核对版本与 Git 标签
+        if: startsWith(github.ref, 'refs/tags/')
+        shell: bash
+        run: test "$GITHUB_REF_NAME" = "v$(node -p "require('./package.json').version")"
+
+      - run: npm ci
+      - run: npm test
+
+      - name: 构建并验证 macOS arm64
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          npm run package
+          app=dist-out/MDReader-darwin-arm64/MDReader.app
+          node scripts/smoke-package.mjs "$app/Contents/MacOS/Electron" "$app/Contents/Resources/app"
+
+      - name: 构建并验证 Windows x64
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          npm run build
+          npx electron-packager . MDReader --platform=win32 --arch=x64 `
+            --out=dist-out-win --overwrite --icon=packaging/MDReader.ico `
+            --win32metadata.CompanyName=mdreader --win32metadata.ProductName=MDReader `
+            --ignore=^/node_modules --ignore=^/dist-out --ignore=^/dist-out-win `
+            --ignore=^/scripts --ignore=^/packaging --ignore=^/test --ignore=^/\.github
+          $app = "dist-out-win/MDReader-win32-x64"
+          node scripts/smoke-package.mjs "$app/MDReader.exe" "$app/resources/app"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Compress-Archive -Path $app -DestinationPath MDReader-windows-x64-portable.zip
+
+      - uses: actions/upload-artifact@v5
+        with:
+          name: ${{ matrix.artifact }}
+          path: ${{ matrix.archive }}
+          if-no-files-found: error
+
+  attach:
+    if: startsWith(github.ref, 'refs/tags/')
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v5
+        with:
+          path: archives
+          merge-multiple: true
+
+      - name: 上传到同名 Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" >/dev/null; then
+            gh release upload "$GITHUB_REF_NAME" archives/*.zip --repo "$GITHUB_REPOSITORY"
+          fi

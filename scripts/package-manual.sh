@@ -7,20 +7,26 @@ cd "$(dirname "$0")/.."
 
 APP_DIR="dist-out/MDReader-darwin-arm64"
 APP="$APP_DIR/MDReader.app"
+VERSION=$(node -p "require('./package.json').version")
+ZIP="$APP_DIR/MDReader-v$VERSION-macOS-arm64.zip"
+if [ "$(uname -s)" != Darwin ] || [ "$(uname -m)" != arm64 ]; then
+  echo "需要在 Apple Silicon Mac 上构建" >&2
+  exit 1
+fi
 
 # 1. 构建前端 bundle
 npm run build
 
 # 2. 复制 Electron 运行时
-rm -rf "$APP_DIR"
+rm -rf "$APP"
 mkdir -p "$APP_DIR"
 cp -R node_modules/electron/dist/Electron.app "$APP"
 
 # 3. 注入应用源码（Electron 会优先加载 Contents/Resources/app/）
 RES="$APP/Contents/Resources/app"
 mkdir -p "$RES"
-cp main.js preload.js package.json "$RES/"
-cp -R src "$RES/src"
+cp main.js preload.js local-access.js package.json "$RES/"
+cp -R src samples "$RES/"
 
 # 4. 修改 Info.plist
 PLIST="$APP/Contents/Info.plist"
@@ -29,6 +35,8 @@ PB=/usr/libexec/PlistBuddy
 "$PB" -c "Set :CFBundleDisplayName MDReader" "$PLIST" 2>/dev/null || \
   "$PB" -c "Add :CFBundleDisplayName string MDReader" "$PLIST"
 "$PB" -c "Set :CFBundleIdentifier com.local.mdreader" "$PLIST"
+"$PB" -c "Set :CFBundleShortVersionString $VERSION" "$PLIST"
+"$PB" -c "Set :CFBundleVersion $VERSION" "$PLIST"
 
 # .md 文档关联（Alternate：不抢占系统默认，可右键"打开方式"选择）
 "$PB" -c "Add :CFBundleDocumentTypes array" "$PLIST" 2>/dev/null || true
@@ -69,5 +77,10 @@ fi
 # 5. ad-hoc 重签名（本地修改过 plist，原签名失效）
 codesign --force --deep --sign - "$APP" 2>/dev/null
 
-echo "打包完成：$APP"
-du -sh "$APP"
+codesign --verify --deep --strict "$APP"
+TEMP_DIR=$(mktemp -d "$APP_DIR/.archive.XXXXXXXX")
+trap 'rm -rf "$TEMP_DIR"' EXIT
+ditto -c -k --sequesterRsrc --keepParent "$APP" "$TEMP_DIR/MDReader.zip"
+mv "$TEMP_DIR/MDReader.zip" "$ZIP"
+echo "打包完成：$ZIP"
+du -sh "$ZIP"

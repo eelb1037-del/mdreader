@@ -24,6 +24,13 @@ const SAFE_EVENTS = new Set([
   'menu:theme',
 ]);
 
+window.addEventListener('drop', (event) => {
+  if (!event.isTrusted) return;
+  event.preventDefault();
+  const paths = Array.from(event.dataTransfer?.files || [], (file) => webUtils.getPathForFile(file)).filter(Boolean);
+  if (paths.length) ipcRenderer.invoke('app:drop', paths);
+}, true);
+
 contextBridge.exposeInMainWorld('mdr', {
   // 文件系统
   readFile: (p) => ipcRenderer.invoke('fs:readFile', p),
@@ -31,7 +38,9 @@ contextBridge.exposeInMainWorld('mdr', {
   listAllMd: (root) => ipcRenderer.invoke('fs:listAllMd', root),
   searchFolder: (root, query) => ipcRenderer.invoke('fs:searchFolder', root, query),
   watchTree: (p) => ipcRenderer.invoke('app:watchTree', p),
-  openPath: (p) => ipcRenderer.invoke('app:openPath', p),
+  openPath: (p, anchor, request) => ipcRenderer.invoke('app:openPath', p, anchor, request),
+  openRecent: (p, request) => ipcRenderer.invoke('app:openRecent', p, request),
+  closeTab: (p) => ipcRenderer.invoke('app:closeTab', p),
   activateTab: (p) => ipcRenderer.invoke('app:activateTab', p),
   closeWindow: () => ipcRenderer.invoke('app:closeWindow'),
   newWindow: () => ipcRenderer.invoke('app:newWindow'),
@@ -47,10 +56,6 @@ contextBridge.exposeInMainWorld('mdr', {
   // 配置
   getCfg: () => ipcRenderer.invoke('cfg:get'),
   setCfg: (patch) => ipcRenderer.invoke('cfg:set', patch),
-  // 拖拽文件路径
-  pathForFile: (file) => {
-    try { return webUtils.getPathForFile(file); } catch { return null; }
-  },
   // 主进程事件
   on: (channel, cb) => {
     if (!SAFE_EVENTS.has(channel)) return;

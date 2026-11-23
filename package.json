@@ -1,7 +1,7 @@
 {
   "name": "mdreader",
   "productName": "MDReader",
-  "version": "1.0.0",
+  "version": "1.0.5",
   "private": true,
   "description": "Typora 风格的本地 Markdown 阅读器",
   "main": "main.js",
@@ -14,7 +14,8 @@
     "build": "node scripts/copy-assets.js && esbuild src/renderer.js --bundle --format=iife --outfile=src/dist/bundle.js --charset=utf8 --log-level=warning",
     "start": "npm run build && electron .",
     "debug": "npm run build && electron . --remote-debugging-port=9222",
-    "package": "npm run build && electron-packager . MDReader --platform=darwin --arch=arm64 --overwrite --out=dist-out --app-bundle-id=com.local.mdreader --extend-info=packaging/extend-info.plist --ignore=^/node_modules --ignore=^/dist-out --ignore=^/samples --ignore=^/scripts --ignore=^/packaging --ignore=^/\\.verify --ignore=^/\\.gitignore"
+    "package": "bash scripts/package-manual.sh",
+    "test": "node --test"
   },
   "dependencies": {
     "highlight.js": "^11.12.0",

@@ -1,7 +1,8 @@
 // cdp-verify.mjs — 通过 CDP 驱动 MDReader 做视觉验收，截图落盘到 .verify/
-// 用法: node scripts/cdp-verify.mjs
+// 先运行 npm run debug -- samples/sample.md，再运行 node scripts/cdp-verify.mjs
 import fs from 'node:fs';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 
 const OUT_DIR = path.join(process.cwd(), '.verify');
 fs.mkdirSync(OUT_DIR, { recursive: true });
@@ -48,9 +49,8 @@ async function scrollToId(id) {
   await evaluate(`document.querySelector('#content-wrap').scrollTop -= 30`);
 }
 
-const ROOT = '/Users/eelb1037/Documents/zcode/极摩客M8管理';
-const SAMPLE = path.join(ROOT, 'md-reader', 'samples', 'sample.md');
-const TABLE_DOC = path.join(ROOT, 'RSS部署方案-FreshRSS+RSSHub.md');
+const SAMPLE = fileURLToPath(new URL('../samples/sample.md', import.meta.url));
+// 启动时用样例文档作为命令行参数，授权该文件所在目录。
 
 // 0. 强制浅色（系统当前为深色），打开样例
 await evaluate(`window.__mdrDebug.setTheme('light')`);
@@ -101,11 +101,6 @@ await evaluate(`window.__mdrDebug.find('attention')`);
 await sleep(400);
 await shot('20-dark-find');
 await evaluate(`window.__mdrDebug.findClose()`);
-
-// 9. 真实文档（RSS 方案，表格+ASCII图）
-await evaluate(`window.__mdrDebug.open(${JSON.stringify(TABLE_DOC)})`);
-await sleep(1500);
-await shot('21-real-doc');
 
 ws.close();
 console.log('done ->', OUT_DIR);

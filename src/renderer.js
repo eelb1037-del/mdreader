@@ -57,6 +57,7 @@ let outlineItems = [];
 let userInteracted = false;
 let toastTimer = null;
 let renderSeq = 0;
+let requestedFile = null;
 const scrollMemory = new Map();
 let sourceMode = false;
 let focusMode = false;
@@ -67,13 +68,13 @@ let qoFiltered = [];
 let qoActive = 0;
 let openTabs = [];
 // 已渲染文档 LRU 缓存：切换标签零重绘（含 Mermaid/KaTeX 产物）
-const docCache = new Map(); // path -> { container: HTMLDivElement|null, mtimeMs }
+const docCache = new Map(); // path -> { container: HTMLDivElement|null, revision }
 const DOC_CACHE_MAX = 6;
 
 function parkCurrentDoc() {
   if (!currentFile) return;
-  let entry = docCache.get(currentFile);
-  if (!entry) { entry = { container: null, mtimeMs: 0 }; docCache.set(currentFile, entry); }
+  const entry = docCache.get(currentFile);
+  if (!entry) { writeEl.replaceChildren(); return; }
   if (!entry.container) entry.container = document.createElement('div');
   while (writeEl.firstChild) entry.container.appendChild(writeEl.firstChild);
   docCache.delete(currentFile); // LRU bump
@@ -121,28 +122,34 @@ function slugify(s) {
 // ---------- 路径工具 ----------
 function dirOf(p) {
   const i = p.lastIndexOf('/');
-  return i <= 0 ? '/' : p.slice(0, i);
+  if (i <= 0) return '/';
+  return i === 2 && /^[a-z]:/i.test(p) ? p.slice(0, 3) : p.slice(0, i);
 }
+
 function fileName(p) {
   const i = p.lastIndexOf('/');
   return i === -1 ? p : p.slice(i + 1);
 }
-function pathJoin(base, rel) {
-  const isAbs = rel.startsWith('/');
-  const parts = (isAbs ? rel : `${base}/${rel}`).split('/');
-  const out = [];
-  for (const seg of parts) {
-    if (!seg || seg === '.') continue;
-    if (seg === '..') out.pop();
-    else out.push(seg);
-  }
-  return '/' + out.join('/');
-}
+
 function decodePart(s) {
   try { return decodeURIComponent(s); } catch { return s; }
 }
-function mdrUrlFor(abs) {
-  return 'mdr://local/' + encodeURIComponent(abs);
+
+function localHref(href, base) {
+  if (!href) return null;
+  let p = href.trim();
+  if (/^file:/i.test(p)) {
+    try {
+      const u = new URL(p);
+      p = (u.hostname ? '//' + u.hostname : '') + u.pathname.replace(/^\/(?=[a-z]:\/)/i, '');
+    } catch { return null; }
+  } else if (/^\/\//.test(p) || (/^[a-z][a-z\d+.-]*:/i.test(p) && !/^[a-z]:[\\/]/i.test(p))) {
+    return null;
+  }
+  p = nrmPath(decodePart(p));
+  if (!p) return null;
+  if (/^(?:\/|[a-z]:\/)/i.test(p)) return p;
+  return base ? base.replace(/\/$/, '') + '/' + p : null;
 }
 
 // ---------- MarkdownIt ----------
@@ -282,36 +289,33 @@ md.renderer.rules.wiki_link = (tokens, idx) => {
   return `<a class="wiki-link" data-wiki="${md.utils.escapeHtml(t.meta.target)}" href="#">${md.utils.escapeHtml(t.content)}</a>`;
 };
 
-// 去掉 md 内嵌 HTML 中的危险内容（保留 <br>、<details> 等无害标签）
-function sanitizeHtml(html) {
-  const t = document.createElement('template');
-  t.innerHTML = html;
-  $$('script, iframe, frame, frameset, object, embed, link, meta, base, form, input[type=hidden]', t.content)
+// 清理原始 HTML 并在节点进入活动 DOM 之前重写媒体路径。
+function sanitizeHtml(html, directory) {
+  const template = document.createElement('template');
+  template.innerHTML = html;
+  $$('script, iframe, frame, frameset, object, embed, link, meta, base, form, style, input[type=hidden]', template.content)
     .forEach((el) => el.remove());
-  $$('*', t.content).forEach((el) => {
+  $$('*', template.content).forEach((el) => {
     for (const attr of [...el.attributes]) {
-      const n = attr.name.toLowerCase();
-      if (n.startsWith('on')) el.removeAttribute(attr.name);
-      else if ((n === 'src' || n === 'href' || n === 'xlink:href' || n === 'srcset')
-        && /^\s*javascript:/i.test(attr.value)) el.removeAttribute(attr.name);
+      const name = attr.name.toLowerCase();
+      if (name.startsWith('on') || name === 'srcset' || name === 'ping'
+        || (['src', 'href', 'xlink:href', 'poster'].includes(name)
+          && /^javascript:/i.test(attr.value.replace(/[\t\n\r]/g, '').trim()))) {
+        el.removeAttribute(attr.name);
+      }
     }
   });
-  return t.innerHTML;
-}
 
-// 本地图片/媒体路径 → mdr://local/
-function fixMedia() {
-  $$('img, video, audio, source', writeEl).forEach((el) => {
-    const raw = el.getAttribute('src');
-    if (!raw || /^(https?|data|mdr|blob):/i.test(raw)) return;
-    let p = raw;
-    if (/^file:\/\//i.test(raw)) p = decodePart(raw.replace(/^file:\/\//i, ''));
-    else if (!raw.startsWith('/')) p = pathJoin(currentDir, decodePart(raw));
-    el.setAttribute('src', mdrUrlFor(p));
-  });
-  $$('img', writeEl).forEach((img) => {
-    img.addEventListener('error', () => img.classList.add('md-img-error'), { once: true });
-  });
+  for (const element of $$('img[src], video[src], video[poster], audio[src], source[src]', template.content)) {
+    for (const attr of ['src', 'poster']) {
+      const raw = element.getAttribute(attr);
+      if (!raw || /^data:(image|audio|video)\//i.test(raw)) continue;
+      const p = localHref(raw, directory);
+      if (p) element.setAttribute(attr, 'mdr://local/' + encodeURIComponent(p));
+      else element.removeAttribute(attr);
+    }
+  }
+  return template.content;
 }
 
 // ---------- 数学公式 ----------
@@ -391,38 +395,35 @@ function applyImageSizes() {
   });
 }
 
-// ---------- wiki 链接解析：[[文件名]] 在当前文件夹内模糊匹配 ----------
-const mdIndexCache = new Map(); // root -> entries
-async function wikiIndex(root) {
-  if (mdIndexCache.has(root)) return mdIndexCache.get(root);
-  const r = await mdr.listAllMd(root);
-  const entries = r.ok ? r.entries : [];
-  mdIndexCache.set(root, entries);
-  return entries;
+// ---------- wiki 链接解析 ----------
+const mdIndexCache = new Map();
+
+function wikiIndex(root) {
+  if (!mdIndexCache.has(root)) {
+    mdIndexCache.set(root, mdr.listAllMd(root).then((r) => {
+      if (!r.ok) mdIndexCache.delete(root);
+      return r.ok ? r.entries : [];
+    }));
+  }
+  return mdIndexCache.get(root);
 }
-const baseNoExt = (p) => fileName(p).replace(/\.(md|markdown|mdown|mkd|mdx)$/i, '');
-async function resolveWiki(target) {
-  if (mdIndexCache.size === 0 && treeRoot) await wikiIndex(treeRoot);
-  const pool = mdIndexCache.get(treeRoot || currentDir) || [];
-  const key = target.toLowerCase();
-  let hit = pool.find((e) => baseNoExt(e.path).toLowerCase() === key)
-    || pool.find((e) => baseNoExt(e.path).toLowerCase().includes(key))
-    || pool.find((e) => e.path.toLowerCase().endsWith('/' + key));
-  return hit ? hit.path : null;
-}
-writeEl.addEventListener('click', (e) => {
+
+const baseNoExt = (p) => fileName(p).replace(MD_RE, '');
+writeEl.addEventListener('click', async (e) => {
   const w = e.target.closest('a.wiki-link');
   if (!w || !currentFile) return;
   e.preventDefault();
   const target = w.dataset.wiki;
-  (async () => {
-    const pool = await wikiIndex(treeRoot || currentDir);
-    const key = target.toLowerCase();
-    const hit = pool.find((x) => baseNoExt(x.path).toLowerCase() === key)
-      || pool.find((x) => baseNoExt(x.path).toLowerCase().includes(key));
-    if (hit) openMarkdown(hit.path);
-    else showToast(`未找到文档：[[${target}]]`);
-  })();
+  const root = treeRoot || currentDir;
+  const file = currentFile;
+  const seq = renderSeq;
+  const pool = await wikiIndex(root);
+  if (currentFile !== file || seq !== renderSeq || root !== (treeRoot || currentDir)) return;
+  const key = target.toLowerCase();
+  const hit = pool.find((x) => baseNoExt(x.path).toLowerCase() === key || fileName(x.path).toLowerCase() === key)
+    || pool.find((x) => baseNoExt(x.path).toLowerCase().includes(key));
+  if (hit) openMarkdown(hit.path);
+  else showToast('未找到文档：[[' + target + ']]');
 });
 
 // ---------- GFM Callouts（> [!NOTE] 提示块，官方 1.8.6 语法） ----------
@@ -632,6 +633,7 @@ function startColResize(e, table, ths, th) {
 let presentMode = false;
 let presentSlides = [];
 let presentIdx = 0;
+let presentScrollTop = 0;
 let blackoutOn = false;
 let outlineOverlayOn = false;
 let presentBarEl = null;
@@ -660,6 +662,7 @@ function ensurePresentDom() {
 function enterPresent() {
   if (writeEl.hidden || presentMode) return;
   ensurePresentDom();
+  presentScrollTop = contentWrap.scrollTop;
   presentMode = true;
   document.body.classList.add('present-mode');
   presentSlides = outlineItems.filter((i) => i.level <= 2);
@@ -673,10 +676,8 @@ function enterPresent() {
       - contentWrap.getBoundingClientRect().top;
     if (top <= st + 60) presentIdx = i;
   });
-  try { document.documentElement.requestFullscreen(); } catch {}
-  updatePresentBar();
-  renderPresentOutline();
-  goToSlide(presentIdx, false);
+  document.documentElement.requestFullscreen().catch(() => {});
+  goToSlide(presentIdx);
   showToast('演示模式：→/空格 下一页 · ← 上一页 · O 大纲 · B 黑屏 · Esc 退出', 4000);
 }
 function exitPresent() {
@@ -688,8 +689,12 @@ function exitPresent() {
   if (blackoutEl) blackoutEl.hidden = true;
   if (presentOutlineEl) presentOutlineEl.hidden = true;
   if (document.fullscreenElement) document.exitFullscreen().catch(() => {});
-  if (currentFile) contentWrap.scrollTop = scrollMemory.get(currentFile) || contentWrap.scrollTop;
+  contentWrap.scrollTop = presentScrollTop;
 }
+document.addEventListener('fullscreenchange', () => {
+  if (presentMode && !document.fullscreenElement) exitPresent();
+});
+
 function goToSlide(i) {
   if (!presentSlides.length) return;
   presentIdx = Math.max(0, Math.min(presentSlides.length - 1, i));
@@ -1111,19 +1116,25 @@ function applyScrollTarget() {
   }
 }
 
-async function renderFile(p) {
+async function renderFile(p, anchor = null) {
+  const seq = ++renderSeq;
+  requestedFile = p;
   const res = await mdr.readFile(p);
+  if (seq !== renderSeq) return;
+  requestedFile = null;
+  pendingAnchor = anchor;
   if (!res.ok) {
     // 优雅降级：文件被删/不可读时提示并自动关掉对应标签
     showToast(`文件无法读取或已删除：${fileName(p)}`);
     if (openTabs.includes(p)) closeTab(p);
     return;
   }
-  const seq = ++renderSeq;
+
+  mdr.activateTab(p);
 
   // ---------- 缓存命中：零重绘直接挂回 ----------
   const cached = docCache.get(p);
-  if (cached && cached.container && cached.mtimeMs === res.mtimeMs) {
+  if (cached && cached.container && cached.revision === res.revision) {
     parkCurrentDoc();
     userInteracted = false;
     currentFile = p;
@@ -1169,12 +1180,19 @@ async function renderFile(p) {
   clearSearch();
 
   const { meta, body } = extractFrontMatter(res.content);
-  let html = sanitizeHtml(md.render(preprocessMath(body)));
+  const content = sanitizeHtml(md.render(preprocessMath(body)), currentDir);
   if (meta) {
-    html = `<pre class="md-meta-block"><code>${md.utils.escapeHtml(meta)}</code></pre>` + html;
+    const pre = document.createElement('pre');
+    pre.className = 'md-meta-block';
+    const code = document.createElement('code');
+    code.textContent = meta;
+    pre.append(code);
+    content.prepend(pre);
   }
-  writeEl.innerHTML = html;
-  fixMedia();
+  for (const img of $$('img', content)) {
+    img.addEventListener('error', () => img.classList.add('md-img-error'), { once: true });
+  }
+  writeEl.replaceChildren(content);
   applyImageSizes();
   enhanceTables();
   applyCallouts();
@@ -1203,7 +1221,7 @@ async function renderFile(p) {
   welcomeEl.classList.remove('show');
   writeEl.hidden = sourceMode;
   sourceViewEl.hidden = !sourceMode;
-  if (sourceMode) sourceViewEl.textContent = rawContent;
+  if (sourceMode) setSourceMode(true);
   document.body.classList.toggle('show-numbering', cfg?.showNumbering === true);
   document.title = fileName(p);
   titlebarTitleEl.textContent = fileName(p);
@@ -1235,7 +1253,7 @@ async function renderFile(p) {
 
   // 登记缓存条目（container 在切走时由 parkCurrentDoc 填充）
   docCache.delete(p);
-  docCache.set(p, { container: null, mtimeMs: res.mtimeMs });
+  docCache.set(p, { container: null, mtimeMs: res.revision });
   evictDocCache();
 }
 
@@ -1280,10 +1298,13 @@ function updateTabBar() {
 }
 
 function switchTab(p) {
-  if (!openTabs.includes(p) || p === currentFile) return;
+  if (!openTabs.includes(p) || p === requestedFile) return;
+  if (p === currentFile) {
+    if (requestedFile) { renderSeq++; requestedFile = null; }
+    return;
+  }
   if (currentFile) scrollMemory.set(currentFile, contentWrap.scrollTop);
-  mdr.activateTab(p);
-  renderFile(p); // 注册的标签保持原位，仅刷新激活态
+  renderFile(p);
 }
 
 function cycleTab(dir) {
@@ -1297,6 +1318,8 @@ function closeTab(p) {
   const idx = openTabs.indexOf(p);
   if (idx === -1) return;
   openTabs.splice(idx, 1);
+  if (p === requestedFile) { renderSeq++; requestedFile = null; }
+  mdr.closeTab(p);
   scrollMemory.delete(p);
   docCache.delete(p); // 释放缓存
   if (p === currentFile) {
@@ -1321,9 +1344,13 @@ function closeTab(p) {
   updateTabBar();
 }
 
-function openMarkdown(p, anchor) {
-  pendingAnchor = anchor || null;
-  mdr.openPath(p);
+function openMarkdown(p, anchor, recent = false) {
+  const request = ++renderSeq;
+  requestedFile = p;
+  const opened = recent ? mdr.openRecent(p, request) : mdr.openPath(p, anchor, request);
+  opened.then((ok) => {
+    if (ok !== true && request === renderSeq) requestedFile = null;
+  });
 }
 
 // ---------- 文件树 ----------
@@ -1420,7 +1447,6 @@ async function renderDir(dirPath, container, depth) {
 let treeRenderSeq = 0;
 async function renderTree() {
   const seq = ++treeRenderSeq;
-  treeEl.innerHTML = '';
   if (!treeRoot) {
     treeRootNameEl.textContent = '';
     treeRootNameEl.title = '';
@@ -1429,11 +1455,16 @@ async function renderTree() {
   }
   treeRootNameEl.textContent = fileName(treeRoot);
   treeRootNameEl.title = treeRoot;
-  await renderDir(treeRoot, treeEl, 0);
-  if (seq === treeRenderSeq && currentFile) syncTreeActive(currentFile);
+  const content = document.createDocumentFragment();
+  await renderDir(treeRoot, content, 0);
+  if (seq !== treeRenderSeq) return;
+  treeEl.replaceChildren(content);
+  if (currentFile) syncTreeActive(currentFile);
 }
 
 function setTreeRoot(root) {
+  dirCache.clear();
+  mdIndexCache.clear();
   treeRoot = root;
   // 保留属于新根的展开状态（跨重启恢复；旧根的展开项自然失效）
   expandedDirs = new Set([...expandedDirs].filter((d) => d === root || d.startsWith(root.endsWith('/') ? root : root + '/')));
@@ -1447,7 +1478,8 @@ function ensureVisibleInTree(file) {
   if (!under) {
     treeRoot = dirOf(file);
     expandedDirs = new Set([...expandedDirs].filter((d) => d.startsWith(treeRoot)));
-    dirCache.delete(treeRoot);
+    dirCache.clear();
+    mdIndexCache.clear();
     applyTreeWatch();
   }
   let d = dirOf(file);
@@ -1621,8 +1653,7 @@ function resolveHrefText(href) {
   if (href.startsWith('#')) return `# ${decodePart(href.slice(1))}`;
   const hashIdx = href.indexOf('#');
   let filePart = hashIdx === -1 ? href : href.slice(0, hashIdx);
-  const isAbs = filePart.startsWith('/');
-  return isAbs ? filePart : pathJoin(currentDir || '/', decodePart(filePart));
+  return localHref(filePart, currentDir) || href;
 }
 writeEl.addEventListener('mouseover', (e) => {
   const a = e.target.closest('a');
@@ -1641,8 +1672,12 @@ writeEl.addEventListener('contextmenu', (e) => {
   e.preventDefault();
   const a = e.target.closest('a');
   const sel = window.getSelection();
+  const href = a?.getAttribute('href') || '';
+  const [filePart, hash] = href.split('#', 2);
   mdr.showContentMenu(e.screenX, e.screenY, {
-    link: a ? (a.getAttribute('href') || '') : null,
+    link: href,
+    target: localHref(filePart, currentDir),
+    anchor: hash ? decodePart(hash) : null,
     hasSelection: !!(sel && sel.toString()),
     file: currentFile,
   });
@@ -1666,8 +1701,9 @@ writeEl.addEventListener('click', (e) => {
   const a = e.target.closest('a');
   if (!a || !currentFile) return;
   const href = a.getAttribute('href') || '';
-  if (!href || href.startsWith('mdr:')) return;
+  if (!href) return;
   e.preventDefault();
+  if (a.classList.contains('wiki-link')) return;
 
   if (href.startsWith('#')) {
     scrollToHeading(decodePart(href.slice(1)), true);
@@ -1682,20 +1718,12 @@ writeEl.addEventListener('click', (e) => {
     return;
   }
   const hashIdx = href.indexOf('#');
-  let filePart = hashIdx === -1 ? href : href.slice(0, hashIdx);
-  const hash = hashIdx === -1 ? '' : decodePart(href.slice(hashIdx + 1));
-  if (/^file:\/\//i.test(filePart)) filePart = decodePart(filePart.replace(/^file:\/\//i, ''));
-  if (!filePart) {
-    scrollToHeading(hash, true);
-    return;
-  }
-  const isAbs = filePart.startsWith('/');
-  const abs = isAbs ? filePart : pathJoin(currentDir, decodePart(filePart));
-  if (MD_RE.test(filePart)) {
-    openMarkdown(abs, hash || null);
-  } else {
-    mdr.openSystem(abs); // 图片/PDF 等交给系统默认应用
-  }
+  const filePart = hashIdx === -1 ? href : href.slice(0, hashIdx);
+  const hash = hashIdx === -1 ? null : decodePart(href.slice(hashIdx + 1));
+  const abs = localHref(filePart, currentDir);
+  if (!abs) return;
+  if (MD_RE.test(abs)) openMarkdown(abs, hash);
+  else mdr.openSystem(abs).then((r) => { if (!r.ok) showToast(r.err); });
 });
 
 // ---------- 拖拽打开 ----------
@@ -1705,26 +1733,6 @@ writeEl.addEventListener('click', (e) => {
     e.dataTransfer.dropEffect = 'copy';
   });
 });
-document.addEventListener('drop', async (e) => {
-  e.preventDefault();
-  for (const f of e.dataTransfer.files) {
-    const p = mdr.pathForFile(f);
-    if (!p) continue;
-    if (MD_RE.test(p)) {
-      openMarkdown(p);
-      return;
-    }
-    // 文件夹 → 设为文件树根
-    const r = await mdr.listDir(p);
-    if (r.ok) {
-      setTreeRoot(p);
-      showToast(`已切换目录：${fileName(p) || p}`);
-      return;
-    }
-  }
-  showToast('仅支持拖入 .md 文件或文件夹');
-});
-
 // ---------- 代码块复制按钮（社区高频增强） ----------
 function addCodeCopyButtons() {
   $$('pre', writeEl).forEach((pre) => {
@@ -2042,6 +2050,7 @@ $('#btn-copy-outline').addEventListener('click', () => {
 
 $('#btn-refresh-tree').addEventListener('click', () => {
   dirCache.clear();
+  mdIndexCache.clear();
   renderTree();
 });
 $('#btn-open-folder').addEventListener('click', () => mdr.openFolderDlg());
@@ -2144,16 +2153,28 @@ function renderRecentChips() {
     c.className = 'recent-chip';
     c.textContent = fileName(p);
     c.title = p;
-    c.addEventListener('click', () => openMarkdown(p));
+    c.addEventListener('click', () => openMarkdown(p, null, true));
     box.appendChild(c);
   }
 }
 
 // ---------- 主进程事件 ----------
-mdr.on('open:path', (p) => renderFile(p));
+mdr.on('open:path', (p, anchor, request) => {
+  if (!openTabs.includes(p)) {
+    openTabs.push(p);
+    updateTabBar();
+  }
+  if (request != null && request !== renderSeq) return;
+  if (currentFile && p !== currentFile) scrollMemory.set(currentFile, contentWrap.scrollTop);
+  renderFile(p, anchor);
+});
 mdr.on('open:folder', (p) => setTreeRoot(p));
 mdr.on('open:error', (msg) => showToast(msg));
-mdr.on('tree:refresh', () => { dirCache.clear(); renderTree(); });
+mdr.on('tree:refresh', () => {
+  dirCache.clear();
+  mdIndexCache.clear();
+  renderTree();
+});
 mdr.on('menu:quick-open', () => toggleQuickOpen());
 mdr.on('menu:cross-search', () => { switchPanel('search'); $('#cross-search-input').focus(); });
 mdr.on('menu:toggle-source', () => setSourceMode(!sourceMode));
@@ -2170,15 +2191,17 @@ function setNumbering(on) {
 }
 function setCjkSpacing(on) {
   if (cfg) cfg.cjkSpacing = on;
-  if (currentFile) { docCache.delete(currentFile); renderFile(currentFile); }
+  docCache.clear();
+  if (currentFile && !requestedFile) renderFile(currentFile);
 }
 mdr.on('menu:toggle-numbering', (on) => setNumbering(on));
 mdr.on('menu:toggle-cjk-spacing', (on) => setCjkSpacing(on));
-mdr.on('file:changed', (p) => {
-  if (p !== currentFile) return;
-  docCache.delete(p); // 内容变了，缓存失效
-  if (currentFile) scrollMemory.set(currentFile, contentWrap.scrollTop);
-  renderFile(p);
+mdr.on('file:changed', (p, removed) => {
+  docCache.delete(p);
+  if (removed) { closeTab(p); return; }
+  if (p !== currentFile || (requestedFile && requestedFile !== p)) return;
+  scrollMemory.set(p, contentWrap.scrollTop);
+  renderFile(p, pendingAnchor);
 });
 mdr.on('menu:toggle-sidebar', (visible) => {
   const show = visible !== undefined ? visible : sidebarEl.classList.contains('collapsed');
@@ -2215,16 +2238,6 @@ async function init() {
   }
   updateTabBar();
   renderRecentChips();
-  if (cfg.lastFolder) {
-    treeRoot = cfg.lastFolder;
-    applyTreeWatch();
-    renderTree();
-  }
-  if (cfg.lastFile) {
-    const r = await mdr.readFile(cfg.lastFile);
-    if (r.ok) mdr.openPath(cfg.lastFile);
-    else showToast('上次的文件已不存在');
-  }
   mdr.ready(); // 通知主进程：可以处理双击/命令行带来的待打开文件
 }
 init();
@@ -2239,58 +2252,72 @@ function exitImageCapture() {
   if (currentFile) contentWrap.scrollTop = scrollMemory.get(currentFile) || 0;
 }
 
+async function inlineAsset(u) {
+  const r = await fetch(u);
+  if (!r.ok) throw new Error('无法读取导出资源：' + u);
+  const blob = await r.blob();
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(reader.result);
+    reader.onerror = () => reject(reader.error);
+    reader.readAsDataURL(blob);
+  });
+}
+
+async function inlineStylesheet(relative) {
+  const u = new URL(relative, location.href);
+  const response = await fetch(u);
+  if (!response.ok) throw new Error('无法读取样式：' + relative);
+  let css = await response.text();
+  const matches = [...css.matchAll(/url\(\s*(['"]?)([^)'"]+)\1\s*\)/g)];
+  const replacements = new Map();
+  for (const [token, , value] of matches) {
+    const asset = new URL(value.trim(), u);
+    if (!/\.(woff2?|ttf|otf)$/i.test(asset.pathname)) continue;
+    if (!replacements.has(token)) replacements.set(token, inlineAsset(asset).catch(() => null));
+  }
+  for (const [token, result] of replacements) {
+    const data = await result;
+    if (data) css = css.replaceAll(token, 'url(' + data + ')');
+  }
+  return css;
+}
+
 // 导出单文件 HTML（主进程经 executeJavaScript 调用）
 async function buildExportHtml() {
   if (!currentFile || writeEl.hidden) return null;
-  const clone = writeEl.cloneNode(true);
-  // 去掉交互元素
-  clone.querySelectorAll('.code-copy-btn, .heading-anchor').forEach((el) => el.remove());
-  clone.querySelectorAll('.md-img-error').forEach((el) => el.removeAttribute('class'));
-
-  // 主题 CSS 全量内联
-  let css = '';
-  for (const n of ['base.css', 'github.css', 'night.css']) {
-    css += `\n/* ===== ${n} ===== */\n` + await (await fetch(`./css/${n}`)).text();
-  }
-  // KaTeX CSS + 字体转 data URI
-  let katexCss = await (await fetch('./dist/katex.min.css')).text();
-  const fontUrls = [...katexCss.matchAll(/url\((?:'|")?fonts\/([^)'"]+\.woff2)(?:'|")?\)/g)];
-  for (const m of fontUrls) {
-    try {
-      const r = await fetch(`./dist/fonts/${m[1]}`);
-      const blob = await r.blob();
-      const dataUri = await new Promise((res) => {
-        const fr = new FileReader();
-        fr.onload = () => res(fr.result);
-        fr.readAsDataURL(blob);
-      });
-      katexCss = katexCss.split(m[0]).join(`url(${dataUri})`);
-    } catch {}
-  }
-  css += `\n/* ===== katex ===== */\n${katexCss}`;
-
-  // 图片内联
-  for (const img of clone.querySelectorAll('img')) {
-    const src = img.getAttribute('src') || '';
-    if (/^data:/.test(src)) continue;
-    try {
-      const r = await fetch(src);
-      const blob = await r.blob();
-      img.src = await new Promise((res) => {
-        const fr = new FileReader();
-        fr.onload = () => res(fr.result);
-        fr.readAsDataURL(blob);
-      });
-    } catch {}
-  }
-
-  const theme = resolvedTheme();
   const title = fileName(currentFile);
+  const theme = document.documentElement.dataset.theme || '';
+  const userTheme = $('#user-theme-link')?.getAttribute('href');
+  const numbered = document.body.classList.contains('show-numbering');
+  const clone = writeEl.cloneNode(true);
+  clone.querySelectorAll('.code-copy-btn, .heading-anchor, .section-caret, .col-resizer').forEach((el) => el.remove());
+  clone.querySelectorAll('.md-img-error').forEach((el) => el.classList.remove('md-img-error'));
+  for (const id of getFoldSet()) {
+    const heading = clone.querySelector('[id="' + CSS.escape(id) + '"]');
+    if (heading) foldSection(heading, false);
+  }
+
+  const sheets = ['./css/base.css', './css/github.css', './css/night.css', './dist/katex.min.css'];
+  if (userTheme) sheets.push(userTheme);
+  const css = (await Promise.all(sheets.map(inlineStylesheet))).join('\n').replace(/<\/style/gi, '<\\/style');
+  const resources = clone.querySelectorAll('img[src], video[poster]');
+  for (const el of resources) {
+    for (const attr of ['src', 'poster']) {
+      const value = el.getAttribute(attr);
+      if (!value || /^data:/i.test(value)) continue;
+      el.removeAttribute(attr);
+      if (!value.startsWith('mdr://local/')) continue;
+      try { el.setAttribute(attr, await inlineAsset(value)); } catch {}
+    }
+  }
+
   const esc = (s) => s.replace(/[&<>]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;' }[c]));
   return `<!DOCTYPE html>
 <html lang="zh-CN" data-theme="${theme}">
 <head>
 <meta charset="UTF-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; img-src data:; font-src data:; media-src data:; object-src 'none'; base-uri 'none'; form-action 'none'">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>${esc(title)}</title>
 <style>
@@ -2300,8 +2327,8 @@ html,body{margin:0;padding:0;height:auto;overflow:auto;background:${theme === 'd
 ${css}
 </style>
 </head>
-<body>
-<div id="app"><div id="app-body"><div id="content-col"><div id="content-wrap">${clone.innerHTML}</div></div></div></div>
+<body class="${numbered ? 'show-numbering' : ''}">
+<div id="app"><div id="app-body"><div id="content-col"><div id="content-wrap">${clone.outerHTML}</div></div></div></div>
 </body>
 </html>`;
 }
@@ -2340,6 +2367,7 @@ window.__mdrDebug = {
     footerVisible: !footerEl.hidden,
     footerText: footerWordsEl.textContent,
     openTabs,
+    presentMode,
     titlebar: titlebarTitleEl.textContent,
     treeSort: (cfg && cfg.treeSort) || 'name',
   }),

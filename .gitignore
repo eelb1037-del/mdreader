@@ -1,5 +1,6 @@
 node_modules/
 dist-out/
+dist-out-win/
 src/dist/
 .DS_Store
 .verify/

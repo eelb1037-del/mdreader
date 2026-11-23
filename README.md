@@ -20,21 +20,15 @@
 3. 首次运行可能弹出 SmartScreen 提示（应用未公证签名）：点「更多信息」→「仍要运行」
 4. 想设为 .md 默认打开方式：右键 .md 文件 → 打开方式 → 选择 MDReader → 始终
 
-1. 到 [Releases](../../releases) 下载 `MDReader-vX.X.X-macOS-arm64.zip` 并解压
-2. 应用未做公证签名，首次打开前先解除 Gatekeeper 隔离（终端执行）：
-   ```bash
-   xattr -cr MDReader.app
-   ```
-3. 拖入「应用程序」文件夹，双击任意 `.md` 即可用它打开（或右键 → 打开方式 → 全部更改设为默认）
-
-> 应用完全本地运行，无网络依赖、无遥测。GitHub Actions 在原生 Windows 构建机上打包。
+> 渲染与导出在本地运行，禁止文档自动加载远程资源。点击外部链接会交给系统处理。GitHub Actions 从同一 Git 标签构建 macOS 和 Windows 版本。
 
 ## 从源码构建
 
 ```bash
-npm install        # Electron 会自动下载二进制（网络慢可设 ELECTRON_MIRROR=https://npmmirror.com/mirrors/electron/）
+npm ci             # Electron 会自动下载二进制（网络慢可设 ELECTRON_MIRROR=https://npmmirror.com/mirrors/electron/）
 npm start          # 开发模式运行
-./scripts/package-manual.sh   # 离线打包 → dist-out/MDReader-darwin-arm64/MDReader.app
+npm test          # 检查文件权限隔离
+npm run package   # Apple Silicon 打包，生成 .app 和版本化 ZIP
 ```
 
 ## 快速开始
@@ -109,7 +103,7 @@ md-reader/
 ## 技术说明
 
 - Electron 45 + 原生 JS，无前端框架；markdown-it + highlight.js + mermaid + katex 全部本地打包进 `src/dist/bundle.js`，运行时不依赖网络。
-- 页面通过自定义协议 `mdr://app/` 加载（非 file://），保证字体等资源同源可用；磁盘图片经 `mdr://local/<编码路径>` 读取。
+- 页面通过自定义协议 `mdr://app/` 加载（非 file://），保证字体等资源同源可用；本地图片和媒体仅能读取当前窗口已打开的文档目录。图像在项目其他目录时，可先打开共同的上级文件夹。
 - md 内嵌 HTML 经消毒（移除 script/iframe/on* 属性）后渲染。
 - 配置持久化在 `~/Library/Application Support/MDReader/config.json`（上次文件、最近文件、主题、窗口大小、侧栏宽度）。
 - `.md` 文件关联为 `LSHandlerRank=Alternate`：不抢占系统默认打开方式；想设为默认可在 Finder 中右键 .md → 显示简介 → 「打开方式」→ 全部更改。
@@ -117,7 +111,6 @@ md-reader/
 ## 已知边界
 
 - 纯阅读器，无编辑功能（需求如此；如需偶尔修改，用 VSCode 等编辑器改完本应用会自动刷新）。
-- 应用图标为 Electron 默认图标，未定制。
 - 极长文档（数千行 + 大量图表）首屏渲染略慢，属正常。
 
 ## 致谢

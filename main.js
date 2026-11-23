@@ -1,8 +1,11 @@
-const { app, BrowserWindow, Menu, ipcMain, dialog, shell, protocol, net, nativeTheme, clipboard } = require('electron');
+const { app, BrowserWindow, Menu, ipcMain, dialog, shell, protocol, session, nativeTheme, clipboard } = require('electron');
 const path = require('path');
 const fs = require('fs');
 const fsp = fs.promises;
 const url = require('url');
+const { randomUUID } = require('node:crypto');
+const { absolutePath, within, createLocalAccess } = require('./local-access');
+const { version: APP_VERSION } = require('./package.json');
 
 const APP_NAME = 'MDReader';
 const MD_EXTS = new Set(['.md', '.markdown', '.mdown', '.mkd', '.mdx']);
@@ -10,17 +13,19 @@ const isMac = process.platform === 'darwin';
 // Windows 路径统一为正斜杠（fs 全兼容，渲染进程字符串处理更简单）
 const nrm = (p) => String(p || '').replace(/\\/g, '/');
 
-process.env.ELECTRON_DISABLE_SECURITY_WARNINGS = 'true';
+const APP_URL = 'mdr://app/index.html';
 
 app.setName(APP_NAME);
 // 测试隔离：MDR_TEST=1 时使用独立 userData（不与用户正式会话争单实例锁/配置）
-if (process.env.MDR_TEST) {
+if (process.env.MDR_TEST_PROFILE) {
+  app.setPath('userData', process.env.MDR_TEST_PROFILE);
+} else if (process.env.MDR_TEST) {
   app.setPath('userData', path.join(app.getPath('userData'), 'test-profile'));
 }
 app.setAboutPanelOptions({
   applicationName: APP_NAME,
-  applicationVersion: '1.0.3',
-  version: '1.0.3',
+  applicationVersion: APP_VERSION,
+  version: APP_VERSION,
   copyright: 'Typora 风格本地 Markdown 阅读器',
 });
 
@@ -66,7 +71,14 @@ function listUserThemes() {
 
 // ---------- 多窗口注册表 ----------
 const wins = new Map(); // webContents.id -> BrowserWindow
-let pendingOpen = null; // 启动阶段收到的待打开文件
+const windowStates = new WeakMap();
+
+function trustedWindow(event) {
+  const frame = event.senderFrame;
+  if (!frame || frame.parent || frame.url !== APP_URL) return null;
+  return wins.get(event.sender.id) || null;
+}
+let pendingOpen = null; // 启动阶段收到的系统文件打开请求
 
 function sendTo(targetWin, ch, ...args) {
   if (targetWin && !targetWin.isDestroyed()) targetWin.webContents.send(ch, ...args);
@@ -81,42 +93,62 @@ function sendAll(ch, ...args) {
 
 const isMd = (p) => MD_EXTS.has(path.extname(p || '').toLowerCase());
 
-// ---------- 文件监听（按路径去重，广播到所有窗口） ----------
-const fileWatchers = new Map(); // path -> watcher
-const treeWatchers = new Map(); // root -> watcher
-const timers = new Map();
+// 文件监听按路径共享。轮询文件状态可以识别编辑器的原子保存。
+const fileWatchers = new Map();
 
-function watchFile(rawP) {
-  const p = nrm(rawP);
-  if (fileWatchers.has(p)) return;
-  if (!fs.existsSync(p)) return;
-  try {
-    const w = fs.watch(p, () => {
-      clearTimeout(timers.get('f:' + p));
-      timers.set('f:' + p, setTimeout(() => sendAll('file:changed', p), 300));
-    });
-    w.on('error', () => {});
-    fileWatchers.set(p, w);
-  } catch {}
-}
-function unwatchFile(p) {
-  const w = fileWatchers.get(nrm(p));
-  if (w) { try { w.close(); } catch {} fileWatchers.delete(nrm(p)); }
+function watchFile(p, win) {
+  let record = fileWatchers.get(p);
+  if (!record) {
+    const subscribers = new Set();
+    const onChange = (current, previous) => {
+      if (current.ino === previous.ino && current.mtimeMs === previous.mtimeMs
+        && current.ctimeMs === previous.ctimeMs && current.size === previous.size) return;
+      for (const w of subscribers) sendTo(w, 'file:changed', p, current.nlink === 0);
+    };
+    fs.watchFile(p, { interval: 600, persistent: false }, onChange);
+    record = { subscribers, onChange };
+    fileWatchers.set(p, record);
+  }
+  record.subscribers.add(win);
+  windowStates.get(win).files.add(p);
 }
 
-function watchTree(rawRoot) {
-  const root = nrm(rawRoot);
-  if (treeWatchers.has(root)) return;
-  if (!root || !fs.existsSync(root)) return;
+function unwatchFile(p, win) {
+  const record = fileWatchers.get(p);
+  if (!record) return;
+  windowStates.get(win).files.delete(p);
+  record.subscribers.delete(win);
+  if (!record.subscribers.size) {
+    fs.unwatchFile(p, record.onChange);
+    fileWatchers.delete(p);
+  }
+}
+
+function watchTree(root, win) {
+  const state = windowStates.get(win);
+  if (state.treeRoot === root) return;
+  state.stopTree?.();
+  state.treeRoot = null;
+  state.stopTree = null;
   try {
-    const w = fs.watch(root, { recursive: true }, (event, filename) => {
-      const f = filename || '';
-      if (f.startsWith('.') || f.includes('node_modules') || f.includes('dist-out')) return;
-      clearTimeout(timers.get('t:' + root));
-      timers.set('t:' + root, setTimeout(() => sendAll('tree:refresh'), 600));
+    let timer;
+    const watcher = fs.watch(root, { recursive: true }, (event, filename = '') => {
+      if ((filename || '').split(/[\\/]/).some((part) => part.startsWith('.')
+        || part === 'node_modules' || part === 'dist-out')) return;
+      clearTimeout(timer);
+      timer = setTimeout(() => sendTo(win, 'tree:refresh'), 400);
     });
-    w.on('error', () => {});
-    treeWatchers.set(root, w);
+    state.treeRoot = root;
+    state.stopTree = () => {
+      clearTimeout(timer);
+      watcher.close();
+    };
+    watcher.on('error', () => {
+      if (state.treeRoot !== root) return;
+      state.stopTree?.();
+      state.treeRoot = null;
+      state.stopTree = null;
+    });
   } catch {}
 }
 
@@ -126,28 +158,34 @@ function targetWindow(explicit) {
   return BrowserWindow.getFocusedWindow() || [...wins.values()].pop() || null;
 }
 
-async function openPath(rawPath, explicitWin) {
-  const p = nrm(rawPath);
-  let st;
-  try { st = await fsp.stat(p); } catch {
-    const t = targetWindow(explicitWin) || createWindow();
-    sendTo(t, 'open:error', `文件不存在：${p}`);
-    return;
-  }
-  const t = targetWindow(explicitWin) || createWindow();
-  if (st.isFile() && isMd(p)) {
-    cfg.lastFile = p;
-    cfg.lastFolder = path.dirname(p);
-    addRecent(p);
-    sendTo(t, 'open:path', p);
-    watchFile(p);
-  } else if (st.isDirectory()) {
-    cfg.lastFolder = p;
-    saveCfg();
-    sendTo(t, 'open:folder', p);
-    watchTree(p);
-  } else {
-    sendTo(t, 'open:error', `不支持的文件类型：${path.basename(p)}`);
+async function openPath(rawPath, explicitWin, { scoped = false, anchor = null, request = null } = {}) {
+  if (explicitWin?.isDestroyed()) return false;
+  const win = targetWindow(explicitWin) || createWindow({ restore: false });
+  const state = windowStates.get(win);
+  const p = absolutePath(rawPath);
+  try {
+    const actual = scoped ? await state.access.resolve(p) : p;
+    if (!actual) throw new Error('文件不在已打开的目录内');
+    const st = await fsp.stat(actual);
+    const isDirectory = st.isDirectory();
+    if (!isDirectory && !(st.isFile() && isMd(p))) throw new Error('不支持的文件类型');
+    if (!scoped && !await state.access.grant(p, isDirectory)) throw new Error('无法访问该路径');
+    if (win.isDestroyed()) return false;
+    const event = isDirectory ? ['open:folder', nrm(p)] : ['open:path', nrm(p), anchor, request];
+    if (isDirectory) {
+      cfg.lastFolder = nrm(p);
+      saveCfg();
+      watchTree(p, win);
+    } else {
+      watchFile(nrm(p), win);
+      addRecent(nrm(p));
+    }
+    if (state.ready) sendTo(win, ...event);
+    else state.pending.push(event);
+    return true;
+  } catch (err) {
+    sendTo(win, 'open:error', `${err.message}：${p || ''}`);
+    return false;
   }
 }
 
@@ -168,7 +206,7 @@ async function pickFile(parent) {
     ],
     defaultPath: cfg.lastFolder || undefined,
   });
-  if (!r.canceled && r.filePaths[0]) openPath(r.filePaths[0], parent && !parent.isDestroyed() ? parent : undefined);
+  if (!r.canceled && r.filePaths[0] && (!parent || !parent.isDestroyed())) openPath(r.filePaths[0], parent);
 }
 async function pickFolder(parent) {
   const r = await dialog.showOpenDialog(parent, {
@@ -176,7 +214,7 @@ async function pickFolder(parent) {
     properties: ['openDirectory'],
     defaultPath: cfg.lastFolder || undefined,
   });
-  if (!r.canceled && r.filePaths[0]) openPath(r.filePaths[0], parent && !parent.isDestroyed() ? parent : undefined);
+  if (!r.canceled && r.filePaths[0] && (!parent || !parent.isDestroyed())) openPath(r.filePaths[0], parent);
 }
 
 // ---------- 自定义协议 mdr:// ----------
@@ -190,45 +228,50 @@ const MIME = {
   '.pdf': 'application/pdf', '.json': 'application/json', '.txt': 'text/plain',
 };
 
-async function serveFile(p) {
-  let st;
-  try { st = await fsp.stat(p); } catch { return new Response('not found', { status: 404 }); }
-  if (!st.isFile()) return new Response('not found', { status: 404 });
-  const mime = MIME[path.extname(p).toLowerCase()] || 'application/octet-stream';
+async function serveFile(p, ses, { media = false } = {}) {
+  const type = MIME[path.extname(p).toLowerCase()];
+  if (!type || (media && !mediaType(type))) {
+    return new Response('unsupported type', { status: 415 });
+  }
   try {
-    const res = await net.fetch(url.pathToFileURL(p).toString(), { bypassCustomProtocolHandlers: true });
-    const headers = new Headers();
-    headers.set('content-type', mime);
-    headers.set('access-control-allow-origin', '*');
+    if (!(await fsp.stat(p)).isFile()) return new Response('not found', { status: 404 });
+    const res = await ses.fetch(url.pathToFileURL(p).toString(), { bypassCustomProtocolHandlers: true });
+    if (!res.ok) return new Response('read error', { status: res.status });
+    const headers = new Headers({
+      'content-type': type,
+      'access-control-allow-origin': 'mdr://app',
+      'x-content-type-options': 'nosniff',
+    });
+    if (media) headers.set('content-security-policy', "default-src 'none'; style-src 'unsafe-inline'; sandbox");
     const len = res.headers.get('content-length');
     if (len) headers.set('content-length', len);
     return new Response(res.body, { headers });
   } catch {
-    return new Response('read error', { status: 500 });
+    return new Response('not found', { status: 404 });
   }
 }
 
-function mdrHandler(req) {
-  let u;
-  try { u = new URL(req.url); } catch { return new Response('bad request', { status: 400 }); }
-  if (u.hostname === 'app') {
-    const rel = decodeURIComponent(u.pathname).replace(/^\/+/, '');
-    const root = path.join(__dirname, 'src');
-    const p = path.normalize(path.join(root, rel));
-    if (!p.startsWith(root + path.sep) && p !== root) return new Response('forbidden', { status: 403 });
-    return serveFile(p);
-  }
-  if (u.hostname === 'themes') {
-    const rel = path.basename(decodeURIComponent(u.pathname)); // 只取文件名，防目录穿越
-    return serveFile(path.join(themesDir(), rel));
-  }
-  if (u.hostname === 'local') {
-    let p = '/' + decodeURIComponent(u.pathname).replace(/^\/+/, '');
-    if (/^\/[A-Za-z]:[\/\\]/.test(p)) p = p.slice(1);
-    p = nrm(p);
-    if (!path.isAbsolute(p)) return new Response('bad path', { status: 400 });
-    return serveFile(p);
-  }
+async function mdrHandler(req, ses, access) {
+  try {
+    const u = new URL(req.url);
+    const rel = decodeURIComponent(u.pathname.slice(1));
+    if (u.hostname === 'app') {
+      const root = path.join(__dirname, 'src');
+      const p = path.resolve(root, rel);
+      if (!within(root, p)) return new Response('forbidden', { status: 403 });
+      return serveFile(p, ses);
+    }
+    if (u.hostname === 'themes' && rel === path.basename(rel) && path.extname(rel).toLowerCase() === '.css') {
+      const root = await fsp.realpath(themesDir());
+      const p = await fsp.realpath(path.join(root, rel));
+      if (within(root, p) && path.extname(p).toLowerCase() === '.css') return serveFile(p, ses);
+    }
+    if (u.hostname === 'local') {
+      const p = await access.resolve(rel);
+      if (p) return serveFile(p, ses, { media: true });
+      return new Response('forbidden', { status: 403 });
+    }
+  } catch {}
   return new Response('not found', { status: 404 });
 }
 
@@ -351,15 +394,15 @@ function popupTreeMenu(win, x, y, info) {
   if (!win || win.isDestroyed()) return;
   const items = [];
   if (!info.isDir) {
-    items.push({ label: '打开', click: () => openPath(info.path, win) });
-    items.push({ label: '在新窗口打开', click: () => openPath(info.path, createWindow()) });
+    items.push({ label: '打开', click: () => openPath(info.path, win, { scoped: true }) });
+    items.push({ label: '在新窗口打开', click: () => openPath(info.path, createWindow({ restore: false })) });
     items.push({ label: '在访达中显示', click: () => shell.showItemInFolder(info.path) });
     items.push({ type: 'separator' });
     items.push({ label: '复制路径', click: () => clipboard.writeText(info.path) });
     items.push({ label: '复制文件名', click: () => clipboard.writeText(path.basename(info.path)) });
   } else {
-    items.push({ label: '设为文件树根目录', click: () => openPath(info.path, win) });
-    items.push({ label: '在新窗口打开文件夹', click: () => openPath(info.path, createWindow()) });
+    items.push({ label: '设为文件树根目录', click: () => openPath(info.path, win, { scoped: true }) });
+    items.push({ label: '在新窗口打开文件夹', click: () => openPath(info.path, createWindow({ restore: false })) });
     items.push({ label: '在访达中显示', click: () => shell.showItemInFolder(info.path) });
     items.push({ type: 'separator' });
     items.push({ label: '复制路径', click: () => clipboard.writeText(info.path) });
@@ -367,14 +410,35 @@ function popupTreeMenu(win, x, y, info) {
   Menu.buildFromTemplate(items).popup({ window: win, x, y });
 }
 
+function externalLink(value) {
+  try {
+    const u = new URL(value);
+    if (['http:', 'https:', 'mailto:', 'tel:'].includes(u.protocol)) return u.href;
+  } catch {}
+  return null;
+}
+
+function mediaType(type) {
+  return typeof type === 'string' && ['image', 'audio', 'video'].includes(type.split('/')[0]);
+}
+
+function localAttachment(p) {
+  const ext = path.extname(p).toLowerCase();
+  return ext === '.pdf' || ext === '.txt' || (ext !== '.svg' && mediaType(MIME[ext]));
+}
+
 function popupContentMenu(win, x, y, info) {
-  if (!win || win.isDestroyed()) return;
+  if (!win || win.isDestroyed() || !info) return;
   const items = [];
   if (info.link) {
     const isHttp = /^https?:/i.test(info.link);
     const isMd = /\.(md|markdown|mdown|mkd|mdx)(#.*)?$/i.test(info.link);
-    if (isHttp) items.push({ label: '打开链接', click: () => shell.openExternal(info.link) });
-    else if (isMd) items.push({ label: '打开链接的文档', click: () => openPath(info.link.replace(/#.*$/, ''), win) });
+    if (isHttp) items.push({ label: '打开链接', click: () => {
+      const u = externalLink(info.link);
+      if (u) shell.openExternal(u).catch(() => {});
+    } });
+    else if (isMd && info.target) items.push({ label: '打开链接的文档',
+      click: () => openPath(info.target, win, { scoped: true, anchor: info.anchor }) });
     items.push({ label: '复制链接地址', click: () => clipboard.writeText(info.link) });
     items.push({ type: 'separator' });
   }
@@ -397,10 +461,18 @@ function popupOutlineMenu(win, x, y, info) {
 }
 
 // ---------- 窗口 ----------
-function createWindow() {
+function createWindow({ restore = true } = {}) {
   const last = [...wins.values()].pop();
   const b = last ? null : cfg.bounds; // 新窗口继承上次保存的边界
   const base = b || {};
+  const ses = session.fromPartition(`mdreader-${randomUUID()}`, { cache: false });
+  const state = { access: createLocalAccess(), ready: false, pending: [], files: new Set(),
+    initialFile: restore ? cfg.lastFile : null, initialFolder: restore ? cfg.lastFolder : null };
+  ses.protocol.handle('mdr', (req) => mdrHandler(req, ses, state.access));
+  ses.webRequest.onBeforeRequest({ urls: ['http://*/*', 'https://*/*', 'ws://*/*', 'wss://*/*'] },
+    (details, callback) => callback({ cancel: true }));
+  ses.setPermissionRequestHandler((contents, permission, callback) => callback(permission === 'fullscreen'));
+  ses.setPermissionCheckHandler((contents, permission) => permission === 'fullscreen');
   const win = new BrowserWindow({
     width: base.width || 1200,
     height: base.height || 800,
@@ -416,6 +488,8 @@ function createWindow() {
       : (cfg.theme === 'dark' || (cfg.theme !== 'light' && nativeTheme.shouldUseDarkColors))
         ? '#363B40' : '#ffffff',
     webPreferences: {
+      session: ses,
+      sandbox: true,
       preload: path.join(__dirname, 'preload.js'),
       contextIsolation: true,
       nodeIntegration: false,
@@ -423,21 +497,26 @@ function createWindow() {
     },
   });
   wins.set(win.webContents.id, win);
+  windowStates.set(win, state);
   const wcId = win.webContents.id; // closed 触发时窗口已销毁，必须提前捕获 id
   win.once('ready-to-show', () => { if (!win.isDestroyed()) win.show(); });
-  win.loadURL('mdr://app/index.html');
-  win.webContents.setWindowOpenHandler(({ url: u }) => {
-    if (/^https?:/i.test(u)) shell.openExternal(u);
-    return { action: 'deny' };
-  });
-  win.webContents.on('will-navigate', (e) => e.preventDefault());
+  win.loadURL(APP_URL);
+  win.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
+  win.webContents.on('will-frame-navigate', (e) => e.preventDefault());
+  win.webContents.on('will-attach-webview', (e) => e.preventDefault());
   win.on('close', () => {
     if (win.isDestroyed()) return;
     const gb = win.getBounds();
     cfg.bounds = { ...gb, maximized: win.isMaximized() };
     saveCfg();
   });
-  win.on('closed', () => wins.delete(wcId));
+  win.on('closed', () => {
+    wins.delete(wcId);
+    for (const p of state.files) unwatchFile(p, win);
+    state.stopTree?.();
+    ses.protocol.unhandle('mdr');
+    ses.webRequest.onBeforeRequest(null);
+  });
   return win;
 }
 
@@ -492,7 +571,7 @@ function buildMenu() {
         label: '关于 MDReader',
         click: () => dialog.showMessageBox(BrowserWindow.getFocusedWindow(), {
           type: 'info', title: '关于 MDReader',
-          message: 'MDReader v1.0.3',
+          message: `MDReader v${APP_VERSION}`,
           detail: 'Typora 风格的本地 Markdown 阅读器\n完全本地运行，无网络依赖',
         }),
       },
@@ -635,23 +714,41 @@ async function importTheme() {
 }
 
 // ---------- IPC（按 sender 窗口路由） ----------
+const denied = { ok: false, err: '文件不在已打开的目录内' };
+
 function registerIpc() {
-  ipcMain.handle('fs:readFile', async (e, raw) => {
-    const p = nrm(raw);
+  const handle = (channel, handler) => ipcMain.handle(channel, (event, ...args) => {
+    const win = trustedWindow(event);
+    return win ? handler(win, ...args) : denied;
+  });
+  const on = (channel, handler) => ipcMain.on(channel, (event, ...args) => {
+    const win = trustedWindow(event);
+    if (win) handler(win, ...args);
+  });
+  const resolve = (win, value) => windowStates.get(win).access.resolve(value);
+
+  handle('fs:readFile', async (win, raw) => {
+    if (!absolutePath(raw) || !isMd(raw)) return denied;
+    const p = await resolve(win, raw);
+    if (!p) return denied;
     try {
       const st = await fsp.stat(p);
       if (!st.isFile()) return { ok: false, err: '不是普通文件' };
       const content = await fsp.readFile(p, 'utf8');
-      return { ok: true, content, dir: nrm(path.dirname(path.resolve(p))), mtimeMs: st.mtimeMs, size: st.size };
+      if (win.isDestroyed()) return denied;
+      return { ok: true, content, dir: nrm(path.dirname(raw)),
+        revision: [st.dev, st.ino, st.mtimeMs, st.ctimeMs, st.size].join(':'), size: st.size };
     } catch (err) {
       return { ok: false, err: String((err && err.message) || err) };
     }
   });
 
-  ipcMain.handle('fs:listDir', async (e, raw) => {
-    const p = nrm(raw);
+  handle('fs:listDir', async (win, raw) => {
+    const actual = await resolve(win, raw);
+    if (!actual) return denied;
+    const p = nrm(path.resolve(raw));
     try {
-      const dirents = await fsp.readdir(p, { withFileTypes: true });
+      const dirents = await fsp.readdir(actual, { withFileTypes: true });
       const out = [];
       for (const d of dirents) {
         if (d.name.startsWith('.')) continue;
@@ -659,7 +756,7 @@ function registerIpc() {
         if (d.isDirectory()) out.push({ name: d.name, path: full, isDir: true, mtimeMs: 0 });
         else if (d.isFile() && isMd(d.name)) {
           let mtimeMs = 0;
-          try { mtimeMs = (await fsp.stat(full)).mtimeMs; } catch {}
+          try { mtimeMs = (await fsp.stat(path.join(actual, d.name))).mtimeMs; } catch {}
           out.push({ name: d.name, path: full, isDir: false, mtimeMs });
         }
       }
@@ -669,14 +766,17 @@ function registerIpc() {
     }
   });
 
-  ipcMain.handle('fs:listAllMd', async (e, rawRoot) => {
-    const root = nrm(rawRoot);
+  handle('fs:listAllMd', async (win, rawRoot) => {
+    if (!await resolve(win, rawRoot)) return denied;
+    const root = nrm(path.resolve(rawRoot));
     const SKIP = new Set(['node_modules', '.git', 'dist-out', 'target', '.venv', '__pycache__', 'build']);
     const out = [];
     async function walk(dir, depth) {
       if (depth > 12 || out.length >= 3000) return;
       let dirents;
-      try { dirents = await fsp.readdir(dir, { withFileTypes: true }); } catch { return; }
+      const actual = await resolve(win, dir);
+      if (!actual) return;
+      try { dirents = await fsp.readdir(actual, { withFileTypes: true }); } catch { return; }
       for (const d of dirents) {
         if (d.name.startsWith('.') || SKIP.has(d.name)) continue;
         const full = nrm(path.join(dir, d.name));
@@ -688,8 +788,9 @@ function registerIpc() {
     return { ok: true, entries: out };
   });
 
-  ipcMain.handle('fs:searchFolder', async (e, rawRoot, query) => {
-    const root = nrm(rawRoot);
+  handle('fs:searchFolder', async (win, rawRoot, query) => {
+    if (!await resolve(win, rawRoot)) return denied;
+    const root = nrm(path.resolve(rawRoot));
     const needle = String(query || '').trim().toLowerCase();
     if (!needle) return { ok: true, results: [] };
     const SKIP = new Set(['node_modules', '.git', 'dist-out', 'target', '.venv', '__pycache__', 'build']);
@@ -697,7 +798,9 @@ function registerIpc() {
     async function walk(dir, depth) {
       if (depth > 12 || files.length >= 400) return;
       let dirents;
-      try { dirents = await fsp.readdir(dir, { withFileTypes: true }); } catch { return; }
+      const actual = await resolve(win, dir);
+      if (!actual) return;
+      try { dirents = await fsp.readdir(actual, { withFileTypes: true }); } catch { return; }
       for (const d of dirents) {
         if (d.name.startsWith('.') || SKIP.has(d.name)) continue;
         const full = nrm(path.join(dir, d.name));
@@ -711,9 +814,11 @@ function registerIpc() {
       if (results.length >= 120) break;
       let content = '';
       try {
-        const st = await fsp.stat(p);
-        if (st.size > 2 * 1024 * 1024) continue;
-        content = await fsp.readFile(p, 'utf8');
+        const actual = await resolve(win, p);
+        if (!actual) continue;
+        const st = await fsp.stat(actual);
+        if (!st.isFile() || st.size > 2 * 1024 * 1024) continue;
+        content = await fsp.readFile(actual, 'utf8');
       } catch { continue; }
       const lines = content.split('\n');
       let perFile = 0;
@@ -727,52 +832,82 @@ function registerIpc() {
     return { ok: true, results };
   });
 
-  ipcMain.handle('themes:list', () => ({ ok: true, themes: listUserThemes(), current: cfg.userTheme }));
-
-  ipcMain.handle('app:watchTree', (e, root) => { watchTree(root); return true; });
-  ipcMain.handle('app:openPath', (e, p) => openPath(p, BrowserWindow.fromWebContents(e.sender)));
-  ipcMain.handle('app:activateTab', (e, p) => {
-    cfg.lastFile = nrm(p);
+  handle('app:watchTree', async (win, root) => {
+    if (await resolve(win, root) && !win.isDestroyed()) {
+      watchTree(nrm(path.resolve(root)), win);
+      cfg.lastFolder = nrm(path.resolve(root));
+      saveCfg();
+    }
+  });
+  handle('app:openPath', (win, p, anchor, request) => openPath(p, win, { scoped: true, anchor, request }));
+  handle('app:openRecent', (win, p, request) => cfg.recent.includes(p) && openPath(p, win, { request }));
+  handle('app:drop', async (win, paths) => {
+    for (const p of paths) {
+      if (await openPath(p, win)) return true;
+    }
+    return false;
+  });
+  handle('app:activateTab', (win, p) => {
+    if (!windowStates.get(win).files.has(p)) return false;
+    cfg.lastFile = p;
+    cfg.lastFolder = nrm(windowStates.get(win).treeRoot || path.dirname(p));
     saveCfg();
-    watchFile(p);
     return true;
   });
-  ipcMain.handle('app:closeWindow', (e) => {
-    const w = BrowserWindow.fromWebContents(e.sender);
-    if (w) setTimeout(() => w.close(), 50); // 先让 invoke 返回，再关窗
+  handle('app:closeTab', (win, p) => unwatchFile(p, win));
+  handle('app:closeWindow', (win) => {
+    setTimeout(() => { if (!win.isDestroyed()) win.close(); }, 50);
     return true;
   });
-  ipcMain.handle('app:newWindow', () => { createWindow(); return true; });
-  ipcMain.handle('app:copyText', (e, text) => {
+  handle('app:newWindow', () => { createWindow(); return true; });
+  handle('app:copyText', (win, text) => {
     clipboard.writeText(String(text || ''));
     return true;
   });
-  ipcMain.handle('dialog:openFile', (e) => { pickFile(BrowserWindow.fromWebContents(e.sender)); return true; });
-  ipcMain.handle('dialog:openFolder', (e) => { pickFolder(BrowserWindow.fromWebContents(e.sender)); return true; });
-  ipcMain.handle('shell:openExternal', (e, u) => {
-    if (/^https?:\/\//i.test(u)) return shell.openExternal(u).then(() => true).catch(() => false);
-    return false;
+  handle('dialog:openFile', (win) => { pickFile(win); return true; });
+  handle('dialog:openFolder', (win) => { pickFolder(win); return true; });
+  handle('shell:openExternal', (win, value) => {
+    const u = externalLink(value);
+    return u ? shell.openExternal(u).then(() => true).catch(() => false) : false;
   });
-  ipcMain.handle('shell:openPath', (e, p) => {
-    if (isMd(nrm(p))) return openPath(nrm(p), BrowserWindow.fromWebContents(e.sender));
-    return shell.openPath(p).then((msg) => (msg ? { ok: false, err: msg } : { ok: true }));
+  handle('shell:openPath', async (win, p) => {
+    const actual = await resolve(win, p);
+    if (!actual || !localAttachment(actual)) return denied;
+    return shell.openPath(actual).then((msg) => (msg ? { ok: false, err: msg } : { ok: true }));
   });
-  ipcMain.handle('cfg:get', () => cfg);
-  ipcMain.handle('cfg:set', (e, patch) => {
-    for (const k of ['sidebar', 'sidebarWidth', 'lastFolder', 'treeSort', 'expandedDirs', 'showNumbering', 'cjkSpacing', 'userTheme']) {
-      if (patch && k in patch) cfg[k] = patch[k];
+  handle('cfg:get', () => cfg);
+  handle('cfg:set', (win, patch) => {
+    if (!patch || typeof patch !== 'object') return false;
+    for (const k of ['sidebar', 'sidebarWidth', 'treeSort', 'expandedDirs', 'showNumbering', 'cjkSpacing']) {
+      if (Object.hasOwn(patch, k)) cfg[k] = patch[k];
+    }
+    for (const [key, min, max] of [['fontSize', 13, 24], ['lineHeight', 1.4, 2.2], ['contentWidth', 700, 1400]]) {
+      const value = patch[key];
+      if (value === null || (Number.isFinite(value) && value >= min && value <= max)) cfg[key] = value;
     }
     saveCfg();
-    if (patch && 'sidebar' in patch) buildMenu();
+    if (Object.hasOwn(patch, 'sidebar')) buildMenu();
     return true;
   });
-  ipcMain.on('ctx:tree', (e, x, y, info) => popupTreeMenu(BrowserWindow.fromWebContents(e.sender), x, y, info));
-  ipcMain.on('ctx:content', (e, x, y, info) => popupContentMenu(BrowserWindow.fromWebContents(e.sender), x, y, info));
-  ipcMain.on('ctx:outline', (e, x, y, info) => popupOutlineMenu(BrowserWindow.fromWebContents(e.sender), x, y, info));
-  ipcMain.on('renderer:ready', (e) => {
-    const win = BrowserWindow.fromWebContents(e.sender);
-    if (cfg.lastFolder) watchTree(cfg.lastFolder);
-    if (pendingOpen) { const p = pendingOpen; pendingOpen = null; openPath(p, win); }
+  on('ctx:tree', async (win, x, y, info) => {
+    if (await resolve(win, info?.path)) popupTreeMenu(win, x, y, info);
+  });
+  on('ctx:content', async (win, x, y, info) => {
+    const file = await resolve(win, info?.file);
+    popupContentMenu(win, x, y, { ...info, file });
+  });
+  on('ctx:outline', (win, x, y, info) => popupOutlineMenu(win, x, y, info));
+  on('renderer:ready', async (win) => {
+    const state = windowStates.get(win);
+    if (state.ready) return;
+    const events = state.pending.splice(0);
+    state.ready = true;
+    if (events.length) {
+      for (const event of events) sendTo(win, ...event);
+    } else {
+      if (state.initialFolder) await openPath(state.initialFolder, win);
+      if (state.initialFile && !win.isDestroyed()) await openPath(state.initialFile, win);
+    }
     if (process.env.MDR_TEST_EXPORT) {
       setTimeout(() => exportLongImage(win, process.env.MDR_TEST_EXPORT).catch(() => {}), 1500);
     }
@@ -782,7 +917,7 @@ function registerIpc() {
 // ---------- 启动参数 ----------
 function findMdArg(args) {
   for (const a of args || []) {
-    if (a && !a.startsWith('-') && isMd(a) && fs.existsSync(a)) return a;
+    if (a && !a.startsWith('-') && isMd(a) && fs.existsSync(a)) return path.resolve(a);
   }
   return null;
 }
@@ -826,12 +961,12 @@ if (!gotLock) {
           .catch((e) => console.error('[dock] icon failed:', e));
       }
     }
-    protocol.handle('mdr', mdrHandler);
     registerIpc();
     buildMenu();
-    createWindow();
-    const f = findMdArg(process.argv);
-    if (f) pendingOpen = f;
+    const initialPath = findMdArg(process.argv) || pendingOpen;
+    pendingOpen = null;
+    const win = createWindow({ restore: !initialPath });
+    if (initialPath) openPath(initialPath, win);
   });
 
   app.on('activate', () => {
