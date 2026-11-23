@@ -20,6 +20,22 @@
 3. 首次运行可能弹出 SmartScreen 提示（应用未公证签名）：点「更多信息」→「仍要运行」
 4. 想设为 .md 默认打开方式：右键 .md 文件 → 打开方式 → 选择 MDReader → 始终
 
+#### 关于 SmartScreen「未知应用 / 已保护你的电脑」警告
+
+浏览器下载的文件带有"网络标记"（Mark of the Web），Windows 会对**无签名、无信誉**的程序弹 SmartScreen 警告——这不是检测到病毒，而是"不认识这个发布者"。消除方式按成本排序：
+
+| 方案 | 成本 | 效果 |
+|---|---|---|
+| 不处理：点「更多信息 → 仍要运行」 | 0 | 每个新用户、每个新版本都要手动点一次 |
+| 先去掉网络标记再运行：右键 zip → 属性 → 勾「解除锁定」后再解压；或 PowerShell `Get-ChildItem <解压目录> -Recurse \| Unblock-File` | 0 | 没有网络标记就不触发 SmartScreen，双击直接运行（适合自己用、转发给朋友） |
+| 代码签名：[Certum 开源代码签名证书](https://shop.certum.eu/open-source-code-signing.html)（限开源非商业项目） | 约 €49/年起 | 双击时显示发布者姓名；SmartScreen 信誉随下载量逐步积累，不会立刻消失 |
+| 代码签名：[Azure Artifact Signing](https://azure.microsoft.com/en-us/pricing/details/artifact-signing)（原 Trusted Signing，微软自家服务） | $9.99/月起（含 5000 次签名） | 同上；仓库 CI 已内置官方 Action，配好密钥即可自动签 |
+| EV 代码签名证书 | 约 $600+/年，需企业资质 | 签名即带信誉，警告立即消失；个人无法申请 |
+
+（价格为 2026-11 查询结果，以各家官网为准。）
+
+**给 MDReader.exe 签名**：仓库 CI（`build-release.yml`）已内置独立的 `sign-windows` 作业，默认跳过，发布流程与不签名时完全一致。启用方法：在仓库 **Settings → Secrets and variables → Actions** 新建变量 `CODESIGN_PROVIDER`（填 `azure` 或 `pfx`），再按工作流文件里的注释配齐对应的 Secrets。该作业只给 `MDReader.exe` 盖签名并校验，签名失败会中止发布，不会把未签名包传成正式包。这段流程还没有实际跑过（仓库尚未配置证书），首次启用后请在 Actions 页确认该作业通过。
+
 > 渲染与导出在本地运行，禁止文档自动加载远程资源。点击外部链接会交给系统处理。GitHub Actions 从同一 Git 标签构建 macOS 和 Windows 版本。
 
 ## 从源码构建

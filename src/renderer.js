@@ -1253,7 +1253,7 @@ async function renderFile(p, anchor = null) {
 
   // 登记缓存条目（container 在切走时由 parkCurrentDoc 填充）
   docCache.delete(p);
-  docCache.set(p, { container: null, mtimeMs: res.revision });
+  docCache.set(p, { container: null, revision: res.revision });
   evictDocCache();
 }
 
@@ -2119,6 +2119,31 @@ $('#set-reset').addEventListener('click', () => {
   mdr.setCfg({ fontSize: null, lineHeight: null, contentWidth: null });
   applyPrefs(); syncSettingsUI();
 });
+
+// ---------- Ctrl+滚轮缩放阅读内容（字号 12–32px，与设置面板联动） ----------
+// 普通鼠标一格 deltaY≈100（Win）/120（Mac）；触控板与高分辨率滚轮单次 deltaY 很小，按累计量折算
+const FS_MIN = 12, FS_MAX = 32, WHEEL_STEP = 100;
+let zoomAcc = 0, zoomSaveTimer = null;
+window.addEventListener('wheel', (e) => {
+  if (!e.ctrlKey || !e.deltaY) return;
+  e.preventDefault();
+  let steps;
+  if (Math.abs(e.deltaY) >= WHEEL_STEP) { steps = Math.trunc(e.deltaY / WHEEL_STEP); zoomAcc = 0; }
+  else {
+    if (Math.sign(zoomAcc) !== Math.sign(e.deltaY)) zoomAcc = 0; // 反向滚动不吃掉上一方向的余量
+    zoomAcc += e.deltaY;
+    steps = Math.trunc(zoomAcc / WHEEL_STEP);
+    zoomAcc -= steps * WHEEL_STEP;
+  }
+  const cur = cfg.fontSize || 16;
+  const next = Math.min(FS_MAX, Math.max(FS_MIN, cur - steps));
+  if (next === cur) return;
+  cfg.fontSize = next;
+  applyPrefs(); syncSettingsUI();
+  clearTimeout(zoomSaveTimer);
+  zoomSaveTimer = setTimeout(() => mdr.setCfg({ fontSize: cfg.fontSize }), 250);
+  showToast(`字号 ${next}px（${Math.round(next / 16 * 100)}%）`, 1200);
+}, { passive: false, capture: true });
 
 // ---------- 大纲右键菜单 ----------
 outlineEl.addEventListener('contextmenu', (e) => {

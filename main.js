@@ -881,7 +881,7 @@ function registerIpc() {
     for (const k of ['sidebar', 'sidebarWidth', 'treeSort', 'expandedDirs', 'showNumbering', 'cjkSpacing']) {
       if (Object.hasOwn(patch, k)) cfg[k] = patch[k];
     }
-    for (const [key, min, max] of [['fontSize', 13, 24], ['lineHeight', 1.4, 2.2], ['contentWidth', 700, 1400]]) {
+    for (const [key, min, max] of [['fontSize', 12, 32], ['lineHeight', 1.4, 2.2], ['contentWidth', 700, 1400]]) {
       const value = patch[key];
       if (value === null || (Number.isFinite(value) && value >= min && value <= max)) cfg[key] = value;
     }
