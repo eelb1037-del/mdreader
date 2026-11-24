@@ -1,8 +1,12 @@
 /* night.css — 深色主题
    复刻 Typora 官方 Night 主题：typora/typora-default-themes · themes/night.css
-   （结构差异 + 变量覆盖；代码高亮配色来自官方 night/codeblock.dark.css） */
+   （结构差异 + 变量覆盖；代码高亮配色来自官方 night/codeblock.dark.css）
 
-html[data-theme="dark"] {
+   两类选择器：
+   html[data-theme="dark"]  内置深色主题的排版结构（字体、间距、列表符号等），只在内置深色主题下生效
+   html.is-dark             只要外观是深色就适用的配色（内置深色主题，以及被判为深色的第三方主题） */
+
+html.is-dark {
   --md-bg: #363B40;
   --md-text: #b8bfc6;
   --md-link: #e0e0e0;
@@ -22,12 +26,11 @@ html[data-theme="dark"] {
   --md-mark-bg: #D3D40E;
 }
 
-html[data-theme="dark"] body {
-  background: #363B40;
-  color: var(--md-text);
-}
+html.is-dark body { color: var(--md-text); }
+/* 第三方主题自带页面背景，这里只在内置主题下铺底色 */
+html.is-dark:not(.has-user-theme) body { background: #363B40; }
 
-html[data-theme="dark"] *::selection {
+html.is-dark *::selection {
   background: #4a89dc;
   color: #fff;
   text-shadow: none;
@@ -100,59 +103,68 @@ html[data-theme="dark"] pre {
   padding: 12px 14px 10px;
   margin-bottom: 20px;
 }
-html[data-theme="dark"] kbd {
+html.is-dark kbd {
   color: #fff;
   background-color: #333;
   border-color: #333;
   box-shadow: inset 0 -1px 0 rgba(0, 0, 0, 0.25);
 }
+/* 代码围栏里的 <code> 不再铺内联代码的底色，否则代码块会出现"外深内浅"的两层框 */
+html.is-dark #write pre > code {
+  background: transparent;
+  border: none;
+  padding: 0;
+}
 
 html[data-theme="dark"] table { width: 100%; }
 html[data-theme="dark"] th, html[data-theme="dark"] td { padding: 5px 10px; vertical-align: top; }
-html[data-theme="dark"] table tbody tr:hover { background-color: rgba(109, 193, 231, 0.08); }
+html.is-dark table tbody tr:hover { background-color: rgba(109, 193, 231, 0.08); }
 
-html[data-theme="dark"] del, html[data-theme="dark"] s { color: #777; }
+html.is-dark del, html.is-dark s { color: #777; }
+html.is-dark #write .footnotes { color: #9aa2aa; }
 
-html[data-theme="dark"] #write img {
+html.is-dark #write img {
   border-radius: 3px;
   box-shadow: 0 2px 10px rgba(0, 0, 0, 0.45);
 }
 /* front matter（官方 Night：透明底 + 虚线下边框） */
-html[data-theme="dark"] #write pre.md-meta-block {
+html.is-dark #write pre.md-meta-block {
   background: transparent;
   border-bottom: 1px dashed #ccc;
   color: #9DA2A6;
   padding-bottom: 0.6em;
 }
 
-html[data-theme="dark"] #write { line-height: 1.65; }
+/* 行距偏好对深色主题同样生效（默认值沿用 Night 的 1.65） */
+html[data-theme="dark"] #write { line-height: var(--pref-lh, 1.65); }
 html[data-theme="dark"] #write .md-toc-list,
 html[data-theme="dark"] #write .md-toc-list li { list-style: none; }
 html[data-theme="dark"] #write .md-toc a { color: #A8C2DC; text-decoration: none; }
 
 /* 代码高亮（映射自官方 night/codeblock.dark.css 的 CodeMirror 配色） */
-html[data-theme="dark"] .hljs { color: #b8bfc6; }
-html[data-theme="dark"] .hljs-keyword { color: #C88FD0; }
-html[data-theme="dark"] .hljs-name, html[data-theme="dark"] .hljs-tag { color: #7DF46A; }
-html[data-theme="dark"] .hljs-attr, html[data-theme="dark"] .hljs-attribute { color: #7575E4; }
-html[data-theme="dark"] .hljs-string { color: #D26B6B; }
-html[data-theme="dark"] .hljs-comment, html[data-theme="dark"] .hljs-quote { color: #DA924A; font-style: normal; }
-html[data-theme="dark"] .hljs-title, html[data-theme="dark"] .hljs-section,
-html[data-theme="dark"] .hljs-def { color: #8d8df0; }
-html[data-theme="dark"] .hljs-link { color: #d3d3ef; }
-html[data-theme="dark"] .hljs-symbol, html[data-theme="dark"] .hljs-literal { color: #84B6CB; }
-html[data-theme="dark"] .hljs-number { color: #64AB8F; }
-html[data-theme="dark"] .hljs-built_in { color: #f3b3f8; }
-html[data-theme="dark"] .hljs-meta { color: #b7b3b3; }
-html[data-theme="dark"] .hljs-variable, html[data-theme="dark"] .hljs-template-variable { color: #9FBAD5; }
-html[data-theme="dark"] .hljs-type, html[data-theme="dark"] .hljs-class .hljs-title { color: #1cc685; }
-html[data-theme="dark"] .hljs-regexp { color: #d95050; }
-html[data-theme="dark"] .hljs-strong { color: #DEDEDE; font-weight: bold; }
-html[data-theme="dark"] .hljs-emphasis { font-style: italic; }
-html[data-theme="dark"] pre[data-lang]::after { color: #777; }
+html.is-dark .hljs { color: #b8bfc6; }
+html.is-dark .hljs-keyword { color: #C88FD0; }
+html.is-dark .hljs-name, html.is-dark .hljs-tag { color: #7DF46A; }
+html.is-dark .hljs-attr, html.is-dark .hljs-attribute { color: #7575E4; }
+html.is-dark .hljs-string { color: #D26B6B; }
+html.is-dark .hljs-comment, html.is-dark .hljs-quote { color: #DA924A; font-style: normal; }
+html.is-dark .hljs-title, html.is-dark .hljs-section,
+html.is-dark .hljs-def { color: #8d8df0; }
+html.is-dark .hljs-link { color: #d3d3ef; }
+html.is-dark .hljs-symbol, html.is-dark .hljs-literal { color: #84B6CB; }
+html.is-dark .hljs-number { color: #64AB8F; }
+html.is-dark .hljs-built_in { color: #f3b3f8; }
+html.is-dark .hljs-meta { color: #b7b3b3; }
+html.is-dark .hljs-variable, html.is-dark .hljs-template-variable { color: #9FBAD5; }
+html.is-dark .hljs-type, html.is-dark .hljs-class .hljs-title { color: #1cc685; }
+html.is-dark .hljs-regexp { color: #d95050; }
+html.is-dark .hljs-strong { color: #DEDEDE; font-weight: bold; }
+html.is-dark .hljs-emphasis { font-style: italic; }
+html.is-dark pre[data-lang]::after { color: #777; }
 
-html[data-theme="dark"] #write .md-markmap { background: #2b3035; border-color: #3f4549; }
-html[data-theme="dark"] #write .callout { background: color-mix(in srgb, var(--callout-color) 12%, transparent); }
+html.is-dark #write .md-markmap { background: #2b3035; border-color: #3f4549; }
+html.is-dark #write .callout { background: color-mix(in srgb, var(--callout-color) 12%, transparent); }
+html.is-dark #write .section-caret { color: #777; }
 
 html[data-theme="dark"] #write a.wiki-link {
   color: #a3d5fe;

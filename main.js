@@ -33,6 +33,7 @@ app.setAboutPanelOptions({
 let cfg = {
   theme: 'auto',
   userTheme: null, // 第三方主题 css 文件名（userData/themes/ 下）
+  userThemeDark: false, // 第三方主题是否为深色（渲染进程加载样式表后判定并回写）
   sidebar: true,
   sidebarWidth: 280,
   lastFile: null,
@@ -280,26 +281,33 @@ function defaultExportBase() {
   return cfg.lastFile ? path.basename(cfg.lastFile, path.extname(cfg.lastFile)) : '文档';
 }
 
-async function exportPDF(win) {
+async function exportPDF(win, autoPath) {
   if (!win || win.isDestroyed()) return;
   const base = defaultExportBase();
-  const r = await dialog.showSaveDialog(win, {
-    title: '导出 PDF',
-    defaultPath: path.join(cfg.lastFolder || app.getPath('documents'), `${base}.pdf`),
-    filters: [{ name: 'PDF', extensions: ['pdf'] }],
-  });
-  if (r.canceled || !r.filePath || win.isDestroyed()) return;
+  let target = autoPath; // autoPath：自动化测试用，跳过保存对话框
+  if (!target) {
+    const r = await dialog.showSaveDialog(win, {
+      title: '导出 PDF',
+      defaultPath: path.join(cfg.lastFolder || app.getPath('documents'), `${base}.pdf`),
+      filters: [{ name: 'PDF', extensions: ['pdf'] }],
+    });
+    if (r.canceled || !r.filePath || win.isDestroyed()) return;
+    target = r.filePath;
+  }
   try {
+    // 页边距设为 0、由正文的打印样式自己留白（见 base.css 的 @media print）：
+    // 这样深色主题的页面底色能铺满整张纸，而不是中间一块深色、四周一圈透明边
     const data = await win.webContents.printToPDF({
       printBackground: true,
       pageSize: 'A4',
-      margins: { top: 0.8, bottom: 0.8, left: 0.8, right: 0.8 },
+      margins: { top: 0, bottom: 0, left: 0, right: 0 },
       generateDocumentOutline: true,
       generateTaggedPDF: true,
     });
-    fs.writeFileSync(r.filePath, data);
-    shell.showItemInFolder(r.filePath);
-    sendTo(win, 'open:error', `已导出：${r.filePath}`);
+    if (win.isDestroyed()) return;
+    fs.writeFileSync(target, data);
+    if (!autoPath) shell.showItemInFolder(target);
+    sendTo(win, 'open:error', `已导出：${target}`);
   } catch (err) {
     sendTo(win, 'open:error', `导出失败：${String((err && err.message) || err)}`);
   }
@@ -329,62 +337,93 @@ async function exportHTML(win) {
   });
 }
 
-const IMAGE_MAX_HEIGHT = 16000;
+// ---------- 导出长图 PNG ----------
+// 经 DevTools 协议做"超出可视区"的整页截图，按正文矩形裁切，不依赖窗口能拉多高。
+// （直接 capturePage 只能截到当前可视区，窗口也拉不到几千像素高。）
+const CAPTURE_MAX_PX = 16000; // 单张截图的设备像素上限（Chromium 纹理上限是 16384）
+
+async function captureLongImages(win) {
+  const wc = win.webContents;
+  const evalJs = (code) => wc.executeJavaScript(code, true);
+  await evalJs('window.__mdrDebug.enterImageCapture()');
+  try {
+    // 等捕获模式的样式生效并完成布局
+    await evalJs('new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))');
+    const info = await evalJs(`(() => {
+      const r = document.getElementById('write').getBoundingClientRect();
+      return { x: r.left, y: r.top, width: r.width, height: r.height, dpr: window.devicePixelRatio };
+    })()`);
+    if (!(info.width > 0 && info.height > 0)) throw new Error('没有可导出的内容');
+    if (wc.isDestroyed()) throw new Error('窗口已关闭');
+
+    const dbg = wc.debugger;
+    let attachedHere = false;
+    try {
+      if (!dbg.isAttached()) { dbg.attach('1.3'); attachedHere = true; }
+    } catch {
+      throw new Error('无法截图（开发者工具正开着，请先关闭再导出）');
+    }
+    try {
+      await dbg.sendCommand('Page.enable');
+      // 清晰度：每个 CSS 像素出 2 个设备像素；文档太长就降到 1 倍，再长就分段保存
+      const twoX = info.height * info.dpr * 2 <= CAPTURE_MAX_PX;
+      const scale = twoX ? 2 / info.dpr : 1;
+      const pxPerCss = info.dpr * scale;
+      const maxChunkCss = Math.floor((CAPTURE_MAX_PX - 400) / pxPerCss);
+      const count = Math.max(1, Math.ceil(info.height / maxChunkCss));
+      const buffers = [];
+      for (let i = 0; i < count; i++) {
+        const y = i * maxChunkCss;
+        const height = Math.min(maxChunkCss, info.height - y);
+        if (wc.isDestroyed()) throw new Error('窗口已关闭');
+        const shot = await dbg.sendCommand('Page.captureScreenshot', {
+          format: 'png',
+          captureBeyondViewport: true,
+          fromSurface: true,
+          clip: { x: info.x, y: info.y + y, width: info.width, height, scale },
+        });
+        buffers.push(Buffer.from(shot.data, 'base64'));
+      }
+      return { buffers, twoX };
+    } finally {
+      if (attachedHere) { try { dbg.detach(); } catch {} }
+    }
+  } finally {
+    if (!wc.isDestroyed()) await evalJs('window.__mdrDebug.exitImageCapture()').catch(() => {});
+  }
+}
 
 async function exportLongImage(win, autoPath) {
   if (!win || win.isDestroyed()) return;
   try {
-    await win.webContents.executeJavaScript('window.__mdrDebug.enterImageCapture()', true);
+    const { buffers, twoX } = await captureLongImages(win);
     if (win.isDestroyed()) return;
-    const dims = await win.webContents.executeJavaScript(
-      `(function(){ const r = document.getElementById('write').getBoundingClientRect();`
-      + ` return { x: r.left, y: r.top, w: r.width, h: r.height }; })()`,
-      true,
-    );
-    if (win.isDestroyed()) return;
-    const cur = win.getContentSize();
-    const capW = Math.round(dims.w + 24);
-    const capH = Math.round(Math.min(dims.h + 40, IMAGE_MAX_HEIGHT));
-    await win.setContentSize(capW, capH);
-    await new Promise((r) => setTimeout(r, 350));
-    if (win.isDestroyed()) return;
-    const rect = await win.webContents.executeJavaScript(
-      `(function(){ const r = document.getElementById('write').getBoundingClientRect();`
-      + ` return { x: r.left, y: r.top, w: r.width, h: r.height }; })()`,
-      true,
-    );
-    if (win.isDestroyed()) return;
-    const img = await win.webContents.capturePage({
-      x: Math.max(0, Math.round(rect.x)),
-      y: Math.max(0, Math.round(rect.y)),
-      width: Math.round(rect.w),
-      height: Math.round(Math.min(rect.h, IMAGE_MAX_HEIGHT - 10)),
-    });
-    const png = img.toPNG();
-    await win.webContents.executeJavaScript('window.__mdrDebug.exitImageCapture()', true);
-    await win.setContentSize(cur[0], cur[1]);
-
+    const names = (base) => (buffers.length === 1
+      ? [`${base}.png`]
+      : buffers.map((_, i) => `${base}-${i + 1}.png`));
+    let paths = names(autoPath.replace(/\.png$/i, ''));
+    if (!autoPath) {
+      const base = defaultExportBase();
+      const dlg = await dialog.showSaveDialog(win, {
+        title: '导出长图 PNG',
+        defaultPath: path.join(cfg.lastFolder || app.getPath('documents'), `${base}.png`),
+        filters: [{ name: 'PNG 图片', extensions: ['png'] }],
+      });
+      if (dlg.canceled || !dlg.filePath || win.isDestroyed()) return;
+      paths = names(dlg.filePath.replace(/\.png$/i, ''));
+    }
+    buffers.forEach((buf, i) => fs.writeFileSync(paths[i], buf));
     if (autoPath) {
-      if (win.isDestroyed()) return;
-      fs.writeFileSync(autoPath, png);
-      console.log('[export-png] saved:', autoPath, Math.round(png.length / 1024) + 'KB');
+      console.log('[export-png] saved:', paths.join(', '),
+        `(${Math.round(buffers[0].length / 1024)}KB each)`);
       return;
     }
-    const base = defaultExportBase();
-    const dlg = await dialog.showSaveDialog(win, {
-      title: '导出长图 PNG',
-      defaultPath: path.join(cfg.lastFolder || app.getPath('documents'), `${base}.png`),
-      filters: [{ name: 'PNG 图片', extensions: ['png'] }],
-    });
-    if (!dlg.canceled && dlg.filePath && !win.isDestroyed()) {
-      fs.writeFileSync(dlg.filePath, png);
-      shell.showItemInFolder(dlg.filePath);
-      sendTo(win, 'open:error', dims.h > IMAGE_MAX_HEIGHT
-        ? `已导出（文档超长，仅保存前 ${IMAGE_MAX_HEIGHT}px）：${dlg.filePath}`
-        : `已导出：${dlg.filePath}`);
-    }
+    shell.showItemInFolder(paths[0]);
+    const note = buffers.length > 1
+      ? `（文档较长，分 ${buffers.length} 张保存）`
+      : twoX ? '' : '（文档较长，按 1 倍清晰度保存）';
+    sendTo(win, 'open:error', `已导出${note}：${paths[0]}`);
   } catch (err) {
-    try { await win.webContents.executeJavaScript('window.__mdrDebug.exitImageCapture()', true); } catch {}
     if (!win.isDestroyed()) sendTo(win, 'open:error', `导出长图失败：${String((err && err.message) || err)}`);
   }
 }
@@ -461,6 +500,12 @@ function popupOutlineMenu(win, x, y, info) {
 }
 
 // ---------- 窗口 ----------
+function windowBackgroundColor() {
+  if (cfg.userTheme) return cfg.userThemeDark ? '#363B40' : '#ffffff';
+  return cfg.theme === 'dark' || (cfg.theme !== 'light' && nativeTheme.shouldUseDarkColors)
+    ? '#363B40' : '#ffffff';
+}
+
 function createWindow({ restore = true } = {}) {
   const last = [...wins.values()].pop();
   const b = last ? null : cfg.bounds; // 新窗口继承上次保存的边界
@@ -483,10 +528,7 @@ function createWindow({ restore = true } = {}) {
     title: APP_NAME,
     show: false,
     ...(isMac ? { titleBarStyle: 'hiddenInset', trafficLightPosition: { x: 13, y: 10 } } : {}),
-    backgroundColor: cfg.userTheme
-      ? '#ffffff'
-      : (cfg.theme === 'dark' || (cfg.theme !== 'light' && nativeTheme.shouldUseDarkColors))
-        ? '#363B40' : '#ffffff',
+    backgroundColor: windowBackgroundColor(),
     webPreferences: {
       session: ses,
       sandbox: true,
@@ -499,13 +541,19 @@ function createWindow({ restore = true } = {}) {
   wins.set(win.webContents.id, win);
   windowStates.set(win, state);
   const wcId = win.webContents.id; // closed 触发时窗口已销毁，必须提前捕获 id
-  win.once('ready-to-show', () => { if (!win.isDestroyed()) win.show(); });
+  win.once('ready-to-show', () => {
+    if (win.isDestroyed()) return;
+    if (base.maximized) win.maximize();
+    win.show();
+  });
   win.loadURL(APP_URL);
   win.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
   win.webContents.on('will-frame-navigate', (e) => e.preventDefault());
   win.webContents.on('will-attach-webview', (e) => e.preventDefault());
   win.on('close', () => {
     if (win.isDestroyed()) return;
+    // 全屏时的尺寸就是整块屏幕，不记；否则下次启动会开出一个占满屏幕的普通窗口
+    if (win.isFullScreen()) return;
     const gb = win.getBounds();
     cfg.bounds = { ...gb, maximized: win.isMaximized() };
     saveCfg();
@@ -605,7 +653,9 @@ function buildMenu() {
         { label: '导出 HTML…', accelerator: 'Shift+CmdOrCtrl+H', click: () => exportHTML(BrowserWindow.getFocusedWindow()) },
         { label: '导出长图 PNG…', accelerator: 'Shift+CmdOrCtrl+M', click: () => exportLongImage(BrowserWindow.getFocusedWindow()) },
         { type: 'separator' },
-        { role: 'close', label: isMac ? '关闭窗口' : '关闭窗口/标签页' },
+        // ⌘W 关当前标签页（同浏览器习惯；渲染层在没有标签时自动改为关窗口），⌘⇧W 才关整个窗口
+        { label: '关闭标签页', accelerator: 'CmdOrCtrl+W', click: () => sendFocused('menu:close-tab') },
+        { label: '关闭窗口', accelerator: 'Shift+CmdOrCtrl+W', click: () => { const w = BrowserWindow.getFocusedWindow(); if (w) w.close(); } },
       ],
     },
     {
@@ -864,6 +914,15 @@ function registerIpc() {
     clipboard.writeText(String(text || ''));
     return true;
   });
+  handle('app:setWindowBackground', (win, hex) => {
+    // 只接受 6 位十六进制颜色
+    if (win.isDestroyed() || !/^[0-9a-fA-F]{6}$/.test(String(hex))) return false;
+    win.setBackgroundColor('#' + hex);
+    return true;
+  });
+  // 渲染进程不用 matchMedia 判断系统外观：打印/整页截图时浏览器会模拟媒体查询，
+  // prefs-color-scheme 会被临时当成浅色，"跟随系统"的主题会在导出途中被切走。以主进程为准。
+  handle('app:systemDark', () => nativeTheme.shouldUseDarkColors);
   handle('dialog:openFile', (win) => { pickFile(win); return true; });
   handle('dialog:openFolder', (win) => { pickFolder(win); return true; });
   handle('shell:openExternal', (win, value) => {
@@ -885,6 +944,7 @@ function registerIpc() {
       const value = patch[key];
       if (value === null || (Number.isFinite(value) && value >= min && value <= max)) cfg[key] = value;
     }
+    if (patch.userThemeDark === true || patch.userThemeDark === false) cfg.userThemeDark = patch.userThemeDark;
     saveCfg();
     if (Object.hasOwn(patch, 'sidebar')) buildMenu();
     return true;
@@ -910,6 +970,9 @@ function registerIpc() {
     }
     if (process.env.MDR_TEST_EXPORT) {
       setTimeout(() => exportLongImage(win, process.env.MDR_TEST_EXPORT).catch(() => {}), 1500);
+    }
+    if (process.env.MDR_TEST_EXPORT_PDF) {
+      setTimeout(() => exportPDF(win, process.env.MDR_TEST_EXPORT_PDF).catch(() => {}), 1500);
     }
   });
 }
@@ -963,6 +1026,12 @@ if (!gotLock) {
     }
     registerIpc();
     buildMenu();
+    // 跟随系统时，系统切换深浅色后窗口底色同步（第三方主题由渲染进程另行通知），并通知各窗口换主题
+    nativeTheme.on('updated', () => {
+      sendAll('sys:theme-changed', nativeTheme.shouldUseDarkColors);
+      if (cfg.userTheme) return;
+      for (const w of wins.values()) if (!w.isDestroyed()) w.setBackgroundColor(windowBackgroundColor());
+    });
     const initialPath = findMdArg(process.argv) || pendingOpen;
     pendingOpen = null;
     const win = createWindow({ restore: !initialPath });

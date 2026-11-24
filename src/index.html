@@ -91,9 +91,10 @@
   </div>
 
   <div id="settings" hidden>
-    <div class="set-row"><label>字号 <span id="val-fs">默认</span></label><input id="set-fs" type="range" min="12" max="32" step="1"></div>
-    <div class="set-row"><label>行距 <span id="val-lh">1.60</span></label><input id="set-lh" type="range" min="140" max="220" step="5"></div>
-    <div class="set-row"><label>内容宽度 <span id="val-cw">默认</span></label><input id="set-cw" type="range" min="700" max="1400" step="20"></div>
+    <div class="set-head"><span>阅读偏好</span><button id="set-close" title="关闭 (Esc)">✕</button></div>
+    <div class="set-row"><label for="set-fs">字号</label><input id="set-fs" type="range" min="12" max="32" step="1"><span id="val-fs">默认</span></div>
+    <div class="set-row"><label for="set-lh">行距</label><input id="set-lh" type="range" min="140" max="220" step="5"><span id="val-lh">1.60</span></div>
+    <div class="set-row"><label for="set-cw">内容宽度</label><input id="set-cw" type="range" min="700" max="1400" step="20"><span id="val-cw">默认</span></div>
     <button id="set-reset">恢复默认</button>
   </div>
 

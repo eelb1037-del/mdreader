@@ -13,7 +13,7 @@
 >
 > > 支持嵌套引用。
 
-链接测试：[相对路径跳转到 README](../../README.md) · [外部链接](https://github.com/typora/typora-default-themes) · [页内锚点跳转](#表格)
+链接测试：[相对路径跳转](./getting-started.md) · [外部链接](https://github.com/typora/typora-default-themes) · [页内锚点跳转](#表格)
 
 脚注测试：这是一段带脚注的文字[^1]。
 
@@ -35,6 +35,8 @@
 - [ ] 待办：双击关联 .md
 
 ## 表格
+
+点表头可以排序，拖动表头右边界可以调整列宽。
 
 | 函数 | 时间复杂度 | 说明 |
 | :--- | :---: | :--- |
@@ -62,6 +64,14 @@ def kv_cache_forward(model, tokens, past_kv=None):
     return outputs.logits, outputs.past_key_values
 ```
 
+```dockerfile
+FROM node:22-alpine
+WORKDIR /app
+COPY package.json ./
+RUN npm ci --omit=dev
+CMD ["node", "server.js"]
+```
+
 ```
 无语言标注的代码块，不做高亮，只保留等宽字体与底色。
 ```
@@ -71,6 +81,8 @@ def kv_cache_forward(model, tokens, past_kv=None):
 ## 数学公式
 
 行内公式：质能方程 $E = mc^2$，以及 $\nabla \cdot \mathbf{E} = \rho/\varepsilon_0$。
+
+金额和变量不会被当成公式：这项服务每月 $5，开通费 $10；安装前请先设置 $HOME 和 $PATH。
 
 块级公式（attention 的 softmax）：
 
@@ -90,15 +102,17 @@ flowchart LR
 
 ## 图片
 
-相对路径图片（引用工作区根目录的文件）：
+相对路径图片（与本文件放在同一个文件夹里）：
 
-![示例图片](../../qwen21-panda.png)
+![示例图片](./assets/sample.svg)
 
-## 换行与分隔线
+指定显示尺寸——alt 里用 `|320x120`：
 
----
+![缩放示例|320x120](./assets/sample.svg)
 
-上面是一条水平分割线。这份样例到此结束 —— 如果你看到了正确的标题层级、表格条纹、代码底色和居中的图表，说明渲染管线工作正常。
+指定显示尺寸——title 里用 `"=240x135"`：
+
+![](./assets/sample.svg "=240x135")
 
 ## Callouts 提示块
 
@@ -133,20 +147,16 @@ mhchem 化学反应：$\ce{SO4^2- + Ba^2+ -> BaSO4 v}$
 ### 长图 PNG
 ```
 
-## 中英文空格
-
-开启「中英文加空格」后：使用Electron构建的Markdown阅读器支持KaTeX公式。
-
-## 图片尺寸语法
-
-alt 竖线写法（`|320x120`）：
-
-![缩放示例|320x120](../../qwen21-panda.png)
-
-title 等号写法（`"=240x150"`）：
-
-![](../../qwen21-panda.png "=240x150")
-
 ## wiki 链接
 
-双链语法测试：[[README]] · [[架构图最佳实践-Agents与社区研究|架构研究]]（当前文件夹内模糊匹配文件名，不存在时提示）。
+双链语法：[[getting-started]] · [[getting-started|入门指南（自定义显示文字）]]。只会在已打开的文件夹里按文件名匹配。
+
+## 中英文空格
+
+开启菜单「视图 → 中英文加空格」后：使用Electron构建的Markdown阅读器，2026年第1版。
+
+## 换行与分隔线
+
+---
+
+上面是一条水平分割线。如果你看到了正确的标题层级、表格条纹、代码底色和居中的图表，说明渲染管线工作正常。

@@ -22,6 +22,7 @@ const SAFE_EVENTS = new Set([
   'menu:toggle-numbering',
   'menu:toggle-cjk-spacing',
   'menu:theme',
+  'sys:theme-changed',
 ]);
 
 window.addEventListener('drop', (event) => {
@@ -56,6 +57,10 @@ contextBridge.exposeInMainWorld('mdr', {
   // 配置
   getCfg: () => ipcRenderer.invoke('cfg:get'),
   setCfg: (patch) => ipcRenderer.invoke('cfg:set', patch),
+  // 窗口底色（跟随主题深浅，避免启动/切换时闪白）
+  setWindowBackground: (hex) => ipcRenderer.invoke('app:setWindowBackground', hex),
+  // 系统当前是否为深色外观（取自主进程，不受打印/截图模拟影响）
+  systemDark: () => ipcRenderer.invoke('app:systemDark'),
   // 主进程事件
   on: (channel, cb) => {
     if (!SAFE_EVENTS.has(channel)) return;

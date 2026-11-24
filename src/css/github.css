@@ -39,6 +39,8 @@ html {
 }
 
 :root {
+  /* 正文列宽：默认 860px，宽屏逐步放宽；偏好设置里的"内容宽度"（--pref-w）优先于它 */
+  --write-max: 860px;
   --md-bg: #ffffff;
   --md-text: rgb(51, 51, 51);
   --md-link: #4183C4;
@@ -63,18 +65,19 @@ body {
   line-height: 1.6;
 }
 
-/* 与官方一致：860px 居中内容列，宽屏逐步放宽 */
+/* 与官方一致：860px 居中内容列，宽屏逐步放宽（Night 主题默认 914px） */
+html[data-theme="dark"] { --write-max: 914px; }
 #write {
-  max-width: 860px;
+  max-width: var(--pref-w, var(--write-max));
   margin: 0 auto;
   padding: 30px;
   padding-bottom: 100px;
 }
 @media only screen and (min-width: 1400px) {
-  #write { max-width: 1024px; }
+  :root, html[data-theme="dark"] { --write-max: 1024px; }
 }
 @media only screen and (min-width: 1800px) {
-  #write { max-width: 1200px; }
+  :root, html[data-theme="dark"] { --write-max: 1200px; }
 }
 
 #write > ul:first-child,
@@ -341,6 +344,8 @@ sup a, a.footnote-ref { text-decoration: none; }
   vertical-align: middle;
   transition: color 0.15s;
 }
+.section-caret::before { content: '▾'; }
+.section-caret.folded::before { content: '▸'; }
 .section-caret:hover { color: var(--md-link, #4183C4); }
 
 /* ---------- markmap 思维导图 ---------- */
@@ -374,7 +379,6 @@ body.show-numbering #write h5::before { content: counter(h2c) "." counter(h3c) "
 
 /* ---------- 第三方/内置偏好变量接入 ---------- */
 #write { line-height: var(--pref-lh, 1.6); }
-#content-wrap #write { max-width: var(--pref-w, 860px); }
 
 /* ---------- wiki 链接 ---------- */
 #write a.wiki-link {

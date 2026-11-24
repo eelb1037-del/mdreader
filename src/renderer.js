@@ -4,7 +4,7 @@ import anchorPlugin from 'markdown-it-anchor';
 import footnotePlugin from 'markdown-it-footnote';
 import taskListsPlugin from 'markdown-it-task-lists';
 import deflistPlugin from 'markdown-it-deflist';
-import hljs from 'highlight.js/lib/common';
+import hljs from 'highlight.js'; // 全量语言包（Dockerfile、PowerShell、Nginx、Vue 等不在 common 子集里）
 import mermaid from 'mermaid';
 import katex from 'katex';
 import renderMathInElement from 'katex/contrib/auto-render';
@@ -172,7 +172,8 @@ const md = new MarkdownIt({
     if (langName === 'markmap') {
       return `<pre class="md-markmap-src"><code>${md.utils.escapeHtml(code)}</code></pre>`;
     }
-    const attr = langName ? ` data-lang="${md.utils.escapeHtml(langName)}"` : '';
+    // md-fences 是 Typora 给代码围栏用的类名，第三方主题靠它匹配代码块样式
+    const attr = ` class="md-fences"${langName ? ` data-lang="${md.utils.escapeHtml(langName)}"` : ''}`;
     if (langName && hljs.getLanguage(langName)) {
       try {
         return `<pre${attr}><code class="hljs language-${md.utils.escapeHtml(langName)}">`
@@ -187,6 +188,8 @@ const md = new MarkdownIt({
 // 把块级 $$...$$ 公式转换为内部 fence '!mathblock'：
 // breaks:true 会把段落内换行变成 <br>，导致 KaTeX auto-render 无法跨文本节点匹配 $$，
 // 所以在渲染前先做这一步（跳过代码围栏内的内容）。
+// 输出与输入的行数一一对应（$$ 行换成围栏行），这样标题的行号可以直接映射回源文件。
+// 独占一行的单行 $$...$$ 不转换，交给 auto-render 当显示公式处理。
 function preprocessMath(src) {
   const lines = src.split('\n');
   const out = [];
@@ -208,14 +211,6 @@ function preprocessMath(src) {
       // 独占一行的 $$ → 开始/结束块级公式收集
       if (line.trim() === '$$') {
         mathBuf = [];
-        continue;
-      }
-      // 单行 $$...$$
-      const single = line.match(/^\s*\$\$(.+)\$\$\s*$/);
-      if (single && single[1].trim()) {
-        out.push('```!mathblock');
-        out.push(single[1]);
-        out.push('```');
         continue;
       }
       out.push(line);
@@ -241,6 +236,45 @@ md.use(anchorPlugin, { slugify, permalink: false, level: [1, 2, 3, 4, 5, 6] });
 md.use(footnotePlugin);
 md.use(taskListsPlugin);
 md.use(deflistPlugin);
+
+// ---------- 行内公式 $...$ ----------
+// 按 Pandoc / GitHub 的判定规则识别，避免把金额、$变量 当成公式：
+//   开头的 $：后面不能是空白，前面不能是字母数字；
+//   结尾的 $：前面不能是空白，后面不能紧跟字母、数字或 $。
+// 在行内解析阶段完成，这样公式里的 * _ 等字符不会被当成强调/斜体语法。
+function inlineMathEnd(src, start, max) {
+  for (let j = start + 2; j < max; j++) {
+    const c = src[j];
+    if (c === '\\') { j++; continue; }
+    if (c !== '$') continue;
+    // 往后遇到的第一个 $ 必须是合格的结尾，否则就认定不是公式，不再继续找。
+    // 继续找会把"金额 … 公式"之间的整段正文吞进公式里，比如"每月 $5，行内公式 $x$"。
+    const before = src[j - 1];
+    const after = src[j + 1] ?? '';
+    return before !== '$' && !/\s/.test(before) && !/[A-Za-z0-9$]/.test(after) ? j : -1;
+  }
+  return -1;
+}
+function mathInlineRule(state, silent) {
+  const src = state.src;
+  const start = state.pos;
+  if (src.charCodeAt(start) !== 0x24 || src.charCodeAt(start + 1) === 0x24) return false;
+  const prev = start > 0 ? src[start - 1] : '';
+  const next = src[start + 1];
+  if (!next || /\s/.test(next) || /[A-Za-z0-9_]/.test(prev)) return false;
+  const end = inlineMathEnd(src, start, state.posMax);
+  if (end === -1) return false;
+  if (!silent) {
+    const token = state.push('math_inline', 'math', 0);
+    token.content = src.slice(start + 1, end);
+    token.markup = '$';
+  }
+  state.pos = end + 1;
+  return true;
+}
+md.inline.ruler.before('escape', 'math_inline', mathInlineRule);
+md.renderer.rules.math_inline = (tokens, idx) =>
+  katex.renderToString(tokens[idx].content, { throwOnError: false });
 
 // ==高亮== → <mark>（Typora 语法支持）
 md.inline.ruler.after('emphasis', 'md_mark', (state, silent) => {
@@ -321,11 +355,11 @@ function sanitizeHtml(html, directory) {
 // ---------- 数学公式 ----------
 function renderMath() {
   try {
+    // 行内 $...$ 已由 math_inline 规则在解析阶段渲染，这里只处理其余写法
     renderMathInElement(writeEl, {
       delimiters: [
         { left: '$$', right: '$$', display: true },
         { left: '\\[', right: '\\]', display: true },
-        { left: '$', right: '$', display: false },
         { left: '\\(', right: '\\)', display: false },
       ],
       ignoredTags: ['script', 'noscript', 'style', 'textarea', 'pre', 'code', 'option'],
@@ -348,14 +382,14 @@ async function renderMermaidAll() {
   });
   const divs = $$('.md-mermaid', writeEl);
   if (!divs.length) return;
-  const theme = resolvedTheme() === 'dark' ? 'dark' : 'default';
+  const theme = isDark() ? 'dark' : 'default';
   if (mermaidTheme !== theme) {
     try {
+      // 不改 flowchart.curve：保持 Mermaid 默认（与 Typora、GitHub 一致），箭头上的文字才贴着线
       mermaid.initialize({
         startOnLoad: false,
         theme,
         securityLevel: 'strict',
-        flowchart: { curve: 'basis' },
         fontFamily: 'Helvetica Neue, PingFang SC, sans-serif',
       });
       mermaidTheme = theme;
@@ -506,6 +540,14 @@ function getFoldSet() {
   if (!sectionFoldByFile.has(currentFile)) sectionFoldByFile.set(currentFile, new Set());
   return sectionFoldByFile.get(currentFile);
 }
+// 箭头用 ::before 画（元素本身不带文字），这样标题的文本内容不会混进 ▾▸，
+// 复制标题、页内搜索、大纲文字都保持干净。
+function setFoldState(h, folded) {
+  const caret = h.querySelector(':scope > .section-caret');
+  if (!caret) return;
+  caret.classList.toggle('folded', folded);
+  caret.title = folded ? '展开本节' : '折叠本节';
+}
 function addSectionCarets() {
   const folded = getFoldSet();
   for (const h of $$('h1, h2, h3, h4, h5, h6', writeEl).filter((x) => x.id)) {
@@ -513,10 +555,9 @@ function addSectionCarets() {
     if (!sectionSiblings(h).length) continue;
     const caret = document.createElement('span');
     caret.className = 'section-caret';
-    caret.textContent = folded.has(h.id) ? '▸' : '▾';
-    caret.title = folded.has(h.id) ? '展开本节' : '折叠本节';
     caret.addEventListener('click', (e) => { e.stopPropagation(); toggleSectionFold(h.id); });
     h.appendChild(caret);
+    setFoldState(h, folded.has(h.id));
     if (folded.has(h.id)) foldSection(h, true);
   }
 }
@@ -534,39 +575,55 @@ function foldSection(h, fold) {
 }
 function toggleSectionFold(id) {
   const set = getFoldSet();
-  const h = document.getElementById(id) || writeEl.querySelector(`[id="${CSS.escape(id)}"]`);
+  const h = writeEl.querySelector(`[id="${CSS.escape(id)}"]`);
   if (!h) return;
   const nowFold = !set.has(id);
   if (nowFold) set.add(id); else set.delete(id);
   foldSection(h, nowFold);
-  const caret = h.querySelector(':scope > .section-caret');
-  if (caret) caret.textContent = nowFold ? '▸' : '▾';
+  setFoldState(h, nowFold);
+}
+// 跳转到某个标题前，先把包住它的已折叠章节展开，否则目标不可见、跳转像没反应
+function unfoldAncestorsOf(h) {
+  const idx = outlineItems.findIndex((it) => it.el === h);
+  if (idx === -1) return;
+  const set = getFoldSet();
+  let level = outlineItems[idx].level;
+  for (let i = idx - 1; i >= 0 && level > 1; i--) {
+    const it = outlineItems[i];
+    if (it.level >= level) continue;
+    level = it.level;
+    if (set.has(it.id)) { set.delete(it.id); foldSection(it.el, false); setFoldState(it.el, false); }
+  }
 }
 function restoreSectionFolds() {
   const folded = getFoldSet();
   if (!folded.size) return;
   for (const id of folded) {
-    const h = document.getElementById(id);
-    if (h) { foldSection(h, true); const c = h.querySelector(':scope > .section-caret'); if (c) c.textContent = '▸'; }
+    const h = writeEl.querySelector(`[id="${CSS.escape(id)}"]`);
+    if (h) { foldSection(h, true); setFoldState(h, true); }
   }
 }
 
 // ---------- 中英文自动加空格（渲染层，可开关） ----------
+// 在每个「中文 | 字母数字」的交界处插入一个空格（两侧对称，不会出现"第 1章"这种半边）。
+const CJK_SRC = '\\u3400-\\u4dbf\\u4e00-\\u9fff\\u3040-\\u30ff';
+const CJK_BEFORE = new RegExp(`(?<=[${CJK_SRC}])(?=[A-Za-z0-9])`, 'g');
+const CJK_AFTER = new RegExp(`(?<=[A-Za-z0-9%])(?=[${CJK_SRC}])`, 'g');
+const SPACING_SKIP = 'pre, code, .katex, math, .md-mermaid, .md-markmap, script, style, .md-meta-block, a, sup, .callout-title';
 function applyCjkSpacing() {
   if (!(cfg && cfg.cjkSpacing)) return;
   const walker = document.createTreeWalker(writeEl, NodeFilter.SHOW_TEXT, {
     acceptNode(n) {
       const p = n.parentElement;
-      if (p && p.closest('pre, code, .katex, .md-mermaid, script, style, .md-meta-block')) return NodeFilter.FILTER_REJECT;
+      if (p && p.closest(SPACING_SKIP)) return NodeFilter.FILTER_REJECT;
       return n.nodeValue ? NodeFilter.FILTER_ACCEPT : NodeFilter.FILTER_REJECT;
     },
   });
-  const RE = /([\u4e00-\u9fff\u3000-\u303f\uff01-\uff5c])([A-Za-z0-9`@$%&*<]|https?:)|([A-Za-z0-9%@&*>;])([\u4e00-\u9fff\u3000-\u303f\uff01-\uff5c])/g;
   let n;
   let changed = false;
   while ((n = walker.nextNode())) {
     const v = n.nodeValue;
-    const nv = v.replace(RE, (m, a, b, c, d) => (a !== undefined ? `${a} ${b}` : `${c} ${d}`));
+    const nv = v.replace(CJK_BEFORE, ' ').replace(CJK_AFTER, ' ');
     if (nv !== v) { n.nodeValue = nv; changed = true; }
   }
   return changed;
@@ -581,7 +638,7 @@ function enhanceTables() {
     const ths = $$('thead th', table);
     ths.forEach((th, i) => {
       th.addEventListener('click', (e) => {
-        if (e.target.classList.contains('col-resizer')) return;
+        if (e.target.closest('.col-resizer, a, button')) return; // 点表头里的链接不触发排序
         sortTableByCol(table, i, th);
       });
       const rz = document.createElement('span');
@@ -746,71 +803,88 @@ function applyPrefs() {
 }
 
 // ---------- 大纲右键菜单 ----------
+// 取某一节在源文件里的原文：按渲染时记下的标题行号定位（没有行号时退回按标题文字查找），
+// 结束于下一个同级或更高级标题（跳过代码围栏里长得像标题的行）
 function computeSectionSource(it) {
   if (!rawContent) return '';
   const lines = rawContent.split('\n');
-  const prefix = '#'.repeat(it.level) + ' ';
-  let start = -1;
-  for (let i = 0; i < lines.length; i++) {
-    const t = lines[i].trim();
-    if (t.startsWith(prefix) && t.slice(prefix.length).trim() === it.text) { start = i; break; }
+  const prefix = '#'.repeat(it.level);
+  let start = typeof it.line === 'number' ? it.line : -1;
+  if (start < 0 || start >= lines.length) {
+    const want = it.text.replace(/\s+/g, '');
+    start = lines.findIndex((raw) => {
+      const t = raw.trim();
+      return t.startsWith(prefix) && t[prefix.length] !== '#'
+        && t.slice(prefix.length).trim().replace(/\s+/g, '') === want;
+    });
   }
-  if (start === -1) return '';
+  if (start < 0) return '';
   let end = lines.length;
+  let fence = null;
   for (let i = start + 1; i < lines.length; i++) {
-    const t = lines[i].trim();
-    if (/^#{1,6}\s/.test(t)) {
-      const lv = t.match(/^#+/)[0].length;
-      if (lv <= it.level) { end = i; break; }
-    }
+    const f = lines[i].match(/^\s{0,3}(`{3,}|~{3,})/);
+    if (fence) { if (f && f[1][0] === fence[0] && f[1].length >= fence.length) fence = null; continue; }
+    if (f) { fence = f[1]; continue; }
+    const h = lines[i].match(/^\s{0,3}(#{1,6})\s/);
+    if (h && h[1].length <= it.level) { end = i; break; }
   }
-  return lines.slice(start, end).join('\n');
+  return lines.slice(start, end).join('\n').replace(/\s+$/, '');
 }
 
-// ---------- mini-map 密度条 ----------
-let miniBlocksBuilt = false;
+// ---------- mini-map 密度条（大纲面板底部：按篇幅分块，标记当前阅读位置） ----------
+const miniBox = $('#outline-mini');
+const miniBlocks = $('#mini-blocks');
+const miniMarker = $('#mini-marker');
+let miniRaf = 0;
+function scheduleMiniMap() {
+  cancelAnimationFrame(miniRaf);
+  miniRaf = requestAnimationFrame(buildMiniMap);
+}
 function buildMiniMap() {
-  const box = $('#outline-mini');
-  const blocks = $('#mini-blocks');
-  if (!box || !blocks) return;
-  if (writeEl.hidden || !outlineItems.length) { box.hidden = true; return; }
-  box.hidden = false;
+  if (!miniBox) return;
+  if (writeEl.hidden || !outlineItems.length) { miniBox.hidden = true; return; }
+  miniBox.hidden = false;
   const total = writeEl.scrollHeight || 1;
-  blocks.innerHTML = '';
-  let prevTop = 0;
+  const base = contentWrap.getBoundingClientRect().top - contentWrap.scrollTop;
+  let prev = 0;
+  const tops = outlineItems.map((it) => {
+    // 被折叠隐藏的标题量出来是 0，钳制成单调递增，保证分块不倒退
+    const top = Math.max(prev, it.el.getBoundingClientRect().top - base);
+    prev = top;
+    return top;
+  });
+  miniBlocks.replaceChildren();
+  const addSeg = (span, cls, title, id) => {
+    const seg = document.createElement('div');
+    seg.className = cls;
+    seg.style.flexGrow = String(span);
+    seg.title = title;
+    if (id) seg.addEventListener('click', (e) => { e.stopPropagation(); scrollToHeading(id, true); });
+    miniBlocks.appendChild(seg);
+  };
+  addSeg(tops[0], 'mini-seg', '文档开头', null);
   for (let i = 0; i < outlineItems.length; i++) {
     const it = outlineItems[i];
-    const top = it.el.offsetTop;
-    const nextTop = outlineItems[i + 1]?.el.offsetTop ?? total;
-    const h = Math.max(3, ((nextTop - prevTop) / total) * 100);
-    const seg = document.createElement('div');
-    seg.className = 'mini-seg' + (it.level <= 2 ? ' major' : '');
-    seg.style.height = h + '%';
-    seg.title = `${it.text}（${fmtCount(it.words || 0)} 字）`;
-    seg.dataset.id = it.id;
-    seg.addEventListener('click', () => scrollToHeading(it.id, true));
-    blocks.appendChild(seg);
-    prevTop = top;
+    const end = i + 1 < outlineItems.length ? tops[i + 1] : total;
+    addSeg(Math.max(1, end - tops[i]), 'mini-seg' + (it.level <= 2 ? ' major' : ''),
+      `${it.text}（${fmtCount(it.words || 0)} 字）`, it.id);
   }
-  miniBlocksBuilt = true;
   updateMiniMarker();
 }
 function updateMiniMarker() {
-  const box = $('#outline-mini');
-  const marker = $('#mini-marker');
-  if (!box || box.hidden || !marker) return;
-  const max = contentWrap.scrollHeight - contentWrap.clientHeight;
-  const frac = max > 0 ? contentWrap.scrollTop / max : 0;
-  const viewFrac = contentWrap.clientHeight / contentWrap.scrollHeight;
-  marker.style.top = (frac * 100) + '%';
-  marker.style.height = (Math.min(100, viewFrac * 100)) + '%';
+  if (!miniBox || miniBox.hidden || !miniMarker) return;
+  const total = contentWrap.scrollHeight || 1;
+  miniMarker.style.top = (contentWrap.scrollTop / total * 100) + '%';
+  miniMarker.style.height = (Math.min(100, contentWrap.clientHeight / total * 100)) + '%';
 }
-$('#outline-mini')?.addEventListener('click', (e) => {
-  const rect = $('#mini-blocks').getBoundingClientRect();
-  const frac = Math.max(0, Math.min(1, (e.clientY - rect.top) / rect.height));
+// 点「文档开头」那段或空白处：按点击位置成比例滚动（各章节分块自己处理点击）
+miniBox?.addEventListener('click', (e) => {
+  const frac = Math.max(0, Math.min(1, (e.clientY - miniBox.getBoundingClientRect().top) / miniBox.getBoundingClientRect().height));
   const max = contentWrap.scrollHeight - contentWrap.clientHeight;
   contentWrap.scrollTo({ top: frac * max, behavior: 'auto' });
 });
+// 正文尺寸一变（图片/图表加载完、折叠、调字号、窗口缩放）就重算密度条和字数
+new ResizeObserver(() => { scheduleMiniMap(); updateOutlineActive(); updateFooter(); }).observe(writeEl);
 
 // ---------- 大纲 / [TOC] ----------
 let outlineQuery = '';
@@ -825,57 +899,68 @@ function getCollapsedSet() {
   return outlineCollapsedByFile.get(currentFile);
 }
 
-// 章节字数：统计 startEl 之后、endEl 之前（不含图表/公式/meta 块）
-function countSectionWords(startEl, endEl) {
-  let cjk = 0;
-  let words = 0;
-  const follows = (a, b) => !!(a.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING);
-  const walker = document.createTreeWalker(writeEl, NodeFilter.SHOW_TEXT, {
-    acceptNode(n) {
-      const p = n.parentElement;
-      if (p && p.closest('.md-mermaid, .katex, pre.md-meta-block')) return NodeFilter.FILTER_REJECT;
-      return n.nodeValue.trim() ? NodeFilter.FILTER_ACCEPT : NodeFilter.FILTER_REJECT;
-    },
-  });
+// 章节字数：一趟遍历，把每个文本节点归到它前面最近的一个标题。
+// 某节的字数 = 该标题之后、到下一个同级或更高级标题之前的全部文字（不含标题本身、图表、公式、front matter）。
+const CJK_CHAR_RE = /[\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]/g;
+const LATIN_WORD_RE = /[A-Za-z0-9_'-]+/g;
+function countSectionWords() {
+  const N = outlineItems.length;
+  const seg = new Array(N).fill(0);
+  const indexOf = new Map(outlineItems.map((it, i) => [it.el, i]));
+  const walker = document.createTreeWalker(writeEl, NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT);
   let n;
+  let cur = -1;
+  let total = 0;
   while ((n = walker.nextNode())) {
-    if (!follows(startEl, n)) continue; // 标题之前（含标题自身文本）
-    if (endEl && follows(endEl, n)) break; // 下一同级/更高级标题之后 → 出界
+    if (n.nodeType === 1) {
+      const i = indexOf.get(n);
+      if (i !== undefined) cur = i;
+      continue;
+    }
+    const p = n.parentElement;
+    if (!p || p.closest('h1, h2, h3, h4, h5, h6, .md-mermaid, .katex, pre.md-meta-block')) continue;
     const s = n.nodeValue;
-    cjk += (s.match(/[\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]/g) || []).length;
-    words += (s.match(/[A-Za-z0-9_'-]+/g) || []).length;
+    const c = (s.match(CJK_CHAR_RE) || []).length + (s.match(LATIN_WORD_RE) || []).length;
+    if (cur >= 0) seg[cur] += c;
+    total += c;
   }
-  return cjk + words;
+  for (let i = N - 1; i >= 0; i--) {
+    const end = outlineItems[i].end;
+    outlineItems[i].words = seg[i] + (end < N ? outlineItems[end].words : 0);
+  }
+  outlineTotal = total;
 }
-const fmtCount = (n) => (n >= 1000 ? `${(n / 1000).toFixed(1).replace(/\.0$/, '')}k` : String(n));
 
 function buildOutline() {
-  outlineItems = $$('h1, h2, h3, h4, h5, h6', writeEl)
-    .filter((h) => h.id)
-    .map((h) => ({
-      id: h.id,
-      level: +h.tagName[1],
-      text: h.textContent.replace(/(?:¶|▾|▸)+\s*$/, '').trim() || '(无标题)',
-      el: h,
-    }));
-  // 层级关系 + 每节字数（words 含子级；全文总数单独算）
-  for (let i = 0; i < outlineItems.length; i++) {
-    const it = outlineItems[i];
-    const next = outlineItems[i + 1];
-    it.hasChildren = !!(next && next.level > it.level);
-    const endEl = (outlineItems.slice(i + 1).find((x) => x.level <= it.level) || {}).el || null;
-    it.words = countSectionWords(it.el, endEl);
+  outlineItems = $$('h1, h2, h3, h4, h5, h6', writeEl).filter((h) => h.id).map((h) => ({
+    id: h.id,
+    level: +h.tagName[1],
+    text: h.textContent.trim() || '(无标题)',
+    line: h.dataset.line ? +h.dataset.line : null, // 源文件里的行号（渲染时记录，供"复制整节源码"定位）
+    el: h,
+  }));
+  const N = outlineItems.length;
+  // 每节的结束位置：之后第一个同级或更高级的标题（单调栈，从后往前一趟）
+  const stack = [];
+  for (let i = N - 1; i >= 0; i--) {
+    const level = outlineItems[i].level;
+    while (stack.length && stack[stack.length - 1].level >= level) stack.pop();
+    outlineItems[i].end = stack.length ? stack[stack.length - 1].idx : N;
+    stack.push({ level, idx: i });
   }
-  outlineTotal = countSectionWords(writeEl.firstChild || writeEl, null);
+  for (let i = 0; i < N; i++) outlineItems[i].hasChildren = outlineItems[i].end > i + 1;
+  countSectionWords();
   renderOutline();
 }
 let outlineTotal = 0;
+const fmtCount = (n) => (n >= 1000 ? `${(n / 1000).toFixed(1).replace(/\.0$/, '')}k` : String(n));
 
 function renderOutline() {
   outlineEl.innerHTML = '';
   if (!outlineItems.length) {
     outlineEl.innerHTML = '<div class="empty-hint">（本文档没有标题）</div>';
     visibleOutlineIds = [];
+    updateCrumb(null);
     return;
   }
   const q = outlineQuery.trim().toLowerCase();
@@ -1017,9 +1102,11 @@ function processTocPlaceholder() {
   });
 }
 
+// 只在正文里找目标（文档里某个标题的 id 可能和界面元素的 id 重名，如 "outline"）
 function scrollToHeading(id, smooth) {
-  const el = document.getElementById(id) || writeEl.querySelector(`[id="${CSS.escape(id)}"]`);
+  const el = writeEl.querySelector(`[id="${CSS.escape(id)}"]`);
   if (!el) return false;
+  unfoldAncestorsOf(el);
   const y = el.getBoundingClientRect().top
     - contentWrap.getBoundingClientRect().top
     + contentWrap.scrollTop - 20;
@@ -1031,6 +1118,7 @@ function scrollToHeading(id, smooth) {
 let spyTick = false;
 contentWrap.addEventListener('scroll', () => {
   if (currentFile) scrollMemory.set(currentFile, contentWrap.scrollTop);
+  updateMiniMarker();
   if (spyTick) return;
   spyTick = true;
   requestAnimationFrame(() => {
@@ -1043,11 +1131,25 @@ contentWrap.addEventListener('scroll', () => {
 
 function updateOutlineActive() {
   if (!outlineItems.length) { updateCrumb(null); return; }
+  // 文档不可见时量到的位置全是 0，算出来的结果没有意义，等它显示后再算
+  if (writeEl.hidden || sourceMode) return;
+  const base = contentWrap.getBoundingClientRect().top + 90;
   let active = null;
   let activeIdx = -1;
   for (let i = 0; i < outlineItems.length; i++) {
-    if (outlineItems[i].el.getBoundingClientRect().top <= 90) { active = outlineItems[i].id; activeIdx = i; }
+    const r = outlineItems[i].el.getBoundingClientRect();
+    if (r.height === 0) continue; // 被折叠隐藏的标题
+    if (r.top <= base) { active = outlineItems[i].id; activeIdx = i; }
     else break;
+  }
+  // 文档开头：还没滚到任何标题，但第一个标题已经出现在视野里 → 也把它当作当前章节。
+  // （Night 主题给一级标题留了 2em 上边距，停在顶部时它会落在 90px 门槛之外。）
+  if (activeIdx === -1) {
+    const first = outlineItems[0].el.getBoundingClientRect();
+    if (first.height > 0 && first.top < contentWrap.getBoundingClientRect().bottom) {
+      active = outlineItems[0].id;
+      activeIdx = 0;
+    }
   }
   // 自动展开当前章节的祖先链（不碰用户在别处的手动折叠）
   if (active && !outlineQuery.trim()) {
@@ -1075,9 +1177,10 @@ function updateOutlineActive() {
 }
 
 // ---------- 大纲键盘导航（↑↓ 移动 / ↩ 跳转 / ⇥ 展开 / ⇤ 折叠 / 空格 切换） ----------
+// 只在"键盘把焦点移进大纲"时接管按键。鼠标点了大纲条目之后，方向键/空格仍然滚动正文。
 outlineEl.addEventListener('keydown', (e) => {
   const keys = ['ArrowDown', 'ArrowUp', 'ArrowRight', 'ArrowLeft', 'Enter', ' '];
-  if (!keys.includes(e.key)) return;
+  if (!keys.includes(e.key) || !outlineEl.matches(':focus-visible')) return;
   e.preventDefault();
   if (!visibleOutlineIds.length) return;
   if (outlineSel === null || !visibleOutlineIds.includes(outlineSel)) {
@@ -1107,6 +1210,7 @@ outlineEl.addEventListener('keydown', (e) => {
 });
 
 // ---------- 渲染主流程 ----------
+let followSearchHit = false; // 本次渲染是否由跨文件搜索触发（布局稳定后要把命中项滚进可视区）
 function applyScrollTarget() {
   if (pendingAnchor) {
     if (scrollToHeading(pendingAnchor, false)) { pendingAnchor = null; return; }
@@ -1114,6 +1218,7 @@ function applyScrollTarget() {
   if (!userInteracted && currentFile) {
     contentWrap.scrollTop = scrollMemory.get(currentFile) || 0;
   }
+  if (followSearchHit && searchRanges.length) focusSearchCurrent();
 }
 
 async function renderFile(p, anchor = null) {
@@ -1123,6 +1228,7 @@ async function renderFile(p, anchor = null) {
   if (seq !== renderSeq) return;
   requestedFile = null;
   pendingAnchor = anchor;
+  followSearchHit = false;
   if (!res.ok) {
     // 优雅降级：文件被删/不可读时提示并自动关掉对应标签
     showToast(`文件无法读取或已删除：${fileName(p)}`);
@@ -1155,14 +1261,17 @@ async function renderFile(p, anchor = null) {
     buildOutline();
     collectFocusBlocks();
     updateFooter();
+    requestAnimationFrame(updateOutlineActive); // 此时正文刚显示，要等布局完成再算当前章节
     if (!findBarEl.hidden) doSearch(findInput.value);
     if (pendingSearch) {
       toggleFindBar(true);
       doSearch(pendingSearch);
       pendingSearch = null;
+      followSearchHit = true;
     }
     if (pendingAnchor) { scrollToHeading(pendingAnchor, false); pendingAnchor = null; }
     else contentWrap.scrollTop = scrollMemory.get(p) || 0;
+    if (followSearchHit && searchRanges.length) focusSearchCurrent();
     ensureVisibleInTree(p);
     syncTreeActive(p);
     if (!openTabs.includes(p)) openTabs.push(p);
@@ -1180,7 +1289,12 @@ async function renderFile(p, anchor = null) {
   clearSearch();
 
   const { meta, body } = extractFrontMatter(res.content);
-  const content = sanitizeHtml(md.render(preprocessMath(body)), currentDir);
+  const tokens = md.parse(preprocessMath(body), {});
+  const content = sanitizeHtml(md.renderer.render(tokens, md.options, {}), currentDir);
+  // 记录每个标题在源文件里的行号（供大纲右键"复制整节源码"精确定位）
+  const lineOffset = res.content.slice(0, res.content.length - body.length).split('\n').length - 1;
+  const headingLines = [];
+  tokens.forEach((t) => { if (t.type === 'heading_open' && t.map) headingLines.push(lineOffset + t.map[0]); });
   if (meta) {
     const pre = document.createElement('pre');
     pre.className = 'md-meta-block';
@@ -1191,6 +1305,11 @@ async function renderFile(p, anchor = null) {
   }
   for (const img of $$('img', content)) {
     img.addEventListener('error', () => img.classList.add('md-img-error'), { once: true });
+  }
+  const headingEls = $$('h1, h2, h3, h4, h5, h6', content).filter((h) => h.id);
+  // 数量对不上说明正文里有手写的 <hN> 标签，行号不可靠，不记录
+  if (headingEls.length === headingLines.length) {
+    headingEls.forEach((h, i) => { h.dataset.line = String(headingLines[i]); });
   }
   writeEl.replaceChildren(content);
   applyImageSizes();
@@ -1232,8 +1351,10 @@ async function renderFile(p, anchor = null) {
     toggleFindBar(true);
     doSearch(pendingSearch);
     pendingSearch = null;
+    followSearchHit = true;
   }
   updateFooter();
+  requestAnimationFrame(updateOutlineActive);
 
   renderMermaidAll();
   renderMarkmaps();
@@ -1331,6 +1452,8 @@ function closeTab(p) {
     currentDir = null;
     rawContent = null;
     sourceMode = false;
+    outlineItems = [];
+    renderOutline(); // 清掉上一份文档的大纲和面包屑
     writeEl.hidden = true;
     sourceViewEl.hidden = true;
     welcomeEl.classList.add('show');
@@ -1492,39 +1615,105 @@ function ensureVisibleInTree(file) {
 }
 
 // ---------- 主题 ----------
+// 系统外观以主进程为准（nativeTheme）。不用 matchMedia：打印和整页截图时浏览器会模拟媒体查询，
+// prefers-color-scheme 会被临时当成浅色，"跟随系统"的主题会在导出途中被切走。
+let sysDark = false;
 function resolvedTheme() {
-  if (themeMode === 'auto') {
-    return window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
-  }
+  if (themeMode === 'auto') return sysDark ? 'dark' : 'light';
   return themeMode;
+}
+// 当前外观是否为深色。内置主题看 data-theme；第三方主题在样式表加载后按背景亮度判断，
+// 这样深色的第三方主题也能用上深色的界面配色、代码高亮配色和 Mermaid 主题。
+let userThemeDark = false;
+function isDark() {
+  return cfg && cfg.userTheme ? userThemeDark : resolvedTheme() === 'dark';
+}
+// 把任意写法的 CSS 颜色换成 [r, g, b, a]（经 canvas 取色，兼容 rgb()/oklch() 等所有语法）
+const toRgba = (() => {
+  let ctx = null;
+  return (color) => {
+    try {
+      ctx ||= document.createElement('canvas').getContext('2d', { willReadFrequently: true });
+      ctx.clearRect(0, 0, 1, 1);
+      ctx.fillStyle = color;
+      ctx.fillRect(0, 0, 1, 1);
+      const d = ctx.getImageData(0, 0, 1, 1).data;
+      return [d[0], d[1], d[2], d[3] / 255];
+    } catch {
+      return [255, 255, 255, 1];
+    }
+  };
+})();
+function detectUserThemeDark() {
+  for (const el of [document.body, document.documentElement]) {
+    const [r, g, b, a] = toRgba(getComputedStyle(el).backgroundColor);
+    if (a < 0.5) continue; // 透明就往上一层看
+    return (0.2126 * r + 0.7152 * g + 0.0722 * b) < 128;
+  }
+  return /dark|night|nord|dracula|mono|dim|black|ocean/i.test((cfg && cfg.userTheme) || '');
+}
+function syncDarkFlag() {
+  const dark = isDark();
+  const userTheme = !!(cfg && cfg.userTheme);
+  document.documentElement.classList.toggle('is-dark', dark);
+  document.documentElement.classList.toggle('has-user-theme', userTheme);
+  document.body.classList.toggle('user-theme', userTheme);
+  if (cfg && cfg.userTheme && cfg.userThemeDark !== userThemeDark) {
+    cfg.userThemeDark = userThemeDark;
+    mdr.setCfg({ userThemeDark });
+  }
+  const want = dark ? 'dark' : 'default';
+  if (mermaidTheme && mermaidTheme !== want) {
+    mermaidTheme = null;
+    if (!writeEl.hidden) renderMermaidAll();
+  }
+  mdr.setWindowBackground?.(dark ? '363B40' : 'ffffff'); // 窗口底色跟上一致，启动和切换时不闪白
 }
 function applyTheme() {
   const userTheme = cfg && cfg.userTheme;
+  let link = $('#user-theme-link');
   if (userTheme) {
-    // 第三方主题：移除内置 data-theme，让主题 CSS 完全接管配色
+    // 第三方主题：去掉内置的 data-theme（内置深色样式不再介入），配色交给主题 CSS
     document.documentElement.removeAttribute('data-theme');
-    let link = $('#user-theme-link');
-    if (!link) {
-      link = document.createElement('link');
-      link.id = 'user-theme-link';
-      link.rel = 'stylesheet';
-      document.head.appendChild(link);
+    const url = `mdr://themes/${encodeURIComponent(userTheme)}`;
+    const settle = () => { userThemeDark = detectUserThemeDark(); syncDarkFlag(); };
+    // 样式表刚报"加载完成"时，规则未必已经套到页面上（实测这一刻量到的背景色还是旧的），
+    // 所以紧接着、隔两帧、再晚一点各判一次。
+    const onLoaded = () => {
+      settle();
+      requestAnimationFrame(() => requestAnimationFrame(settle));
+      setTimeout(settle, 400);
+    };
+    if (!link || link.dataset.name !== userTheme) {
+      if (!link) {
+        link = document.createElement('link');
+        link.id = 'user-theme-link';
+        link.rel = 'stylesheet';
+        link.dataset.name = userTheme;
+        link.addEventListener('load', onLoaded, { once: true });
+        link.addEventListener('error', onLoaded, { once: true });
+        link.href = url;
+        document.head.appendChild(link);
+      } else {
+        link.dataset.name = userTheme;
+        link.addEventListener('load', onLoaded, { once: true });
+        link.addEventListener('error', onLoaded, { once: true });
+        link.href = url;
+      }
+      userThemeDark = cfg.userThemeDark === true; // 加载完成前先用上次的结果
+      setTimeout(settle, 600); // 万一 load 事件因故不来，也兜底判一次
+    } else {
+      userThemeDark = detectUserThemeDark();
     }
-    const u = `mdr://themes/${encodeURIComponent(userTheme)}`;
-    if (link.getAttribute('href') !== u) link.setAttribute('href', u);
   } else {
     document.documentElement.dataset.theme = resolvedTheme();
-    const link = $('#user-theme-link');
-    if (link) link.remove();
-  }
-  // 切换主题后 mermaid / markmap 需要用新配色重画
-  if (!writeEl.hidden && mermaidTheme && mermaidTheme !== (resolvedTheme() === 'dark' ? 'dark' : 'default')) {
-    mermaidTheme = null;
-    renderMermaidAll();
+    link?.remove();
   }
   rebuildMarkmaps();
+  syncDarkFlag();
 }
-window.matchMedia('(prefers-color-scheme: dark)').addEventListener('change', () => {
+mdr.on('sys:theme-changed', (dark) => {
+  sysDark = dark;
   if (themeMode === 'auto') applyTheme();
 });
 
@@ -1632,6 +1821,7 @@ document.addEventListener('keydown', (e) => {
   }
   if (e.key === 'Escape') {
     if (!lightboxEl.hidden) lightboxEl.hidden = true;
+    else if (!settingsEl.hidden) toggleSettings(false);
     else if (!qoEl.hidden) toggleQuickOpen(false);
     else if (!findBarEl.hidden) toggleFindBar(false);
   }
@@ -1640,7 +1830,7 @@ document.addEventListener('keydown', (e) => {
 // 演示模式点击翻页（链接/按钮除外）
 writeEl.addEventListener('click', (e) => {
   if (!presentMode) return;
-  if (e.target.closest('a, button, .col-resizer, .heading-anchor')) return;
+  if (e.target.closest('a, button, .col-resizer, .heading-anchor, .section-caret')) return;
   presentStep(1);
 });
 
@@ -1738,15 +1928,16 @@ function addCodeCopyButtons() {
   $$('pre', writeEl).forEach((pre) => {
     const code = pre.querySelector('code');
     if (!code || pre.classList.contains('md-mermaid-src') || pre.querySelector('.code-copy-btn')) return;
-    const btn = document.createElement('button');
+      const btn = document.createElement('button');
     btn.className = 'code-copy-btn';
     btn.type = 'button';
-    btn.textContent = '复制';
+    btn.title = '复制代码';
+    // 文字（复制 / 已复制）由样式画，按钮本身不带文本，免得混进页内搜索和字数统计
     btn.addEventListener('click', (e) => {
       e.stopPropagation();
       mdr.copyText(code.textContent).then(() => {
-        btn.textContent = '已复制';
-        setTimeout(() => { btn.textContent = '复制'; }, 1200);
+        btn.classList.add('copied');
+        setTimeout(() => btn.classList.remove('copied'), 1200);
       }, () => showToast('复制失败'));
     });
     pre.appendChild(btn);
@@ -1758,20 +1949,20 @@ const lightboxEl = $('#lightbox');
 const lightboxImg = $('#lightbox-img');
 writeEl.addEventListener('click', (e) => {
   const img = e.target.closest('img');
-  if (!img || img.closest('a')) return;
+  // 没有可显示来源的图（比如被拦下的远程图占位）不打开灯箱
+  if (!img || img.closest('a') || !img.getAttribute('src')) return;
   lightboxImg.src = img.currentSrc || img.src;
   lightboxEl.hidden = false;
 });
 lightboxEl.addEventListener('click', () => { lightboxEl.hidden = true; });
 
-// ---------- 标题 ¶ 锚点（Typora 交互） ----------
+// ---------- 标题 ¶ 锚点（Typora 交互；¶ 用样式画，不占标题文字） ----------
 function addHeadingAnchors() {
   $$('h1, h2, h3, h4, h5, h6', writeEl).forEach((h) => {
     if (!h.id || h.querySelector(':scope > .heading-anchor')) return;
     const a = document.createElement('a');
     a.className = 'heading-anchor';
     a.href = `#${h.id}`;
-    a.textContent = '¶';
     a.title = '点击复制标题链接';
     h.appendChild(a);
   });
@@ -1804,6 +1995,9 @@ function updateFooterProgress() {
 // ---------- 源代码模式（⌘/，带语法着色，位置保持——同 Typora） ----------
 function setSourceMode(on) {
   if (on && !rawContent) return;
+  // 两种视图的长度不同，按"读到了全文的百分之多少"把阅读位置带过去（同 Typora）
+  const maxBefore = contentWrap.scrollHeight - contentWrap.clientHeight;
+  const frac = maxBefore > 0 ? contentWrap.scrollTop / maxBefore : 0;
   sourceMode = on;
   writeEl.hidden = on;
   sourceViewEl.hidden = !on;
@@ -1814,7 +2008,10 @@ function setSourceMode(on) {
       sourceViewEl.textContent = rawContent;
     }
   }
+  const maxAfter = contentWrap.scrollHeight - contentWrap.clientHeight;
+  contentWrap.scrollTop = Math.max(0, Math.round(frac * maxAfter));
   updateFooter();
+  if (!on) updateOutlineActive();
 }
 
 // ---------- 专注模式（F8，仿 Typora：非当前块变暗） ----------
@@ -1847,7 +2044,7 @@ function updateFocusBlock() {
   (active || focusBlocks[focusBlocks.length - 1])?.classList.add('md-focus');
 }
 
-// ---------- 快速打开（⌘P，仿 Typora Quick Open） ----------
+// ---------- 快速打开（⇧⌘O，仿 Typora Quick Open） ----------
 function applyTreeWatch() { if (treeRoot) mdr.watchTree(treeRoot); }
 
 function baseQoEntries() {
@@ -1964,7 +2161,8 @@ qoInput.addEventListener('keydown', (e) => {
 // ---------- 跨文件搜索（侧栏「搜索」Tab，⇧⌘F） ----------
 const crossInput = $('#cross-search-input');
 const crossResults = $('#cross-results');
-let pendingSearch = null;
+let pendingSearch = null; // 打开文档后要自动执行的页内搜索（跨文件搜索点进来时设置）
+let crossSearchSeq = 0;
 
 function escapeHtml(s) {
   return s.replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -1975,8 +2173,10 @@ async function runCrossSearch() {
   const q = crossInput.value.trim();
   if (!root) { crossResults.innerHTML = '<div class="empty-hint">先打开一个文件夹</div>'; return; }
   if (!q) { crossResults.innerHTML = ''; return; }
+  const seq = ++crossSearchSeq; // 连按回车时只认最后一次的结果
   crossResults.innerHTML = '<div class="empty-hint">搜索中…</div>';
   const r = await mdr.searchFolder(root, q);
+  if (seq !== crossSearchSeq) return;
   crossResults.innerHTML = '';
   if (!r.ok || !r.results.length) {
     crossResults.innerHTML = '<div class="empty-hint">（无匹配结果）</div>';
@@ -2007,8 +2207,9 @@ async function runCrossSearch() {
       text.innerHTML = escapeHtml(m.text).replace(re, (mm) => `<mark>${mm}</mark>`);
       row.appendChild(lineNo);
       row.appendChild(text);
-      row.title = `第 ${m.line} 行 — 点击打开`;
-      row.addEventListener('click', () => { openMarkdown(p); });
+      // 点某一行：打开文档并高亮关键词、定位到第一处命中
+      row.title = `第 ${m.line} 行 — 点击打开并定位`;
+      row.addEventListener('click', () => { pendingSearch = q; openMarkdown(p); });
       crossResults.appendChild(row);
     }
   }
@@ -2119,6 +2320,11 @@ $('#set-reset').addEventListener('click', () => {
   mdr.setCfg({ fontSize: null, lineHeight: null, contentWidth: null });
   applyPrefs(); syncSettingsUI();
 });
+// 关闭方式：右上角 ×、Esc、点面板外面任意处
+$('#set-close').addEventListener('click', () => toggleSettings(false));
+document.addEventListener('pointerdown', (e) => {
+  if (!settingsEl.hidden && !settingsEl.contains(e.target)) toggleSettings(false);
+}, true);
 
 // ---------- Ctrl+滚轮缩放阅读内容（字号 12–32px，与设置面板联动） ----------
 // 普通鼠标一格 deltaY≈100（Win）/120（Mac）；触控板与高分辨率滚轮单次 deltaY 很小，按累计量折算
@@ -2237,7 +2443,8 @@ mdr.on('menu:close-tab', () => {
   if (openTabs.length) closeTab(currentFile);
   else mdr.closeWindow();
 });
-mdr.on('menu:toggle-search', () => toggleFindBar());
+// 菜单里的 ⌘F 永远是"打开并聚焦搜索框"（已打开时不再按一下就关掉）
+mdr.on('menu:toggle-search', () => toggleFindBar(true));
 mdr.on('menu:theme', (mode, userFile) => {
   themeMode = mode;
   if (cfg) cfg.userTheme = userFile || null;
@@ -2250,6 +2457,7 @@ async function init() {
   if (/Windows/i.test(navigator.userAgent)) document.body.classList.add('win32');
   cfg = await mdr.getCfg();
   themeMode = ['light', 'dark'].includes(cfg.theme) ? cfg.theme : 'auto';
+  sysDark = mdr.systemDark ? await mdr.systemDark() : window.matchMedia('(prefers-color-scheme: dark)').matches;
   applyTheme();
   sidebarEl.classList.toggle('collapsed', cfg.sidebar === false);
   if (cfg.sidebarWidth) sidebarEl.style.width = `${cfg.sidebarWidth}px`;
@@ -2313,8 +2521,12 @@ async function buildExportHtml() {
   if (!currentFile || writeEl.hidden) return null;
   const title = fileName(currentFile);
   const theme = document.documentElement.dataset.theme || '';
+  const darkClass = document.documentElement.classList.contains('is-dark') ? ' is-dark' : '';
   const userTheme = $('#user-theme-link')?.getAttribute('href');
-  const numbered = document.body.classList.contains('show-numbering');
+  const bodyClass = [
+    document.body.classList.contains('show-numbering') ? 'show-numbering' : '',
+    document.body.classList.contains('user-theme') ? 'user-theme' : '',
+  ].filter(Boolean).join(' ');
   const clone = writeEl.cloneNode(true);
   clone.querySelectorAll('.code-copy-btn, .heading-anchor, .section-caret, .col-resizer').forEach((el) => el.remove());
   clone.querySelectorAll('.md-img-error').forEach((el) => el.classList.remove('md-img-error'));
@@ -2338,21 +2550,25 @@ async function buildExportHtml() {
   }
 
   const esc = (s) => s.replace(/[&<>]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;' }[c]));
+  // 末尾这几条覆盖规则必须排在主题样式之后并带 !important：
+  // base.css 里的 html,body{height:100%;overflow:hidden} 是给应用窗口用的，导出的网页要能正常滚动。
   return `<!DOCTYPE html>
-<html lang="zh-CN" data-theme="${theme}">
+<html lang="zh-CN" data-theme="${theme}" class="${darkClass.trim()}">
 <head>
 <meta charset="UTF-8">
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; img-src data:; font-src data:; media-src data:; object-src 'none'; base-uri 'none'; form-action 'none'">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>${esc(title)}</title>
 <style>
-html,body{margin:0;padding:0;height:auto;overflow:auto;background:${theme === 'dark' ? '#363B40' : '#ffffff'};}
-#app,#app-body,#content-col,#content-wrap{display:block !important;height:auto !important;overflow:visible !important;}
-#write{display:block !important;}
 ${css}
+
+/* ---- 导出网页的布局覆盖 ---- */
+html,body{margin:0;padding:0;height:auto !important;overflow:auto !important;}
+#app,#app-body,#content-col,#content-wrap{display:block !important;height:auto !important;overflow:visible !important;background:transparent !important;}
+#write{display:block !important;}
 </style>
 </head>
-<body class="${numbered ? 'show-numbering' : ''}">
+<body class="${bodyClass}">
 <div id="app"><div id="app-body"><div id="content-col"><div id="content-wrap">${clone.outerHTML}</div></div></div></div>
 </body>
 </html>`;
@@ -2373,6 +2589,7 @@ window.__mdrDebug = {
   exitImageCapture,
   setNumbering,
   setCjkSpacing,
+  sectionSource: (i) => (outlineItems[i] ? computeSectionSource(outlineItems[i]) : null),
   enterPresent,
   exitPresent,
   toggleBlackout,
@@ -2381,7 +2598,10 @@ window.__mdrDebug = {
   state: () => ({
     currentFile,
     treeRoot,
-    theme: document.documentElement.dataset.theme,
+    theme: document.documentElement.dataset.theme || '',
+    isDark: document.documentElement.classList.contains('is-dark'),
+    userTheme: (cfg && cfg.userTheme) || null,
+    fontSize: (cfg && cfg.fontSize) || null,
     outlineCount: outlineItems.length,
     mermaidCount: $$('.md-mermaid svg', writeEl).length,
     findVisible: !findBarEl.hidden,
