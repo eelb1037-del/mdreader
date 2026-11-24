@@ -12,8 +12,8 @@
   "license": "MIT",
   "scripts": {
     "build": "node scripts/copy-assets.js && esbuild src/renderer.js --bundle --format=iife --outfile=src/dist/bundle.js --charset=utf8 --log-level=warning",
-    "start": "npm run build && electron .",
-    "debug": "npm run build && electron . --remote-debugging-port=9222",
+    "start": "node scripts/ensure-electron.js && npm run build && electron .",
+    "debug": "node scripts/ensure-electron.js && npm run build && electron . --remote-debugging-port=9222",
     "package": "bash scripts/package-manual.sh",
     "test": "node --test"
   },

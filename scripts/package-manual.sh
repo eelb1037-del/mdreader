@@ -18,6 +18,8 @@ fi
 npm run build
 
 # 2. 复制 Electron 运行时
+# 新版 npm 默认不执行依赖的安装脚本，npm ci 之后 Electron 的二进制可能还没下载
+node scripts/ensure-electron.js
 rm -rf "$APP"
 mkdir -p "$APP_DIR"
 cp -R node_modules/electron/dist/Electron.app "$APP"
