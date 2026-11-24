@@ -10,16 +10,7 @@ permissions:
 
 jobs:
   build:
-    strategy:
-      matrix:
-        include:
-          - runner: macos-15
-            artifact: MDReader-macOS-arm64
-            archive: dist-out/MDReader-darwin-arm64/MDReader-v*-macOS-arm64.zip
-          - runner: windows-latest
-            artifact: MDReader-windows-x64-portable
-            archive: MDReader-windows-x64-portable.zip
-    runs-on: ${{ matrix.runner }}
+    runs-on: macos-15
     steps:
       - uses: actions/checkout@v5
 
@@ -36,112 +27,24 @@ jobs:
       - run: npm test
 
       - name: 构建并验证 macOS arm64
-        if: runner.os == 'macOS'
         shell: bash
         run: |
           npm run package
           app=dist-out/MDReader-darwin-arm64/MDReader.app
           node scripts/smoke-package.mjs "$app/Contents/MacOS/Electron" "$app/Contents/Resources/app"
 
-      - name: 构建并验证 Windows x64
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: |
-          npm run build
-          npx electron-packager . MDReader --platform=win32 --arch=x64 `
-            --out=dist-out-win --overwrite --icon=packaging/MDReader.ico `
-            --win32metadata.CompanyName=mdreader --win32metadata.ProductName=MDReader `
-            --ignore=^/node_modules --ignore=^/dist-out --ignore=^/dist-out-win `
-            --ignore=^/scripts --ignore=^/packaging --ignore=^/test --ignore=^/\.github
-          $app = "dist-out-win/MDReader-win32-x64"
-          node scripts/smoke-package.mjs "$app/MDReader.exe" "$app/resources/app"
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          Compress-Archive -Path $app -DestinationPath MDReader-windows-x64-portable.zip
-
       - uses: actions/upload-artifact@v5
         with:
-          name: ${{ matrix.artifact }}
-          path: ${{ matrix.archive }}
-          if-no-files-found: error
-
-  # ---------- 可选代码签名：给 MDReader.exe 盖发布者签名，SmartScreen 不再按"未知发布者"拦截 ----------
-  # 启用：仓库 Settings → Secrets and variables → Actions → Variables 新建 CODESIGN_PROVIDER
-  #   azure = Azure Artifact Signing（原 Trusted Signing）。Secrets 配 6 个：
-  #     AZURE_TENANT_ID / AZURE_CLIENT_ID / AZURE_CLIENT_SECRET（具有「证书配置文件签名者」角色的服务主体）
-  #     AZURE_ACS_ENDPOINT（形如 https://eus.codesigning.azure.net/）/ AZURE_ACS_ACCOUNT_NAME / AZURE_ACS_PROFILE
-  #   pfx = 以 .pfx 文件交付的代码签名证书。Secrets 配 2 个：
-  #     CODESIGN_PFX_BASE64（证书文件内容的 base64）/ CODESIGN_PFX_PASSWORD
-  # 未设置该变量时整个作业跳过，发布流程与不签名时完全一致。
-  # 注意：作业/步骤的 if 不能引用 secrets 上下文，所以用变量做开关；签名作业与构建作业分开，
-  # 避免 npm 依赖的安装脚本接触到签名凭据。
-  sign-windows:
-    if: vars.CODESIGN_PROVIDER != ''
-    needs: build
-    runs-on: windows-latest
-    defaults:
-      run:
-        shell: pwsh
-    steps:
-      - uses: actions/download-artifact@v5
-        with:
-          name: MDReader-windows-x64-portable
-          path: pkg
-
-      - name: 解包并取出待签名的主程序
-        run: |
-          Expand-Archive pkg\MDReader-windows-x64-portable.zip -DestinationPath pkg
-          New-Item -ItemType Directory sign | Out-Null
-          Copy-Item pkg\MDReader-win32-x64\MDReader.exe sign\MDReader.exe
-
-      - name: 代码签名（Azure Artifact Signing）
-        if: vars.CODESIGN_PROVIDER == 'azure'
-        uses: azure/artifact-signing-action@v2
-        with:
-          azure-tenant-id: ${{ secrets.AZURE_TENANT_ID }}
-          azure-client-id: ${{ secrets.AZURE_CLIENT_ID }}
-          azure-client-secret: ${{ secrets.AZURE_CLIENT_SECRET }}
-          endpoint: ${{ secrets.AZURE_ACS_ENDPOINT }}
-          signing-account-name: ${{ secrets.AZURE_ACS_ACCOUNT_NAME }}
-          certificate-profile-name: ${{ secrets.AZURE_ACS_PROFILE }}
-          files-folder: sign
-          file-digest: SHA256
-          timestamp-rfc3161: http://timestamp.acs.microsoft.com
-          timestamp-digest: SHA256
-
-      - name: 代码签名（PFX 证书）
-        if: vars.CODESIGN_PROVIDER == 'pfx'
-        env:
-          PFX_B64: ${{ secrets.CODESIGN_PFX_BASE64 }}
-          PFX_PW: ${{ secrets.CODESIGN_PFX_PASSWORD }}
-        run: |
-          [IO.File]::WriteAllBytes("$env:RUNNER_TEMP\cert.pfx", [Convert]::FromBase64String($env:PFX_B64))
-          $signtool = (Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin\*\x64\signtool.exe" | Sort-Object FullName -Descending | Select-Object -First 1).FullName
-          & $signtool sign /f "$env:RUNNER_TEMP\cert.pfx" /p $env:PFX_PW /fd SHA256 /tr http://timestamp.digicert.com /td SHA256 sign\MDReader.exe
-          $rc = $LASTEXITCODE
-          Remove-Item "$env:RUNNER_TEMP\cert.pfx"
-          if ($rc -ne 0) { exit $rc }
-
-      - name: 校验签名并重新打包
-        run: |
-          Copy-Item sign\MDReader.exe pkg\MDReader-win32-x64\MDReader.exe -Force
-          $sig = Get-AuthenticodeSignature pkg\MDReader-win32-x64\MDReader.exe
-          $sig | Format-List Status, StatusMessage, @{ n = 'Signer'; e = { $_.SignerCertificate.Subject } }
-          if ($sig.Status -ne 'Valid') { exit 1 }
-          Compress-Archive -Path pkg\MDReader-win32-x64 -DestinationPath MDReader-windows-x64-portable-signed.zip
-
-      - uses: actions/upload-artifact@v5
-        with:
-          name: MDReader-windows-x64-portable-signed
-          path: MDReader-windows-x64-portable-signed.zip
+          name: MDReader-macOS-arm64
+          path: dist-out/MDReader-darwin-arm64/MDReader-v*-macOS-arm64.zip
           if-no-files-found: error
 
   attach:
-    # 签名作业失败时不发布（避免把未签名包当正式包传出去）；签名作业被跳过时照常发布
+    # 只有打标签触发的构建才上传。同名 Release 需要事先建好（草稿也可以），这里不会自动创建。
     if: >-
       startsWith(github.ref, 'refs/tags/') && !cancelled()
       && needs.build.result == 'success'
-      && needs.sign-windows.result != 'failure'
-    needs: [build, sign-windows]
+    needs: build
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -155,10 +58,6 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          # 有已签名的 Windows 包就用它替换未签名包，对外文件名保持不变
-          if [ -f archives/MDReader-windows-x64-portable-signed.zip ]; then
-            mv -f archives/MDReader-windows-x64-portable-signed.zip archives/MDReader-windows-x64-portable.zip
-          fi
           if gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" >/dev/null; then
-            gh release upload "$GITHUB_REF_NAME" archives/*.zip --repo "$GITHUB_REPOSITORY"
+            gh release upload "$GITHUB_REF_NAME" archives/*.zip --repo "$GITHUB_REPOSITORY
           fi
