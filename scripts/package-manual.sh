@@ -54,26 +54,21 @@ done
 "$PB" -c "Add :CFBundleDocumentTypes:0:LSItemContentTypes array" "$PLIST"
 "$PB" -c "Add :CFBundleDocumentTypes:0:LSItemContentTypes:0 string net.daringfireball.markdown" "$PLIST"
 
-# 应用图标
+# 应用图标 + .md 文档图标：共用同一张图，保证程序坞图标与 Finder 里的文件图标一致
 ICON_SRC="packaging/MDReader.icns"
 if [ -f "$ICON_SRC" ]; then
   cp "$ICON_SRC" "$APP/Contents/Resources/MDReader.icns"
   "$PB" -c "Set :CFBundleIconFile MDReader" "$PLIST" 2>/dev/null || \
     "$PB" -c "Add :CFBundleIconFile string MDReader" "$PLIST"
   "$PB" -c "Delete :CFBundleIconName" "$PLIST" 2>/dev/null || true
+  # Finder 里 .md 文件的图标取自默认打开应用声明的 CFBundleTypeIconFile
+  "$PB" -c "Add :CFBundleDocumentTypes:0:CFBundleTypeIconFile string MDReader" "$PLIST" 2>/dev/null || \
+    "$PB" -c "Set :CFBundleDocumentTypes:0:CFBundleTypeIconFile MDReader" "$PLIST"
 fi
 
 # Dock 运行时图标（PNG；app.dock.setIcon 不支持 icns）
 if [ -f "packaging/MDReader-dock.png" ]; then
   cp "packaging/MDReader-dock.png" "$APP/Contents/Resources/MDReader-dock.png"
-fi
-
-# .md 文档图标（Finder 里的文件图标：M↓ 机器人脸）
-DOC_ICON="packaging/MDReader-doc.icns"
-if [ -f "$DOC_ICON" ]; then
-  cp "$DOC_ICON" "$APP/Contents/Resources/MDReader-doc.icns"
-  "$PB" -c "Add :CFBundleDocumentTypes:0:CFBundleTypeIconFile string MDReader-doc" "$PLIST" 2>/dev/null || \
-    "$PB" -c "Set :CFBundleDocumentTypes:0:CFBundleTypeIconFile MDReader-doc" "$PLIST"
 fi
 
 # 5. ad-hoc 重签名（本地修改过 plist，原签名失效）
