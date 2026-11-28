@@ -933,9 +933,12 @@ function getCollapsedSet() {
 }
 
 // 章节字数：一趟遍历，把每个文本节点归到它前面最近的一个标题。
-// 某节的字数 = 该标题之后、到下一个同级或更高级标题之前的全部文字（不含标题本身、图表、公式、front matter）。
+// 某节的字数 = 该标题之后、到下一个同级或更高级标题之前的全部文字（中文按字、英文按词）。
+// 口径：不含标题本身、代码块（含 mermaid/markmap 源码）、图表、公式、TOC、front matter——
+// 否则技术文档里代码占比高，大纲字数会虚高到失真。
 const CJK_CHAR_RE = /[\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]/g;
 const LATIN_WORD_RE = /[A-Za-z0-9_'-]+/g;
+const WORD_SKIP_SEL = 'h1, h2, h3, h4, h5, h6, pre, .md-mermaid, .md-markmap, .katex, .md-toc, .md-meta-block';
 function countSectionWords() {
   const N = outlineItems.length;
   const seg = new Array(N).fill(0);
@@ -951,17 +954,30 @@ function countSectionWords() {
       continue;
     }
     const p = n.parentElement;
-    if (!p || p.closest('h1, h2, h3, h4, h5, h6, .md-mermaid, .katex, pre.md-meta-block')) continue;
+    if (!p || p.closest(WORD_SKIP_SEL)) continue;
     const s = n.nodeValue;
     const c = (s.match(CJK_CHAR_RE) || []).length + (s.match(LATIN_WORD_RE) || []).length;
     if (cur >= 0) seg[cur] += c;
     total += c;
   }
-  for (let i = N - 1; i >= 0; i--) {
-    const end = outlineItems[i].end;
-    outlineItems[i].words = seg[i] + (end < N ? outlineItems[end].words : 0);
-  }
+  // 节 i 的字数 = 区间 [i, end) 内所有直接内容的字数之和（含全部后代标题的内容）。
+  // 用后缀和一次算完：words[i] = suf[i] - suf[end]。
+  const suf = new Array(N + 1).fill(0);
+  for (let i = N - 1; i >= 0; i--) suf[i] = seg[i] + suf[i + 1];
+  for (let i = 0; i < N; i++) outlineItems[i].words = suf[i] - suf[outlineItems[i].end];
   outlineTotal = total;
+}
+// 与大纲同一口径的全文正文字数（状态栏用；拼接时补空格，防止跨节点英文单词被粘连）
+function bodyTextForCount() {
+  let t = '';
+  const walker = document.createTreeWalker(writeEl, NodeFilter.SHOW_TEXT);
+  let n;
+  while ((n = walker.nextNode())) {
+    const p = n.parentElement;
+    if (!p || p.closest(WORD_SKIP_SEL)) continue;
+    t += n.nodeValue + ' ';
+  }
+  return t;
 }
 
 function buildOutline() {
@@ -973,11 +989,12 @@ function buildOutline() {
     el: h,
   }));
   const N = outlineItems.length;
-  // 每节的结束位置：之后第一个同级或更高级的标题（单调栈，从后往前一趟）
+  // 每节的结束位置：之后第一个同级或更高级标题（level <= 自己；单调栈从后往前一趟）。
+  // 注意弹出条件是严格大于：同级标题不能弹——它正是要找的 end。
   const stack = [];
   for (let i = N - 1; i >= 0; i--) {
     const level = outlineItems[i].level;
-    while (stack.length && stack[stack.length - 1].level >= level) stack.pop();
+    while (stack.length && stack[stack.length - 1].level > level) stack.pop();
     outlineItems[i].end = stack.length ? stack[stack.length - 1].idx : N;
     stack.push({ level, idx: i });
   }
@@ -1041,8 +1058,8 @@ function renderOutline() {
     text.className = 'o-text';
     text.textContent = it.text;
     row.title = it.hasChildren
-      ? `${it.text}（含子级约 ${fmtCount(it.words)} 字）`
-      : `${it.text}（约 ${fmtCount(it.words)} 字）`;
+      ? `${it.text}（含子级约 ${fmtCount(it.words)} 字，不含代码/图表/公式）`
+      : `${it.text}（约 ${fmtCount(it.words)} 字，不含代码/图表/公式）`;
 
     const count = document.createElement('span');
     count.className = 'o-count';
@@ -2312,7 +2329,7 @@ function countText(text) {
 function updateFooter() {
   if (!currentFile || (writeEl.hidden && sourceViewEl.hidden)) { footerEl.hidden = true; return; }
   footerEl.hidden = false;
-  const text = sourceMode ? (sourceViewEl.textContent || '') : (writeEl.textContent || '');
+  const text = sourceMode ? (sourceViewEl.textContent || '') : bodyTextForCount();
   const c = countText(text);
   const minutes = Math.max(1, Math.round(c.total / 400));
   footerWordsEl.textContent = sourceMode ? `${c.chars} 字符` : `${c.total} 字 · ≈${minutes} 分钟`;
