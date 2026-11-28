@@ -6,6 +6,8 @@ const SAFE_EVENTS = new Set([
   'open:error',
   'file:changed',
   'tree:refresh',
+  'session:restore',
+  'tab:action',
   'menu:toggle-sidebar',
   'menu:toggle-search',
   'menu:toggle-source',
@@ -22,6 +24,10 @@ const SAFE_EVENTS = new Set([
   'menu:toggle-numbering',
   'menu:toggle-cjk-spacing',
   'menu:theme',
+  'menu:nav-back',
+  'menu:nav-forward',
+  'menu:speech',
+  'menu:reopen-tab',
   'sys:theme-changed',
 ]);
 
@@ -37,7 +43,7 @@ contextBridge.exposeInMainWorld('mdr', {
   readFile: (p) => ipcRenderer.invoke('fs:readFile', p),
   listDir: (p) => ipcRenderer.invoke('fs:listDir', p),
   listAllMd: (root) => ipcRenderer.invoke('fs:listAllMd', root),
-  searchFolder: (root, query) => ipcRenderer.invoke('fs:searchFolder', root, query),
+  searchFolder: (root, query, opts) => ipcRenderer.invoke('fs:searchFolder', root, query, opts),
   watchTree: (p) => ipcRenderer.invoke('app:watchTree', p),
   openPath: (p, anchor, request) => ipcRenderer.invoke('app:openPath', p, anchor, request),
   openRecent: (p, request) => ipcRenderer.invoke('app:openRecent', p, request),
@@ -54,6 +60,11 @@ contextBridge.exposeInMainWorld('mdr', {
   showTreeMenu: (x, y, info) => ipcRenderer.send('ctx:tree', x, y, info),
   showContentMenu: (x, y, info) => ipcRenderer.send('ctx:content', x, y, info),
   showOutlineMenu: (x, y, info) => ipcRenderer.send('ctx:outline', x, y, info),
+  showTabMenu: (x, y, info) => ipcRenderer.send('ctx:tab', x, y, info),
+  showTabsMenu: (x, y, paths, current) => ipcRenderer.send('ctx:tabs', x, y, paths, current),
+  // 主题与外观
+  listThemes: () => ipcRenderer.invoke('app:themeList'),
+  setTheme: (mode, userFile) => ipcRenderer.invoke('app:setTheme', mode, userFile),
   // 配置
   getCfg: () => ipcRenderer.invoke('cfg:get'),
   setCfg: (patch) => ipcRenderer.invoke('cfg:set', patch),

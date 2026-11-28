@@ -65,6 +65,27 @@ body.win32 #titlebar { display: none; }
   text-overflow: ellipsis;
   pointer-events: none;
 }
+/* 标题栏两端的小按钮：左侧侧栏开关（标签栏 ≤1 个时收起，入口保留在这里）、右侧偏好设置 */
+.tb-btn {
+  position: absolute;
+  top: 5px;
+  width: 24px;
+  height: 24px;
+  border: none;
+  background: transparent;
+  border-radius: 5px;
+  color: var(--side-text-dim);
+  font-size: 13px;
+  cursor: pointer;
+  padding: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  -webkit-app-region: no-drag;
+}
+.tb-btn:hover { background: var(--side-hover); color: var(--side-text); }
+#titlebar-toggle { left: 78px; }
+#titlebar-settings { right: 12px; }
 
 #app-body {
   flex: 1;
@@ -140,6 +161,31 @@ body.win32 #titlebar { display: none; }
   outline: none;
 }
 #outline-filter:focus, #cross-search-input:focus { border-color: var(--accent); }
+
+/* 全局搜索输入行：输入框 + 大小写/整词开关 */
+#cross-row { display: flex; align-items: center; gap: 4px; margin-right: 8px; }
+#cross-row #cross-search-input { flex: 1; min-width: 0; margin-right: 0; }
+.xopt {
+  flex: none;
+  border: 1px solid var(--side-border);
+  background: transparent;
+  color: var(--side-text-dim);
+  font-size: 11px;
+  min-width: 26px;
+  height: 26px;
+  padding: 0 4px;
+  border-radius: 5px;
+  cursor: pointer;
+}
+.xopt:hover { color: var(--side-text); }
+.xopt.on { color: var(--accent); border-color: var(--accent); }
+.cr-count {
+  font-weight: 400;
+  font-size: 10px;
+  color: var(--side-text-dim);
+  margin-left: 5px;
+  font-variant-numeric: tabular-nums;
+}
 
 .cr-file {
   padding: 5px 10px;
@@ -229,6 +275,9 @@ body.win32 #titlebar { display: none; }
 /* 大纲面板是纵向弹性布局；必须挂在 .active 上，否则它的 id 优先级会压过 .panel{display:none} 而一直显示 */
 #panel-outline.active { display: flex; flex-direction: column; padding-bottom: 8px; }
 #panel-outline #outline { flex: 1; min-height: 0; overflow: auto; }
+/* 文件面板：工具栏固定在顶部，树自己滚动（工具栏只属于文件面板，不再横跨三个面板） */
+#panel-files.active { display: flex; flex-direction: column; padding-bottom: 8px; }
+#panel-files #file-tree { flex: 1; min-height: 0; overflow: auto; }
 
 .tree { font-size: 13px; color: var(--side-text); }
 .tree-row {
@@ -414,6 +463,10 @@ body.user-theme #tabbar { background: transparent; }
   -webkit-mask-image: linear-gradient(to right, transparent 0, #000 24px, #000 calc(100% - 24px), transparent 100%);
 }
 #tabbar::-webkit-scrollbar { display: none; }
+/* 只有一个（或没有）标签时整条标签栏收起，把空间还给正文；侧栏开关在标题栏左上角 */
+body.single-tab #tabbar { display: none; }
+/* Windows 用系统标题栏，标题栏按钮不可用，标签栏保持常驻 */
+body.win32.single-tab #tabbar { display: flex; }
 .tabbar-toggle,
 .tab-file,
 .tab-file * {
@@ -438,12 +491,14 @@ body.user-theme #tabbar { background: transparent; }
   color: var(--side-text-dim);
   cursor: pointer;
   max-width: 200px;
-  min-width: 88px;
+  min-width: 72px;
   white-space: nowrap;
   user-select: none;
   border-right: 1px solid color-mix(in srgb, var(--side-border) 55%, transparent);
   position: relative;
 }
+/* 激活标签保证放得下「文件名 + 关闭钮」（Chrome 风格：激活的最宽，其余收紧） */
+.tab-file.active { min-width: 118px; }
 .tab-file .tab-name { overflow: hidden; text-overflow: ellipsis; }
 .tab-file:hover { background: var(--side-hover); color: var(--side-text); }
 .tab-file.active {
@@ -459,16 +514,40 @@ body.user-theme #tabbar { background: transparent; }
   height: 2px;
   background: var(--accent);
 }
+.tab-file.dragging { opacity: 0.4; }
 .tab-file .tab-close {
   flex: none;
-  opacity: 0.45;
+  opacity: 0;
   font-size: 13px;
   line-height: 1;
   padding: 3px 4px;
   border-radius: 3px;
+  /* 标签多时关闭按钮只在悬停/激活的标签上展开（Chrome 风格），给文件名腾出空间 */
+  width: 0;
+  overflow: hidden;
+  transition: opacity 0.1s;
 }
+.tab-file:hover .tab-close,
+.tab-file.active .tab-close { width: auto; opacity: 0.45; }
 .tab-file .tab-close:hover { opacity: 1; background: var(--side-hover); color: #d9534f; }
 .tab-file.active .tab-close { opacity: 0.7; }
+/* 标签过多时的「全部标签」列表按钮（右端） */
+.tabbar-list {
+  flex: none;
+  margin-left: auto;
+  width: 26px;
+  border: none;
+  background: transparent;
+  color: var(--side-text-dim);
+  font-size: 12px;
+  cursor: pointer;
+  -webkit-app-region: no-drag;
+  position: sticky;
+  right: 0;
+  background: var(--md-bg, #fff);
+}
+.tabbar-list:hover { color: var(--side-text); background: var(--side-hover); }
+body.user-theme .tabbar-list { background: transparent; }
 
 /* 欢迎页 */
 #welcome {
@@ -746,6 +825,9 @@ body.focus-mode #write:hover > .md-focus { opacity: 1; }
 #write h6:hover > .heading-anchor { opacity: 1; }
 .heading-anchor:hover { color: var(--accent); }
 
+/* Mermaid 图可点击放大 */
+.md-mermaid svg { cursor: zoom-in; }
+
 /* ---------- 滚动条 ---------- */
 ::-webkit-scrollbar { width: 8px; height: 8px; }
 ::-webkit-scrollbar-thumb { background: rgba(127, 127, 127, 0.28); border-radius: 4px; }
@@ -774,7 +856,7 @@ body.focus-mode #write:hover > .md-focus { opacity: 1; }
 pre:hover .code-copy-btn { opacity: 1; }
 .code-copy-btn:hover { color: var(--accent); border-color: var(--accent); }
 
-/* ---------- 图片灯箱（点击放大） ---------- */
+/* ---------- 图片/图表灯箱（点击放大，滚轮缩放、拖动平移、←→ 切换） ---------- */
 #lightbox {
   position: fixed;
   inset: 0;
@@ -783,7 +865,6 @@ pre:hover .code-copy-btn { opacity: 1; }
   align-items: center;
   justify-content: center;
   z-index: 400;
-  cursor: zoom-out;
   user-select: none;
 }
 #lightbox[hidden] { display: none; }
@@ -792,8 +873,51 @@ pre:hover .code-copy-btn { opacity: 1; }
   max-height: 92vh;
   border-radius: 4px;
   box-shadow: 0 8px 40px rgba(0, 0, 0, 0.5);
-  cursor: zoom-out;
+  cursor: grab;
+  transition: transform 0.08s linear;
 }
+#lightbox img.panning { transition: none; cursor: grabbing; }
+#lightbox.zoomed img { cursor: grab; }
+#lb-prev, #lb-next {
+  position: absolute;
+  top: 50%;
+  transform: translateY(-50%);
+  width: 44px;
+  height: 64px;
+  border: none;
+  border-radius: 8px;
+  background: rgba(255, 255, 255, 0.12);
+  color: #eee;
+  font-size: 30px;
+  line-height: 1;
+  cursor: pointer;
+  padding: 0;
+}
+#lb-prev { left: 14px; }
+#lb-next { right: 14px; }
+#lb-prev:hover, #lb-next:hover { background: rgba(255, 255, 255, 0.25); }
+#lb-prev[hidden], #lb-next[hidden] { display: none; }
+#lb-bar {
+  position: absolute;
+  left: 50%;
+  bottom: 22px;
+  transform: translateX(-50%);
+  max-width: 76%;
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  padding: 5px 14px;
+  border-radius: 6px;
+  background: rgba(20, 20, 20, 0.6);
+  color: #ddd;
+  font-size: 12px;
+  white-space: nowrap;
+  overflow: hidden;
+  pointer-events: none;
+}
+#lb-count { flex: none; font-variant-numeric: tabular-nums; }
+#lb-caption { overflow: hidden; text-overflow: ellipsis; opacity: 0.85; }
+#lb-bar:empty { display: none; }
 
 /* ---------- 打印 / 导出 PDF ---------- */
 /* 页面底色交给当前主题决定（深色主题导出深色 PDF，所见即所得） */
@@ -973,6 +1097,19 @@ body.present-mode #write h1:first-child { margin-top: 0; }
 #settings .set-row label { flex: none; width: 64px; }
 #settings .set-row input[type=range] { flex: 1; min-width: 0; accent-color: var(--accent); }
 #settings .set-row span { flex: none; min-width: 50px; text-align: right; color: var(--side-text-dim); font-variant-numeric: tabular-nums; }
+#settings .set-row select {
+  flex: 1;
+  min-width: 0;
+  border: 1px solid var(--side-border);
+  border-radius: 5px;
+  background: transparent;
+  color: var(--side-text);
+  font-size: 12px;
+  padding: 3px 4px;
+  outline: none;
+}
+#settings .set-row select:focus { border-color: var(--accent); }
+#settings .set-row select option { color: #222; }
 #set-reset {
   width: 100%;
   margin-top: 6px;

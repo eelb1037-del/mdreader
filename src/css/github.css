@@ -60,7 +60,8 @@ html {
 }
 
 body {
-  font-family: "Open Sans", "Clear Sans", "Helvetica Neue", Helvetica, Arial, 'Segoe UI Emoji', sans-serif;
+  /* 用户在偏好面板选择的正文字体（--pref-ff），未选择时用主题默认字体栈 */
+  font-family: var(--pref-ff, "Open Sans", "Clear Sans", "Helvetica Neue", Helvetica, Arial, 'Segoe UI Emoji', sans-serif);
   color: var(--md-text);
   line-height: 1.6;
 }
@@ -334,6 +335,7 @@ sup a, a.footnote-ref { text-decoration: none; }
 #write .callout p { margin: 0.4em 0; }
 
 /* ---------- 正文标题折叠箭头 ---------- */
+/* 与 Typora 一致：平时隐藏，悬停标题时出现；已折叠的保持可见以便展开 */
 .section-caret {
   display: inline-block;
   margin-left: 10px;
@@ -342,8 +344,11 @@ sup a, a.footnote-ref { text-decoration: none; }
   cursor: pointer;
   user-select: none;
   vertical-align: middle;
-  transition: color 0.15s;
+  transition: color 0.15s, opacity 0.15s;
+  opacity: 0;
 }
+#write :is(h1, h2, h3, h4, h5, h6):hover > .section-caret,
+.section-caret.folded { opacity: 1; }
 .section-caret::before { content: '▾'; }
 .section-caret.folded::before { content: '▸'; }
 .section-caret:hover { color: var(--md-link, #4183C4); }
