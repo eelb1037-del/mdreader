@@ -4,13 +4,42 @@ import anchorPlugin from 'markdown-it-anchor';
 import footnotePlugin from 'markdown-it-footnote';
 import taskListsPlugin from 'markdown-it-task-lists';
 import deflistPlugin from 'markdown-it-deflist';
-import hljs from 'highlight.js'; // 全量语言包（Dockerfile、PowerShell、Nginx、Vue 等不在 common 子集里）
-import mermaid from 'mermaid';
-import katex from 'katex';
-import renderMathInElement from 'katex/contrib/auto-render';
-import 'katex/dist/contrib/mhchem.mjs'; // \ce 化学公式支持（副作用注册）
-import { Transformer as MarkmapTransformer } from 'markmap-lib';
-import { Markmap as MarkmapView } from 'markmap-view';
+// highlight.js 用 common 子集 + 本阅读器常见场景的补充语言，全量包拖慢启动
+import hljs from 'highlight.js/lib/common';
+import hljsDockerfile from 'highlight.js/lib/languages/dockerfile';
+import hljsPowershell from 'highlight.js/lib/languages/powershell';
+import hljsNginx from 'highlight.js/lib/languages/nginx';
+// mermaid / katex / markmap 体积大，改为按需动态加载（见下方 getMermaid/getKatex/getMarkmap）
+
+hljs.registerLanguage('dockerfile', hljsDockerfile);
+hljs.registerLanguage('powershell', hljsPowershell);
+hljs.registerLanguage('nginx', hljsNginx);
+
+// ---------- 重型依赖按需加载（启动只解析真正立刻要用的代码） ----------
+let katex = null; // md 渲染回调（math_inline / !mathblock）同步引用；含公式的文档在渲染前 await getKatex()
+let renderMathInElement = null;
+let katexPromise = null;
+function getKatex() {
+  katexPromise ||= (async () => {
+    katex = (await import('katex')).default;
+    renderMathInElement = (await import('katex/contrib/auto-render')).default;
+    await import('katex/dist/contrib/mhchem.mjs'); // \ce 化学公式支持（副作用注册）
+  })();
+  return katexPromise;
+}
+let mermaidPromise = null;
+function getMermaid() {
+  mermaidPromise ||= import('mermaid').then((m) => m.default);
+  return mermaidPromise;
+}
+let markmapPromise = null;
+function getMarkmap() {
+  markmapPromise ||= Promise.all([import('markmap-lib'), import('markmap-view')]).then(([lib, view]) => ({
+    transformer: new lib.Transformer(),
+    Markmap: view.Markmap,
+  }));
+  return markmapPromise;
+}
 
 const mdr = window.mdr;
 const $ = (sel, root = document) => root.querySelector(sel);
@@ -355,6 +384,7 @@ function sanitizeHtml(html, directory) {
 // ---------- 数学公式 ----------
 function renderMath() {
   try {
+    if (!renderMathInElement) return; // 没有公式的文档不会触发 getKatex，这里直接跳过
     // 行内 $...$ 已由 math_inline 规则在解析阶段渲染，这里只处理其余写法
     renderMathInElement(writeEl, {
       delimiters: [
@@ -381,7 +411,8 @@ async function renderMermaidAll() {
     pre.replaceWith(div);
   });
   const divs = $$('.md-mermaid', writeEl);
-  if (!divs.length) return;
+  if (!divs.length) return; // 没有图就不加载 mermaid（约 1.5MB）
+  const mermaid = await getMermaid();
   const theme = isDark() ? 'dark' : 'default';
   if (mermaidTheme !== theme) {
     try {
@@ -501,18 +532,18 @@ function applyCallouts() {
 // ---------- markmap 思维导图（```markmap 围栏） ----------
 // 注意：svg 必须有显式像素宽高——markmap 的 fit 会读取 SVGLength.value，
 // 百分比长度会抛 NotSupportedError 并在每帧循环报错拖垮渲染进程
-let markmapTransformer = null;
-function createMarkmapIn(div) {
+async function createMarkmapIn(div) {
   try {
     const code = div.dataset.src || div.textContent || '';
     div.dataset.src = code;
-    const { root } = (markmapTransformer ||= new MarkmapTransformer()).transform(code);
+    const { transformer, Markmap } = await getMarkmap();
+    const { root } = transformer.transform(code);
     div.textContent = '';
     const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
     svg.setAttribute('width', String(Math.max(300, Math.round(div.clientWidth) || 800)));
     svg.setAttribute('height', '380');
     div.appendChild(svg);
-    const mm = MarkmapView.create(svg, { autoFit: false, duration: 0 }, root);
+    const mm = Markmap.create(svg, { autoFit: false, duration: 0 }, root);
     requestAnimationFrame(() => { try { mm.fit(); } catch {} });
     div.classList.remove('md-markmap-error');
   } catch (e) {
@@ -1284,6 +1315,7 @@ async function renderFile(p, anchor = null) {
     syncTreeActive(p);
     if (!openTabs.includes(p)) openTabs.push(p);
     updateTabBar();
+    updateLinksPanel();
     return;
   }
 
@@ -1293,6 +1325,9 @@ async function renderFile(p, anchor = null) {
   currentFile = p;
   currentDir = nrmPath(res.dir);
   rawContent = res.content;
+  // 含公式的文档在 md 渲染前确保 KaTeX 就绪（math_inline/!mathblock 渲染回调同步引用它）
+  if (rawContent.includes('$')) await getKatex();
+  if (seq !== renderSeq) return;
   resetSlugs();
   clearSearch();
 
@@ -1379,6 +1414,7 @@ async function renderFile(p, anchor = null) {
   syncTreeActive(p);
   if (!openTabs.includes(p)) openTabs.push(p);
   updateTabBar();
+  updateLinksPanel();
 
   // 登记缓存条目（container 在切走时由 parkCurrentDoc 填充）
   docCache.delete(p);
@@ -1922,7 +1958,8 @@ document.addEventListener('keydown', (e) => {
     return;
   }
   if (e.key === 'Escape') {
-    if (!lightboxEl.hidden) closeLightbox();
+    if (graphOpen) closeGraph();
+    else if (!lightboxEl.hidden) closeLightbox();
     else if (!settingsEl.hidden) toggleSettings(false);
     else if (!qoEl.hidden) toggleQuickOpen(false);
     else if (!findBarEl.hidden) toggleFindBar(false);
@@ -2551,18 +2588,413 @@ $('#xopt-word').addEventListener('click', () => {
   runCrossSearch();
 });
 
+// ---------- 链接关系（反链面板 + 关系图谱） ----------
+// 主进程扫描当前根目录下所有 md 的 wiki 链接与相对 md 链接，得到带行号的边表；
+// 反链面板按当前文件过滤，图谱浮层把整张边表画成力导向图。
+const linksTitleEl = $('#links-title');
+const linksBodyEl = $('#links-body');
+const linkState = { rootKey: null, promise: null, edges: null, files: null };
+
+async function getLinkIndex() {
+  const root = treeRoot || currentDir;
+  if (!root) return null;
+  if (linkState.rootKey !== root || !linkState.promise) {
+    linkState.rootKey = root;
+    linkState.edges = null;
+    linkState.files = null;
+    linkState.promise = mdr.linkIndex(root).then((r) => {
+      linkState.edges = r.ok ? r.edges : [];
+      linkState.files = r.ok ? r.files : [];
+      return linkState;
+    }).catch(() => ({ edges: [], files: [] }));
+  }
+  return linkState.promise;
+}
+
+let linkInvalTimer = null;
+function invalidateLinkIndex() {
+  clearTimeout(linkInvalTimer);
+  linkInvalTimer = setTimeout(() => {
+    linkState.rootKey = null;
+    linkState.promise = null;
+    linkState.edges = null;
+    updateLinksPanel();
+    if (graphOpen) rebuildGraph();
+  }, 800);
+}
+
+// 把一组链接边按「文档」分组追加到容器（链入/链出两段共用）
+function appendLinkGroups(container, list, keyOf) {
+  const groups = new Map();
+  for (const e of list) {
+    const p = keyOf(e);
+    if (!groups.has(p)) groups.set(p, []);
+    groups.get(p).push(e);
+  }
+  for (const [p, matches] of groups) {
+    const fileRow = document.createElement('div');
+    fileRow.className = 'link-file';
+    fileRow.textContent = fileName(p);
+    fileRow.title = p;
+    const count = document.createElement('span');
+    count.className = 'cr-count';
+    count.textContent = String(matches.length);
+    fileRow.appendChild(count);
+    fileRow.addEventListener('click', () => openMarkdown(p));
+    container.appendChild(fileRow);
+    for (const e of matches) {
+      const row = document.createElement('div');
+      row.className = 'link-row';
+      const lineNo = document.createElement('span');
+      lineNo.className = 'cr-line';
+      lineNo.textContent = String(e.line);
+      const text = document.createElement('span');
+      text.className = 'cr-text';
+      text.textContent = e.text;
+      row.appendChild(lineNo);
+      row.appendChild(text);
+      row.title = `第 ${e.line} 行 — 点击打开 ${fileName(p)}`;
+      row.addEventListener('click', () => openMarkdown(p));
+      container.appendChild(row);
+    }
+  }
+}
+
+async function updateLinksPanel() {
+  if (!currentFile) {
+    linksTitleEl.textContent = '链接关系';
+    linksBodyEl.innerHTML = '<div class="empty-hint">打开文档后显示链接关系</div>';
+    return;
+  }
+  const rootKey = treeRoot || currentDir;
+  const st = await getLinkIndex();
+  if (!st || !st.edges || linkState.rootKey !== rootKey) return;
+  const backs = st.edges.filter((e) => e.to === currentFile);
+  const outs = st.edges.filter((e) => e.from === currentFile);
+  linksTitleEl.textContent = `链入 ${backs.length} · 链出 ${outs.length}`;
+  if (!backs.length && !outs.length) {
+    linksBodyEl.innerHTML = '<div class="empty-hint">（本文档没有与其他文档互相链接）</div>';
+    return;
+  }
+  linksBodyEl.innerHTML = '';
+  if (backs.length) {
+    const head = document.createElement('div');
+    head.className = 'link-sec';
+    head.textContent = '链入（被这些文档引用）';
+    linksBodyEl.appendChild(head);
+    appendLinkGroups(linksBodyEl, backs, (e) => e.from);
+  }
+  if (outs.length) {
+    const head = document.createElement('div');
+    head.className = 'link-sec';
+    head.textContent = '链出（本文档引用了）';
+    linksBodyEl.appendChild(head);
+    appendLinkGroups(linksBodyEl, outs, (e) => e.to);
+  }
+}
+
+// ---------- 关系图谱（力导向图浮层） ----------
+const graphOverlay = $('#graph-overlay');
+const graphCanvas = $('#graph-canvas');
+const graphTip = $('#graph-tip');
+const graphCtx = graphCanvas.getContext('2d');
+let graphOpen = false;
+let graphSim = null; // { alpha, raf }
+let graphView = { scale: 1, panX: 0, panY: 0 };
+let graphData = null; // { nodes: Map(path->{x,y,vx,vy,deg}), edges, adj, cur, root, total }
+let graphLayoutCache = new Map(); // root -> Map(path -> {x, y})（关闭时保存，重开延续布局）
+let graphDrag = null;
+let graphHover = null;
+let graphResizeHandler = null;
+
+function openGraph() {
+  if (graphOpen) return;
+  graphOpen = true;
+  graphOverlay.hidden = false;
+  graphResizeHandler = () => sizeGraphCanvas();
+  window.addEventListener('resize', graphResizeHandler);
+  rebuildGraph();
+}
+function closeGraph() {
+  if (!graphOpen) return;
+  graphOpen = false;
+  graphOverlay.hidden = true;
+  if (graphSim?.raf) cancelAnimationFrame(graphSim.raf);
+  if (graphData) {
+    graphLayoutCache.set(graphData.root, new Map(
+      [...graphData.nodes].map(([p, n]) => [p, { x: n.x, y: n.y }])));
+  }
+  graphSim = null;
+  graphDrag = null;
+  graphHover = null;
+  graphTip.hidden = true;
+  if (graphResizeHandler) { window.removeEventListener('resize', graphResizeHandler); graphResizeHandler = null; }
+}
+$('#graph-close').addEventListener('click', closeGraph);
+
+function sizeGraphCanvas() {
+  const dpr = window.devicePixelRatio || 1;
+  graphCanvas.width = Math.max(1, Math.round(graphCanvas.clientWidth * dpr));
+  graphCanvas.height = Math.max(1, Math.round(graphCanvas.clientHeight * dpr));
+}
+
+async function rebuildGraph() {
+  sizeGraphCanvas();
+  const st = await getLinkIndex();
+  if (!graphOpen) return;
+  const root = treeRoot || currentDir || '';
+  const edgesAll = (st?.edges || []).filter((e) => e.from !== e.to);
+  const deg = new Map();
+  for (const e of edgesAll) for (const k of [e.from, e.to]) deg.set(k, (deg.get(k) || 0) + 1);
+  let keep = [...new Set([...deg.keys(), ...(currentFile ? [currentFile] : [])])];
+  if (keep.length > 500) {
+    keep.sort((a, b) => (deg.get(b) || 0) - (deg.get(a) || 0));
+    keep = keep.slice(0, 500);
+  }
+  const keepSet = new Set(keep);
+  const edges = edgesAll.filter((e) => keepSet.has(e.from) && keepSet.has(e.to));
+  const nodes = new Map();
+  const cached = graphLayoutCache.get(root) || new Map();
+  const sorted = [...keep].sort((a, b) => (deg.get(b) || 0) - (deg.get(a) || 0));
+  sorted.forEach((p, i) => {
+    const c = cached.get(p);
+    if (c) { nodes.set(p, { x: c.x, y: c.y, vx: 0, vy: 0, deg: deg.get(p) || 0 }); return; }
+    const r = 50 + Math.sqrt(i) * 36;
+    const ang = i * 2.399963; // 黄金角螺旋初始布局
+    nodes.set(p, { x: Math.cos(ang) * r, y: Math.sin(ang) * r, vx: 0, vy: 0, deg: deg.get(p) || 0 });
+  });
+  const adj = new Map();
+  for (const e of edges) {
+    if (!adj.has(e.from)) adj.set(e.from, new Set());
+    if (!adj.has(e.to)) adj.set(e.to, new Set());
+    adj.get(e.from).add(e.to);
+    adj.get(e.to).add(e.from);
+  }
+  graphData = { nodes, edges, adj, cur: currentFile, root, total: (st?.files || []).length };
+  graphView = { scale: 1, panX: 0, panY: 0 };
+  if (graphSim?.raf) cancelAnimationFrame(graphSim.raf);
+  graphSim = { alpha: 1, raf: requestAnimationFrame(graphTick) };
+}
+
+function ensureGraphRaf() {
+  if (graphOpen && graphSim && !graphSim.raf) graphSim.raf = requestAnimationFrame(graphTick);
+}
+
+function graphTick() {
+  if (!graphSim) return;
+  graphSim.raf = null;
+  if (!graphOpen || !graphData) return;
+  const { nodes, edges } = graphData;
+  const a = Math.max(0.02, graphSim.alpha);
+  const arr = [...nodes.values()];
+  // 斥力（O(n²)，n ≤ 500）
+  for (let i = 0; i < arr.length; i++) {
+    const n1 = arr[i];
+    for (let j = i + 1; j < arr.length; j++) {
+      const n2 = arr[j];
+      let dx = n2.x - n1.x;
+      let dy = n2.y - n1.y;
+      let d2 = dx * dx + dy * dy;
+      if (d2 < 1) { dx = Math.random() - 0.5; dy = Math.random() - 0.5; d2 = 1; }
+      const d = Math.sqrt(d2);
+      const f = 1600 * a / d2;
+      const fx = (dx / d) * f;
+      const fy = (dy / d) * f;
+      n1.vx -= fx; n1.vy -= fy;
+      n2.vx += fx; n2.vy += fy;
+    }
+  }
+  // 连线的弹簧力
+  for (const e of edges) {
+    const n1 = nodes.get(e.from);
+    const n2 = nodes.get(e.to);
+    if (!n1 || !n2) continue;
+    const dx = n2.x - n1.x;
+    const dy = n2.y - n1.y;
+    const d = Math.hypot(dx, dy) || 1;
+    const f = (d - 110) * 0.04 * a;
+    const fx = (dx / d) * f;
+    const fy = (dy / d) * f;
+    n1.vx += fx; n1.vy += fy;
+    n2.vx -= fx; n2.vy -= fy;
+  }
+  // 向心 + 阻尼 + 积分
+  for (const n of arr) {
+    if (graphDrag?.type === 'node' && graphData.nodes.get(graphDrag.path) === n) { n.vx = 0; n.vy = 0; continue; }
+    n.vx += -n.x * 0.008 * a;
+    n.vy += -n.y * 0.008 * a;
+    n.vx *= 0.85;
+    n.vy *= 0.85;
+    n.x = Math.max(-3000, Math.min(3000, n.x + Math.max(-28, Math.min(28, n.vx))));
+    n.y = Math.max(-3000, Math.min(3000, n.y + Math.max(-28, Math.min(28, n.vy))));
+  }
+  graphSim.alpha *= 0.982;
+  drawGraph();
+  if (graphSim.alpha > 0.02) graphSim.raf = requestAnimationFrame(graphTick);
+}
+
+function graphNodeRadius(n) {
+  return Math.min(16, 4 + Math.sqrt(n.deg) * 2.2);
+}
+
+function drawGraph() {
+  if (!graphData) return;
+  const ctx = graphCtx;
+  const dpr = window.devicePixelRatio || 1;
+  const dark = document.documentElement.classList.contains('is-dark');
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+  ctx.clearRect(0, 0, graphCanvas.width, graphCanvas.height);
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  const cw = graphCanvas.clientWidth;
+  const ch = graphCanvas.clientHeight;
+  const toS = (n) => [cw / 2 + n.x * graphView.scale + graphView.panX, ch / 2 + n.y * graphView.scale + graphView.panY];
+  const { nodes, edges, adj, cur } = graphData;
+  for (const e of edges) {
+    const a = nodes.get(e.from);
+    const b = nodes.get(e.to);
+    if (!a || !b) continue;
+    const related = cur && (e.from === cur || e.to === cur);
+    ctx.strokeStyle = related
+      ? (dark ? 'rgba(110,160,220,0.55)' : 'rgba(65,131,196,0.45)')
+      : (dark ? 'rgba(255,255,255,0.10)' : 'rgba(0,0,0,0.10)');
+    const [x1, y1] = toS(a);
+    const [x2, y2] = toS(b);
+    ctx.beginPath();
+    ctx.moveTo(x1, y1);
+    ctx.lineTo(x2, y2);
+    ctx.stroke();
+  }
+  for (const [p, n] of nodes) {
+    const [x, y] = toS(n);
+    const r = graphNodeRadius(n) * Math.max(0.7, graphView.scale);
+    const isCur = p === cur;
+    const isNb = !isCur && cur && adj.get(cur)?.has(p);
+    ctx.beginPath();
+    ctx.arc(x, y, r, 0, Math.PI * 2);
+    ctx.fillStyle = isCur ? '#4183C4'
+      : isNb ? (dark ? '#8FB4DC' : '#6d9cc7')
+        : (dark ? 'rgba(200,210,220,0.55)' : 'rgba(90,100,110,0.5)');
+    ctx.fill();
+    if (graphHover === p) {
+      ctx.strokeStyle = '#e0704a';
+      ctx.lineWidth = 2;
+      ctx.stroke();
+    }
+    if (graphView.scale >= 0.45 || isCur || isNb) {
+      ctx.font = `${isCur ? '600 ' : ''}11px -apple-system, "PingFang SC", sans-serif`;
+      ctx.textAlign = 'center';
+      ctx.fillStyle = isCur ? (dark ? '#fff' : '#2c5d9e') : (dark ? 'rgba(220,228,235,0.85)' : 'rgba(70,80,90,0.85)');
+      const label = fileName(p).replace(/\.(md|markdown|mdown|mkd|mdx)$/i, '');
+      ctx.fillText(label.length > 18 ? label.slice(0, 17) + '…' : label, x, y + r + 12);
+    }
+  }
+}
+
+function graphToWorld(e) {
+  const rect = graphCanvas.getBoundingClientRect();
+  return [
+    (e.clientX - rect.left - rect.width / 2 - graphView.panX) / graphView.scale,
+    (e.clientY - rect.top - rect.height / 2 - graphView.panY) / graphView.scale,
+  ];
+}
+function graphNodeAt(e) {
+  if (!graphData) return null;
+  const [wx, wy] = graphToWorld(e);
+  let best = null;
+  let bestD = Infinity;
+  for (const [p, n] of graphData.nodes) {
+    const d = Math.hypot(n.x - wx, n.y - wy);
+    if (d <= graphNodeRadius(n) + 6 / graphView.scale && d < bestD) { best = p; bestD = d; }
+  }
+  return best;
+}
+graphCanvas.addEventListener('pointerdown', (e) => {
+  if (e.button !== 0 || !graphData) return;
+  const hit = graphNodeAt(e);
+  graphDrag = hit
+    ? { type: 'node', path: hit, moved: false, px: e.clientX, py: e.clientY }
+    : { type: 'pan', moved: false, px: e.clientX, py: e.clientY, panX: graphView.panX, panY: graphView.panY };
+  try { graphCanvas.setPointerCapture(e.pointerId); } catch {}
+});
+graphCanvas.addEventListener('pointermove', (e) => {
+  if (!graphData) return;
+  if (graphDrag) {
+    const dx = e.clientX - graphDrag.px;
+    const dy = e.clientY - graphDrag.py;
+    if (Math.abs(dx) + Math.abs(dy) > 4) graphDrag.moved = true;
+    if (graphDrag.type === 'node') {
+      const n = graphData.nodes.get(graphDrag.path);
+      if (n) {
+        const [wx, wy] = graphToWorld(e);
+        n.x = wx;
+        n.y = wy;
+        n.vx = 0;
+        n.vy = 0;
+        if (graphSim.alpha < 0.25) graphSim.alpha = 0.25;
+        ensureGraphRaf();
+      }
+    } else {
+      graphView.panX = graphDrag.panX + dx;
+      graphView.panY = graphDrag.panY + dy;
+      drawGraph();
+    }
+    return;
+  }
+  const hit = graphNodeAt(e);
+  if (hit !== graphHover) {
+    graphHover = hit;
+    graphCanvas.style.cursor = hit ? 'pointer' : 'grab';
+    if (hit) {
+      graphTip.textContent = hit;
+      graphTip.hidden = false;
+      graphTip.style.left = Math.min(window.innerWidth - 30, e.clientX + 12) + 'px';
+      graphTip.style.top = (e.clientY + 14) + 'px';
+    } else {
+      graphTip.hidden = true;
+    }
+    drawGraph();
+  }
+});
+window.addEventListener('pointerup', (e) => {
+  if (!graphDrag) return;
+  const d = graphDrag;
+  graphDrag = null;
+  if (!d.moved && d.type === 'node' && graphData?.nodes.has(d.path)) {
+    const target = d.path;
+    closeGraph();
+    openMarkdown(target);
+  }
+});
+graphCanvas.addEventListener('wheel', (e) => {
+  e.preventDefault();
+  if (!graphData) return;
+  const f = e.deltaY < 0 ? 1.12 : 1 / 1.12;
+  const next = Math.min(4, Math.max(0.15, graphView.scale * f));
+  if (next === graphView.scale) return;
+  const rect = graphCanvas.getBoundingClientRect();
+  const cx = e.clientX - rect.left - rect.width / 2;
+  const cy = e.clientY - rect.top - rect.height / 2;
+  const k = next / graphView.scale;
+  graphView.panX = cx - (cx - graphView.panX) * k;
+  graphView.panY = cy - (cy - graphView.panY) * k;
+  graphView.scale = next;
+  drawGraph();
+}, { passive: false });
+$('#btn-open-graph').addEventListener('click', openGraph);
+
 // ---------- 侧栏交互 ----------
 $('#tab-files').addEventListener('click', () => switchPanel('files'));
 $('#tab-outline').addEventListener('click', () => { switchPanel('outline'); outlineEl.focus({ preventScroll: true }); });
 $('#tab-search').addEventListener('click', () => { switchPanel('search'); $('#cross-search-input').focus(); });
+$('#tab-links').addEventListener('click', () => switchPanel('links'));
+const SIDEBAR_TABS = ['files', 'outline', 'search', 'links'];
 function switchPanel(tab) {
-  $('#tab-files').classList.toggle('active', tab === 'files');
-  $('#tab-outline').classList.toggle('active', tab === 'outline');
-  $('#tab-search').classList.toggle('active', tab === 'search');
-  $('#panel-files').classList.toggle('active', tab === 'files');
-  $('#panel-outline').classList.toggle('active', tab === 'outline');
-  $('#panel-search').classList.toggle('active', tab === 'search');
+  for (const t of SIDEBAR_TABS) {
+    $(`#tab-${t}`).classList.toggle('active', t === tab);
+    $(`#panel-${t}`).classList.toggle('active', t === tab);
+  }
   if (tab === 'outline') outlineEl.focus({ preventScroll: true });
+  if (tab === 'links') updateLinksPanel();
 }
 switchPanel('files');
 
@@ -2842,6 +3274,7 @@ mdr.on('open:error', (msg) => showToast(msg));
 mdr.on('tree:refresh', () => {
   dirCache.clear();
   mdIndexCache.clear();
+  invalidateLinkIndex();
   renderTree();
 });
 mdr.on('menu:quick-open', () => toggleQuickOpen());
@@ -2867,6 +3300,7 @@ mdr.on('menu:toggle-numbering', (on) => setNumbering(on));
 mdr.on('menu:toggle-cjk-spacing', (on) => setCjkSpacing(on));
 mdr.on('file:changed', (p, removed) => {
   docCache.delete(p);
+  invalidateLinkIndex(); // 内容变了，链接关系可能变
   if (removed) { closeTab(p); return; }
   if (p !== currentFile || (requestedFile && requestedFile !== p)) return;
   scrollMemory.set(p, contentWrap.scrollTop);
@@ -3039,6 +3473,9 @@ window.__mdrDebug = {
   runCrossSearch,
   toggleSpeech,
   saveReadPositions,
+  openGraph,
+  closeGraph,
+  updateLinksPanel,
   state: () => ({
     currentFile,
     treeRoot,
@@ -3066,5 +3503,9 @@ window.__mdrDebug = {
     lbIndex: lbIdx,
     lbTotal: lbItems.length,
     lbScale: lbScale,
+    graphOpen,
+    linkEdges: linkState.edges ? linkState.edges.length : null,
+    linkBacks: (linkState.edges && currentFile) ? linkState.edges.filter((e) => e.to === currentFile).length : null,
+    linkOuts: (linkState.edges && currentFile) ? linkState.edges.filter((e) => e.from === currentFile).length : null,
   }),
 };

@@ -44,6 +44,7 @@ contextBridge.exposeInMainWorld('mdr', {
   listDir: (p) => ipcRenderer.invoke('fs:listDir', p),
   listAllMd: (root) => ipcRenderer.invoke('fs:listAllMd', root),
   searchFolder: (root, query, opts) => ipcRenderer.invoke('fs:searchFolder', root, query, opts),
+  linkIndex: (root) => ipcRenderer.invoke('fs:linkIndex', root),
   watchTree: (p) => ipcRenderer.invoke('app:watchTree', p),
   openPath: (p, anchor, request) => ipcRenderer.invoke('app:openPath', p, anchor, request),
   openRecent: (p, request) => ipcRenderer.invoke('app:openRecent', p, request),

@@ -753,6 +753,7 @@ function buildMenu() {
             { label: '文件', accelerator: 'CmdOrCtrl+Control+1', click: () => sendFocused('menu:panel', 'files') },
             { label: '大纲', accelerator: 'CmdOrCtrl+Control+2', click: () => sendFocused('menu:panel', 'outline') },
             { label: '搜索', accelerator: 'CmdOrCtrl+Control+3', click: () => sendFocused('menu:panel', 'search') },
+            { label: '反链', accelerator: 'CmdOrCtrl+Control+4', click: () => sendFocused('menu:panel', 'links') },
           ],
         },
         {
@@ -973,6 +974,84 @@ function registerIpc() {
       }
     }
     return { ok: true, results };
+  });
+
+  // ---------- 链接关系索引（反链面板 / 关系图谱） ----------
+  // 扫描根目录下全部 md 的 wiki 链接与相对 md 链接，返回节点与带行号的边
+  handle('fs:linkIndex', async (win, rawRoot) => {
+    if (!await resolve(win, rawRoot)) return denied;
+    const root = nrm(path.resolve(rawRoot));
+    const SKIP = new Set(['node_modules', '.git', 'dist-out', 'target', '.venv', '__pycache__', 'build']);
+    const files = [];
+    async function walk(dir, depth) {
+      if (depth > 12 || files.length >= 1500) return;
+      let dirents;
+      const actual = await resolve(win, dir);
+      if (!actual) return;
+      try { dirents = await fsp.readdir(actual, { withFileTypes: true }); } catch { return; }
+      for (const d of dirents) {
+        if (d.name.startsWith('.') || SKIP.has(d.name)) continue;
+        const full = nrm(path.join(dir, d.name));
+        if (d.isDirectory()) await walk(full, depth + 1);
+        else if (d.isFile() && isMd(d.name)) files.push(full);
+      }
+    }
+    await walk(root, 0);
+    const fileSet = new Set(files);
+    const byBase = new Map(); // 小写文件名 -> 路径数组（wiki 名解析用）
+    for (const f of files) {
+      const b = path.basename(f).toLowerCase();
+      if (!byBase.has(b)) byBase.set(b, []);
+      byBase.get(b).push(f);
+    }
+    const resolveTarget = (fromPath, raw) => {
+      let t = String(raw || '').trim();
+      if (!t) return null;
+      // 外部链接（http/mailto 等）不算；不误伤 Windows 盘符
+      if (/^[a-z][a-z0-9+.-]*:/i.test(t) && !/^[a-z]:[\\/]/i.test(t)) return null;
+      const hashIdx = t.indexOf('#');
+      if (hashIdx !== -1) t = t.slice(0, hashIdx);
+      try { t = decodeURIComponent(t.trim()); } catch {}
+      if (!t) return null;
+      const hasMdExt = /\.(md|markdown|mdown|mkd|mdx)$/i.test(t);
+      const p = nrm(path.resolve(path.dirname(fromPath), hasMdExt ? t : t + '.md'));
+      if (fileSet.has(p)) return p;
+      // wiki 名按文件名在整个树里找（大小写不敏感；同名优先同目录）
+      const cands = byBase.get(path.basename(p).toLowerCase());
+      if (cands && cands.length) {
+        return cands.find((f) => path.dirname(f) === path.dirname(fromPath)) || cands[0];
+      }
+      return null;
+    };
+    const edges = [];
+    outer:
+    for (const f of files) {
+      let content = '';
+      try {
+        const actual = await resolve(win, f);
+        if (!actual) continue;
+        const st = await fsp.stat(actual);
+        if (!st.isFile() || st.size > 2 * 1024 * 1024) continue;
+        content = await fsp.readFile(actual, 'utf8');
+      } catch { continue; }
+      const lines = content.split('\n');
+      let inFence = false;
+      for (let i = 0; i < lines.length; i++) {
+        const line = lines[i];
+        if (/^\s*(`{3,}|~{3,})/.test(line)) inFence = !inFence;
+        if (inFence) continue; // 代码围栏里的链接不计数
+        for (const m of line.matchAll(/\[\[([^\]\n|]+)(?:\|[^\]\n]*)?\]\]/g)) {
+          const to = resolveTarget(f, m[1]);
+          if (to && to !== f) edges.push({ from: f, to, line: i + 1, text: line.trim().slice(0, 200), wiki: true });
+        }
+        for (const m of line.matchAll(/\[[^\]\n]*\]\(([^)\s]+)\)/g)) {
+          const to = resolveTarget(f, m[1]);
+          if (to && to !== f) edges.push({ from: f, to, line: i + 1, text: line.trim().slice(0, 200), wiki: false });
+        }
+        if (edges.length >= 20000) break outer;
+      }
+    }
+    return { ok: true, files, edges };
   });
 
   handle('app:watchTree', async (win, root) => {
