@@ -60,7 +60,8 @@ done
 "$PB" -c "Add :CFBundleDocumentTypes:0:LSItemContentTypes array" "$PLIST"
 "$PB" -c "Add :CFBundleDocumentTypes:0:LSItemContentTypes:0 string net.daringfireball.markdown" "$PLIST"
 
-# 应用图标 + .md 文档图标：共用同一张图，保证程序坞图标与 Finder 里的文件图标一致
+# 应用包主图标（程序坞退出态 + 访达应用图标）与 .md 文档图标自 1.3.1 起分开：
+# 主图标 = 蓝色版（用户指定程序坞退出态使用）；文档图标 = 霓虹版（保持不变）
 ICON_SRC="packaging/MDReader.icns"
 if [ -f "$ICON_SRC" ]; then
   cp "$ICON_SRC" "$APP/Contents/Resources/MDReader.icns"
@@ -72,9 +73,17 @@ if [ -f "$ICON_SRC" ]; then
     "$PB" -c "Set :CFBundleDocumentTypes:0:CFBundleTypeIconFile MDReader" "$PLIST"
 fi
 
-# Dock 运行时图标（PNG；app.dock.setIcon 不支持 icns）
+# Dock 运行时图标（PNG；app.dock.setIcon 不支持 icns）——霓虹版
+DOC_ICON_SRC="packaging/MDReader-doc.icns"
 if [ -f "packaging/MDReader-dock.png" ]; then
   cp "packaging/MDReader-dock.png" "$APP/Contents/Resources/MDReader-dock.png"
+fi
+
+# .md 文档图标（Finder 文件图标；CFBundleTypeIconFile 指向独立的 doc icns）
+if [ -f "$DOC_ICON_SRC" ]; then
+  cp "$DOC_ICON_SRC" "$APP/Contents/Resources/MDReader-doc.icns"
+  "$PB" -c "Add :CFBundleDocumentTypes:0:CFBundleTypeIconFile string MDReader-doc" "$PLIST" 2>/dev/null || \
+    "$PB" -c "Set :CFBundleDocumentTypes:0:CFBundleTypeIconFile MDReader-doc" "$PLIST"
 fi
 
 # 5. ad-hoc 重签名（本地修改过 plist，原签名失效）
