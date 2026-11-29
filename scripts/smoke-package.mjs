@@ -12,9 +12,18 @@ const packagedSources = process.argv[3];
 if (!executable || !packagedSources) {
   throw new Error('Usage: node scripts/smoke-package.mjs <executable> <resources/app>');
 }
-for (const relative of ['package.json', 'main.js', 'local-access.js', 'preload.js', 'src/index.html',
-  'src/dist/bundle.js', 'samples/sample.md']) {
+for (const relative of ['main.js', 'local-access.js', 'preload.js', 'src/index.html',
+  'src/lib/shared.cjs', 'src/dist/bundle.js', 'samples/sample.md']) {
   assert.deepEqual(await readFile(path.join(packagedSources, relative)), await readFile(relative), relative);
+}
+// 打包时生成精简版 package.json（去掉 dependencies），只核对运行时需要的字段
+{
+  const repo = JSON.parse(await readFile('package.json', 'utf8'));
+  const packed = JSON.parse(await readFile(path.join(packagedSources, 'package.json'), 'utf8'));
+  for (const key of ['name', 'productName', 'version', 'main']) {
+    assert.equal(packed[key], repo[key], 'package.json.' + key);
+  }
+  assert.ok(!packed.dependencies, '打包的 package.json 不应带 dependencies');
 }
 
 const temporary = await mkdtemp(path.join(tmpdir(), 'mdreader-smoke-'));

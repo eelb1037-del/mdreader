@@ -1,0 +1,121 @@
+// shared.test.js — 纯函数库的单元测试（node --test；不依赖 DOM / Electron）
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const {
+  preprocessMath, inlineMathEnd, extractFrontMatter, countText,
+  localHref, decodePart, externalLink, mediaType, localAttachment,
+  buildNeedleRegex, createLinkTargetResolver, slugBase, uniqueSlug,
+} = require('../src/lib/shared.cjs');
+
+test('preprocessMath：输出与输入行数守恒（标题行号映射的硬约束）', () => {
+  const src = ['a', '$$', 'x^2', '$$', 'b'].join('\n');
+  const out = preprocessMath(src);
+  assert.equal(out.split('\n').length, src.split('\n').length);
+  assert.match(out, /```!mathblock/);
+});
+
+test('preprocessMath：跳过代码围栏里的 $$，未闭合的 $$ 原样保留', () => {
+  const src = ['```', '$$', '```', '$$', 'unclosed'].join('\n');
+  const out = preprocessMath(src);
+  assert.equal(out.split('\n').length, src.split('\n').length);
+  assert.ok(!out.includes('!mathblock'));
+  assert.ok(out.endsWith('$$\nunclosed') || out.includes('$$\nunclosed'));
+});
+
+test('inlineMathEnd：金额 $5 到 $10 不被当成公式', () => {
+  const s = '这项服务每月 $5，开通费 $10。';
+  const start = s.indexOf('$');
+  const end = inlineMathEnd(s, start, s.length);
+  // 第一个 $ 的结束候选是第二个 $，但其前是空白 → 拒绝
+  assert.equal(end, -1);
+});
+
+test('inlineMathEnd：真正的行内公式正常匹配', () => {
+  const s = '质能方程 $E=mc^2$。';
+  const start = s.indexOf('$');
+  const end = inlineMathEnd(s, start, s.length);
+  assert.equal(end, s.indexOf('$', start + 1));
+});
+
+test('extractFrontMatter：拆出 meta 与 body，无 front matter 时原样返回', () => {
+  const withMeta = extractFrontMatter('---\ntitle: a\n---\n\n正文');
+  assert.equal(withMeta.meta, 'title: a\n');
+  assert.equal(withMeta.body, '正文');
+  const plain = extractFrontMatter('直接正文');
+  assert.equal(plain.meta, null);
+  assert.equal(plain.body, '直接正文');
+});
+
+test('countText：中文按字、英文按词', () => {
+  const c = countText('你好 world 12');
+  assert.equal(c.cjk, 2);
+  assert.equal(c.words, 2);
+  assert.equal(c.total, 4);
+});
+
+test('localHref：相对路径拼接、file:// 解析、外部协议拒绝', () => {
+  assert.equal(localHref('子目录/文档.md', '/docs'), '/docs/子目录/文档.md');
+  assert.equal(localHref('file:///docs/a.md'), '/docs/a.md');
+  assert.equal(localHref('https://example.com/a.md', '/docs'), null);
+  assert.equal(localHref('mailto:a@b.c', '/docs'), null);
+});
+
+test('decodePart：非法编码安全退回原文', () => {
+  assert.equal(decodePart('%E4%B8%AD'), '中');
+  assert.equal(decodePart('%ZZ'), '%ZZ');
+});
+
+test('externalLink：白名单协议，javascript: 拒绝', () => {
+  assert.equal(externalLink('https://a.b/c'), 'https://a.b/c');
+  assert.equal(externalLink('mailto:a@b.c'), 'mailto:a@b.c');
+  assert.equal(externalLink('javascript:alert(1)'), null);
+  assert.equal(externalLink('not a url'), null);
+});
+
+test('mediaType / localAttachment：SVG 排除在可打开附件之外', () => {
+  assert.equal(mediaType('image/png'), true);
+  assert.equal(mediaType('text/plain'), false);
+  const mime = { '.png': 'image/png', '.svg': 'image/svg+xml', '.txt': 'text/plain' };
+  assert.equal(localAttachment('a.png', (e) => mime[e]), true);
+  assert.equal(localAttachment('a.svg', (e) => mime[e]), false);
+  assert.equal(localAttachment('a.txt', (e) => mime[e]), true);
+});
+
+test('buildNeedleRegex：整词/大小写/元字符转义', () => {
+  const re = buildNeedleRegex('a.c');
+  assert.ok(re.test('a.c'));
+  assert.ok(!re.test('abc'));
+  const whole = buildNeedleRegex('词', { wholeWord: true });
+  assert.ok(whole.test('这是一个 词,有用')); // 两侧无汉字 → 命中
+  assert.ok(!whole.test('词语'));           // 两侧紧贴汉字 → 拒绝
+  const cs = buildNeedleRegex('Abc', { caseSensitive: true });
+  assert.ok(cs.test('Abc'));
+  assert.ok(!cs.test('abc'));
+});
+
+test('createLinkTargetResolver：精确相对路径、wiki 同名兜底、同名优先同目录、外部链接拒绝', () => {
+  const files = [
+    '/root/架构总览.md', '/root/硬件选型.md', '/root/sub/硬件选型.md', '/root/性能测试.md',
+  ];
+  const resolve = createLinkTargetResolver(files);
+  assert.equal(resolve('/root/架构总览.md', '硬件选型.md'), '/root/硬件选型.md');
+  // wiki 名在整个树里找
+  assert.equal(resolve('/root/架构总览.md', '性能测试'), '/root/性能测试.md');
+  // wiki 名在树里找不到 → null
+  assert.equal(resolve('/root/架构总览.md', '软件部署'), null);
+  // 同名优先同目录
+  assert.equal(resolve('/root/sub/监控.md', '硬件选型'), '/root/sub/硬件选型.md');
+  // 外部链接
+  assert.equal(resolve('/root/架构总览.md', 'https://a.b/c.md'), null);
+  // 不存在的文件
+  assert.equal(resolve('/root/架构总览.md', '不存在'), null);
+});
+
+test('slugBase / uniqueSlug：清理特殊字符与去重', () => {
+  assert.equal(slugBase('  Hello, World!  '), 'hello-world');
+  assert.equal(slugBase(''), 'section');
+  const used = new Map();
+  assert.equal(uniqueSlug('a', used), 'a');
+  assert.equal(uniqueSlug('a', used), 'a-1');
+  assert.equal(uniqueSlug('a', used), 'a-2');
+});

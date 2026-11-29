@@ -78,5 +78,7 @@ contextBridge.exposeInMainWorld('mdr', {
     if (!SAFE_EVENTS.has(channel)) return;
     ipcRenderer.on(channel, (e, ...args) => cb(...args));
   },
+  // 测试环境标记（沙盒渲染层拿不到 process.env，由 preload 判定后暴露）
+  isTest: !!(process.env.MDR_TEST || process.env.MDR_TEST_PROFILE),
   ready: () => ipcRenderer.send('renderer:ready'),
 });

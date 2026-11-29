@@ -3,6 +3,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { createHash } from 'node:crypto';
 
 const OUT_DIR = path.join(process.cwd(), '.verify');
 fs.mkdirSync(OUT_DIR, { recursive: true });
@@ -38,11 +39,28 @@ async function evaluate(expr) {
 }
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
+// 不同名截图内容相同 → 视觉验收曾出现过五张一模一样而无人发现，这里直接判失败
+const seenShots = new Map();
 async function shot(name) {
   await sleep(450);
   const r = await send('Page.captureScreenshot', { format: 'png' });
-  fs.writeFileSync(path.join(OUT_DIR, name + '.png'), Buffer.from(r.data, 'base64'));
+  const buf = Buffer.from(r.data, 'base64');
+  const hash = createHash('md5').update(buf).digest('hex');
+  if (seenShots.has(hash)) throw new Error(`截图 ${name} 与 ${seenShots.get(hash)} 内容完全相同——等待的界面状态没有生效`);
+  seenShots.set(hash, name);
+  fs.writeFileSync(path.join(OUT_DIR, name + '.png'), buf);
   console.log('shot:', name);
+}
+// 等状态位真正变化（isDark / currentFile 等），替代拍脑袋的固定 sleep
+async function waitForState(key, value, ms = 4000) {
+  const end = Date.now() + ms;
+  while (Date.now() < end) {
+    const v = await evaluate(`window.__mdrDebug.state()[${JSON.stringify(key)}]`);
+    if (v === value) return true;
+    await sleep(100);
+  }
+  console.log(`⚠ 状态 ${key} 未在 ${ms}ms 内变为 ${JSON.stringify(value)}`);
+  return false;
 }
 async function scrollToId(id) {
   await evaluate(`document.getElementById(${JSON.stringify(id)})?.scrollIntoView({block:'start'})`);
@@ -89,6 +107,7 @@ await shot('17-light-footnote');
 
 // 7. 深色：顶部 + mermaid（验证主题重绘）
 await evaluate(`window.__mdrDebug.setTheme('dark')`);
+await waitForState('isDark', true);
 await sleep(1400);
 await evaluate(`document.querySelector('#content-wrap').scrollTop = 0`);
 await shot('18-dark-top');

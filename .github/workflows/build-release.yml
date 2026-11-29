@@ -3,12 +3,16 @@ name: build-release
 on:
   workflow_dispatch:
   push:
+    branches: [main]
     tags: ['v*']
+  pull_request:
+    branches: [main]
 
 permissions:
   contents: read
 
 jobs:
+  # tag 推送 → 构建 + 附件上传到同名 Release；push/PR → 只做验证（产物无人消费）
   build:
     runs-on: macos-15
     steps:

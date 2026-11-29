@@ -4,6 +4,11 @@ import anchorPlugin from 'markdown-it-anchor';
 import footnotePlugin from 'markdown-it-footnote';
 import taskListsPlugin from 'markdown-it-task-lists';
 import deflistPlugin from 'markdown-it-deflist';
+// 纯函数库：与主进程、node --test 三方共用（见 src/lib/shared.cjs）
+import {
+  nrmPath, preprocessMath, inlineMathEnd, extractFrontMatter, countText,
+  localHref, decodePart, buildNeedleRegex, slugBase, uniqueSlug,
+} from './lib/shared.cjs';
 // highlight.js 用 common 子集 + 本阅读器常见场景的补充语言，全量包拖慢启动
 import hljs from 'highlight.js/lib/common';
 import hljsDockerfile from 'highlight.js/lib/languages/dockerfile';
@@ -45,8 +50,7 @@ const mdr = window.mdr;
 const $ = (sel, root = document) => root.querySelector(sel);
 const $$ = (sel, root = document) => Array.from(root.querySelectorAll(sel));
 const MD_RE = /\.(md|markdown|mdown|mkd|mdx)$/i;
-// Windows 路径统一为正斜杠（与主进程 nrm 对应）
-const nrmPath = (p) => String(p || '').replace(/\\/g, '/');
+// Windows 路径统一为正斜杠（与主进程 nrm 对应）；nrmPath 来自 ./lib/shared.cjs
 
 // ---------- DOM ----------
 const sidebarEl = $('#sidebar');
@@ -119,33 +123,12 @@ function evictDocCache() {
   }
 }
 
-// ---------- YAML front matter ----------
-function extractFrontMatter(src) {
-  if (!/^---\r?\n/.test(src)) return { meta: null, body: src };
-  const rest = src.slice(src.match(/^---\r?\n/)[0].length);
-  const end = rest.search(/^(---|\.\.\.)\r?\n?/m);
-  if (end === -1) return { meta: null, body: src };
-  const meta = rest.slice(0, end);
-  const after = rest.slice(end).replace(/^(---|\.\.\.)\r?\n?/, '');
-  return { meta, body: after.replace(/^\r?\n+/, '') };
-}
 
 // slug 去重（每次渲染重置；保留中文原文，只去掉对 id 有害的字符）
 let slugUsed = new Map();
 function resetSlugs() { slugUsed = new Map(); }
 function slugify(s) {
-  let base = String(s)
-    .trim()
-    .toLowerCase()
-    .replace(/\s+/g, '-')
-    .replace(/["'`/\\?%*:|<>.(){}\[\]$#@!&+=,;~^]/g, '')
-    .replace(/-+/g, '-')
-    .replace(/^-|-$/g, '') || 'section';
-  let id = base;
-  let i = 1;
-  while (slugUsed.has(id)) { id = `${base}-${i}`; i++; }
-  slugUsed.set(id, true);
-  return id;
+  return uniqueSlug(slugBase(s), slugUsed);
 }
 
 // ---------- 路径工具 ----------
@@ -160,26 +143,7 @@ function fileName(p) {
   return i === -1 ? p : p.slice(i + 1);
 }
 
-function decodePart(s) {
-  try { return decodeURIComponent(s); } catch { return s; }
-}
 
-function localHref(href, base) {
-  if (!href) return null;
-  let p = href.trim();
-  if (/^file:/i.test(p)) {
-    try {
-      const u = new URL(p);
-      p = (u.hostname ? '//' + u.hostname : '') + u.pathname.replace(/^\/(?=[a-z]:\/)/i, '');
-    } catch { return null; }
-  } else if (/^\/\//.test(p) || (/^[a-z][a-z\d+.-]*:/i.test(p) && !/^[a-z]:[\\/]/i.test(p))) {
-    return null;
-  }
-  p = nrmPath(decodePart(p));
-  if (!p) return null;
-  if (/^(?:\/|[a-z]:\/)/i.test(p)) return p;
-  return base ? base.replace(/\/$/, '') + '/' + p : null;
-}
 
 // ---------- MarkdownIt ----------
 const md = new MarkdownIt({
@@ -214,76 +178,11 @@ const md = new MarkdownIt({
   },
 });
 
-// 把块级 $$...$$ 公式转换为内部 fence '!mathblock'：
-// breaks:true 会把段落内换行变成 <br>，导致 KaTeX auto-render 无法跨文本节点匹配 $$，
-// 所以在渲染前先做这一步（跳过代码围栏内的内容）。
-// 输出与输入的行数一一对应（$$ 行换成围栏行），这样标题的行号可以直接映射回源文件。
-// 独占一行的单行 $$...$$ 不转换，交给 auto-render 当显示公式处理。
-function preprocessMath(src) {
-  const lines = src.split('\n');
-  const out = [];
-  let inFence = false;
-  let mathBuf = null;
-  const FENCE_RE = /^\s*(`{3,}|~{3,})/;
-  for (const line of lines) {
-    if (mathBuf === null) {
-      if (!inFence && FENCE_RE.test(line)) {
-        inFence = true;
-        out.push(line);
-        continue;
-      }
-      if (inFence) {
-        if (FENCE_RE.test(line)) inFence = false;
-        out.push(line);
-        continue;
-      }
-      // 独占一行的 $$ → 开始/结束块级公式收集
-      if (line.trim() === '$$') {
-        mathBuf = [];
-        continue;
-      }
-      out.push(line);
-    } else {
-      if (line.trim() === '$$') {
-        out.push('```!mathblock');
-        out.push(mathBuf.join('\n'));
-        out.push('```');
-        mathBuf = null;
-        continue;
-      }
-      mathBuf.push(line);
-    }
-  }
-  // 未闭合的 $$：原样输出剩余内容
-  if (mathBuf !== null) {
-    out.push('$$');
-    out.push(...mathBuf);
-  }
-  return out.join('\n');
-}
 md.use(anchorPlugin, { slugify, permalink: false, level: [1, 2, 3, 4, 5, 6] });
 md.use(footnotePlugin);
 md.use(taskListsPlugin);
 md.use(deflistPlugin);
 
-// ---------- 行内公式 $...$ ----------
-// 按 Pandoc / GitHub 的判定规则识别，避免把金额、$变量 当成公式：
-//   开头的 $：后面不能是空白，前面不能是字母数字；
-//   结尾的 $：前面不能是空白，后面不能紧跟字母、数字或 $。
-// 在行内解析阶段完成，这样公式里的 * _ 等字符不会被当成强调/斜体语法。
-function inlineMathEnd(src, start, max) {
-  for (let j = start + 2; j < max; j++) {
-    const c = src[j];
-    if (c === '\\') { j++; continue; }
-    if (c !== '$') continue;
-    // 往后遇到的第一个 $ 必须是合格的结尾，否则就认定不是公式，不再继续找。
-    // 继续找会把"金额 … 公式"之间的整段正文吞进公式里，比如"每月 $5，行内公式 $x$"。
-    const before = src[j - 1];
-    const after = src[j + 1] ?? '';
-    return before !== '$' && !/\s/.test(before) && !/[A-Za-z0-9$]/.test(after) ? j : -1;
-  }
-  return -1;
-}
 function mathInlineRule(state, silent) {
   const src = state.src;
   const start = state.pos;
@@ -1269,6 +1168,9 @@ function restoreScrollFor(p) {
 function applyScrollTarget() {
   if (pendingAnchor) {
     if (scrollToHeading(pendingAnchor, false)) { pendingAnchor = null; return; }
+    // 目标不存在（锚点失效/标题被改）：清掉，避免每次重渲染都重试
+    showToast(`未找到跳转目标 #${pendingAnchor}`);
+    pendingAnchor = null;
   }
   if (!userInteracted && currentFile) {
     contentWrap.scrollTop = restoreScrollFor(currentFile);
@@ -1728,7 +1630,7 @@ async function renderTree() {
   if (!treeRoot) {
     treeRootNameEl.textContent = '';
     treeRootNameEl.title = '';
-    treeEl.innerHTML = '<div class="empty-hint">按 ⇧⌘O 打开文件夹<br>打开文件后自动定位所在目录</div>';
+    treeEl.innerHTML = '<div class="empty-hint">按 ⌥⌘O 打开文件夹<br>打开文件后自动定位所在目录</div>';
     return;
   }
   treeRootNameEl.textContent = fileName(treeRoot);
@@ -1957,7 +1859,11 @@ function searchPrev() {
   focusSearchCurrent();
 }
 
-findInput.addEventListener('input', () => doSearch(findInput.value));
+let findDebounce = null;
+findInput.addEventListener('input', () => {
+  clearTimeout(findDebounce);
+  findDebounce = setTimeout(() => doSearch(findInput.value), 120); // 长文档全树遍历，按键防抖
+});
 findInput.addEventListener('keydown', (e) => {
   if (e.key === 'Enter') { e.preventDefault(); e.shiftKey ? searchPrev() : searchNext(); }
 });
@@ -2008,10 +1914,10 @@ window.addEventListener('mouseup', (e) => {
   else if (e.button === 4) { navGo(false); e.preventDefault(); }
 });
 
-// 演示模式点击翻页（链接/按钮除外）
+// 演示模式点击翻页（链接/按钮/媒体除外——点图开灯箱，不翻页）
 writeEl.addEventListener('click', (e) => {
   if (!presentMode) return;
-  if (e.target.closest('a, button, .col-resizer, .heading-anchor, .section-caret')) return;
+  if (e.target.closest('a, button, img, .md-mermaid, .col-resizer, .heading-anchor, .section-caret')) return;
   presentStep(1);
 });
 
@@ -2158,7 +2064,7 @@ function addCodeCopyButtons() {
   $$('pre', writeEl).forEach((pre) => {
     const code = pre.querySelector('code');
     if (!code || pre.classList.contains('md-mermaid-src') || pre.querySelector('.code-copy-btn')) return;
-      const btn = document.createElement('button');
+    const btn = document.createElement('button');
     btn.className = 'code-copy-btn';
     btn.type = 'button';
     btn.title = '复制代码';
@@ -2347,12 +2253,6 @@ function addHeadingAnchors() {
   });
 }
 
-// ---------- 底部状态栏（字数 / 阅读进度） ----------
-function countText(text) {
-  const cjk = (text.match(/[\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]/g) || []).length;
-  const words = (text.match(/[A-Za-z0-9_'-]+/g) || []).length;
-  return { cjk, words, total: cjk + words, chars: text.replace(/\s/g, '').length };
-}
 function updateFooter() {
   if (!currentFile || (writeEl.hidden && sourceViewEl.hidden)) {
     footerEl.hidden = true;
@@ -2429,7 +2329,7 @@ function updateFocusBlock() {
   (active || focusBlocks[focusBlocks.length - 1])?.classList.add('md-focus');
 }
 
-// ---------- 快速打开（⇧⌘O，仿 Typora Quick Open） ----------
+// ---------- 快速打开（⌥⌘O… 实际绑定 ⇧⌘O；仿 Typora Quick Open） ----------
 function applyTreeWatch() { if (treeRoot) mdr.watchTree(treeRoot); }
 
 function baseQoEntries() {
@@ -2493,7 +2393,7 @@ async function toggleQuickOpen(force) {
     if (!root) {
       qoEntries = [];
       renderQo([]);
-      qoResults.innerHTML = '<div class="qo-hint">先打开一个文件夹（⇧⌘O）再使用快速打开</div>';
+      qoResults.innerHTML = '<div class="qo-hint">先打开一个文件夹（⌥⌘O）再使用快速打开</div>';
     } else {
       qoResults.innerHTML = '<div class="qo-hint">加载中…</div>';
       const r = await mdr.listAllMd(root);
@@ -2567,7 +2467,7 @@ async function runCrossSearch() {
     crossResults.innerHTML = '<div class="empty-hint">（无匹配结果）</div>';
     return;
   }
-  const re = buildNeedleRegex(q);
+  const re = buildNeedleRegex(q, crossOpts, true);
   // 按文件分组渲染（主进程已按选项过滤）
   const groups = new Map();
   for (const m of r.results) {
@@ -2604,16 +2504,6 @@ async function runCrossSearch() {
   }
 }
 
-// 与主进程一致的匹配规则（高亮用，带 g 标志）；正则失效时退回普通文本替换
-function buildNeedleRegex(q, { withG = true } = {}) {
-  const esc = q.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  const body = crossOpts.wholeWord ? `(?<![\\p{L}\\p{N}])${esc}(?![\\p{L}\\p{N}])` : esc;
-  try {
-    return new RegExp(body, (crossOpts.caseSensitive ? '' : 'i') + (withG ? 'g' : '') + 'u');
-  } catch {
-    return new RegExp(esc, (crossOpts.caseSensitive ? '' : 'i') + (withG ? 'g' : ''));
-  }
-}
 
 crossInput.addEventListener('keydown', (e) => {
   if (e.key === 'Enter') { clearTimeout(crossTimer); runCrossSearch(); }
@@ -2771,6 +2661,7 @@ function closeGraph() {
   graphOverlay.hidden = true;
   if (graphSim?.raf) cancelAnimationFrame(graphSim.raf);
   if (graphData) {
+    while (graphLayoutCache.size >= 8) graphLayoutCache.delete(graphLayoutCache.keys().next().value);
     graphLayoutCache.set(graphData.root, new Map(
       [...graphData.nodes].map(([p, n]) => [p, { x: n.x, y: n.y }])));
   }
@@ -3042,6 +2933,7 @@ function switchPanel(tab) {
   for (const t of SIDEBAR_TABS) {
     $(`#tab-${t}`).classList.toggle('active', t === tab);
     $(`#panel-${t}`).classList.toggle('active', t === tab);
+    $(`#tab-${t}`).setAttribute('aria-selected', String(t === tab));
   }
   if (tab === 'outline') outlineEl.focus({ preventScroll: true });
   if (tab === 'links') updateLinksPanel();
@@ -3256,7 +3148,9 @@ function toggleSpeech() {
   const text = (root.innerText || '').trim().slice(0, 40000);
   if (!text) { showToast('当前没有可朗读的内容'); return; }
   const u = new SpeechSynthesisUtterance(text);
-  u.lang = 'zh-CN';
+  // 按内容粗判语言：中文字符占比高用中文语音，否则跟随系统语言
+  const cjkCount = (text.match(/[\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]/g) || []).length;
+  u.lang = cjkCount * 3 >= text.length ? 'zh-CN' : navigator.language || 'zh-CN';
   u.rate = 1;
   u.onerror = () => {};
   speechSynthesis.cancel();
@@ -3373,6 +3267,7 @@ async function init() {
   // Windows：隐藏自绘标题栏（用系统默认标题栏）
   if (/Windows/i.test(navigator.userAgent)) document.body.classList.add('win32');
   cfg = await mdr.getCfg();
+  if (cfg && cfg._corrupt) showToast('配置文件已损坏，本次使用默认设置启动（原文件保留为 config.json.corrupt-*）');
   themeMode = ['light', 'dark'].includes(cfg.theme) ? cfg.theme : 'auto';
   sysDark = mdr.systemDark ? await mdr.systemDark() : window.matchMedia('(prefers-color-scheme: dark)').matches;
   applyTheme();
@@ -3465,6 +3360,18 @@ async function buildExportHtml() {
       try { el.setAttribute(attr, await inlineAsset(value)); } catch {}
     }
   }
+  // 视频/音频的 src 同样内联（导出页 CSP 只放行 data:）；超过 30MB 移除 src 并加注说明
+  for (const el of clone.querySelectorAll('video[src], audio[src]')) {
+    const value = el.getAttribute('src');
+    if (!value || /^data:/i.test(value)) continue;
+    el.removeAttribute('src');
+    if (!value.startsWith('mdr://local/')) continue;
+    try {
+      const blob = await (await fetch(value)).blob();
+      if (blob.size > 30 * 1024 * 1024) { el.setAttribute('data-export-note', '媒体文件过大，未内联进导出 HTML'); continue; }
+      el.setAttribute('src', await inlineAsset(value));
+    } catch {}
+  }
 
   const esc = (s) => s.replace(/[&<>]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;' }[c]));
   // 末尾这几条覆盖规则必须排在主题样式之后并带 !important：
@@ -3491,7 +3398,9 @@ html,body{margin:0;padding:0;height:auto !important;overflow:auto !important;}
 </html>`;
 }
 
-// 供 CDP 自动化验收使用的调试钩子（不影响正常使用）
+// 供 CDP 自动化验收使用的调试钩子：只调用同样的受限 IPC，不构成提权，
+// 但生产构建无需暴露——仅在测试环境挂载（标记由 preload 判定：沙盒渲染层没有 process.env）
+if (mdr.isTest)
 window.__mdrDebug = {
   open: openMarkdown,
   openFolder: setTreeRoot,

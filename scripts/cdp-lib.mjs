@@ -1,7 +1,9 @@
 // cdp-lib.mjs — CDP 调试辅助（connect/ev/shot…），供 regress-cdp 等验收脚本使用
 import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 export const sleep = (ms) => new Promise(r => setTimeout(r, ms));
-export const OUT = '/tmp/mdr-review-out';
+export const OUT = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', '.verify');
 fs.mkdirSync(OUT, { recursive: true });
 export async function connect(port = 9224, timeoutMs = 45000) {
   const t0 = Date.now();

@@ -3,11 +3,11 @@
 // 在文件头部的常量里，按需调整。
 // MDReader 综合回归（重建版，测试文档在 ~/.mdr-test）
 import fs from 'node:fs';
-import { connect, sleep, OUT } from '/tmp/mdr-lib.mjs';
-const { ev, send, shot, errors } = await connect();
+import { connect, sleep, OUT } from './cdp-lib.mjs';
+const { ev, send, shot, errors, close } = await connect(process.env.MDR_TEST_PORT ? Number(process.env.MDR_TEST_PORT) : 9224);
 const step = async (name, fn) => { try { await fn(); } catch (e) { console.log(`!! ${name} 中断: ${e.message}`); } };
-const D = '/Users/eelb1037/.mdr-test/s';
-const L = '/Users/eelb1037/.mdr-test/links';
+const D = process.env.MDR_TEST_DOCS || '/Users/eelb1037/.mdr-test/s'; // 可用环境变量覆盖
+const L = process.env.MDR_TEST_LINKS || '/Users/eelb1037/.mdr-test/links';
 const state = () => ev('window.__mdrDebug.state()');
 const shown = (name) => ev(`(() => { const s = window.__mdrDebug.state(); const w = document.querySelector('#write'); return (s.currentFile || '').split('/').pop() === ${JSON.stringify(name)} && !w.hidden && w.children.length > 0; })()`);
 const openR = async (rel) => { await ev(`window.mdr.openPath(${JSON.stringify(`${D}/${rel}`)})`); for (let t = Date.now(); Date.now() - t < 20000;) { if (await shown(rel.split('/').pop())) return true; await sleep(150); } return false; };
@@ -50,7 +50,7 @@ await step('T7 偏好', async () => {
 });
 await step('T14/T15 checks.md', async () => {
   await openR('checks.md'); await sleep(1200);
-  console.log('T14 代码高亮:', JSON.stringify(await ev(`[...new Set([...document.querySelectorAll('#write pre code')].map((c) => (c.className.match(/language-[\w-]+/) || [''])[0]))].filter(Boolean))`)));
+  console.log('T14 代码高亮:', JSON.stringify(await ev(`[...new Set([...document.querySelectorAll('#write pre code')].map((c) => (c.className.match(/language-[\w-]+/) || [''])[0]))].filter(Boolean)`)));
   console.log('T15 front matter 块:', await ev(`!!document.querySelector('#write .md-meta-block')`), '| h1 行号(0基, 应 5):', await ev(`document.querySelector('#write h1')?.dataset.line`));
   console.log('T15 无来源图片不进灯箱:', await ev(`(() => { const i = [...document.querySelectorAll('#write img')].find((x) => !x.getAttribute('src')); if (!i) return '(无占位图)'; i.click(); return !document.querySelector('#lightbox').hidden; })()`) === false || '(无占位图)');
 });
@@ -117,4 +117,4 @@ await step('T16 设置面板', async () => {
   console.log('T16 Esc 关闭:', await ev(`document.querySelector('#settings').hidden`));
 });
 console.log('运行期错误:', errors.length ? errors.slice(0, 5) : '无');
-app.close();
+close();

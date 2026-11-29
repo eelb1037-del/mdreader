@@ -102,7 +102,7 @@ md-reader/
 │   └── css/night.css     # 深色主题（复刻 Typora Night）
 ├── samples/sample.md     # 覆盖全部渲染元素的验收样例
 ├── scripts/              # 构建/打包/CDP 验收脚本
-└── packaging/            # 打包辅助（Info.plist 扩展、官方主题参考底稿）
+└── packaging/            # 图标源图与生成脚本（generate-icons.sh）、打包辅助
 ```
 
 ## 技术说明
@@ -112,6 +112,7 @@ md-reader/
 - md 内嵌 HTML 经消毒（移除 script/iframe/on* 属性）后渲染。
 - 配置持久化在 `~/Library/Application Support/MDReader/config.json`（上次会话的全部标签页与当前文件、每篇的阅读位置、最近文件、主题、字体、窗口大小、侧栏宽度）。
 - `.md` 文件关联为 `LSHandlerRank=Alternate`：不抢占系统默认打开方式；想设为默认可在 Finder 中右键 .md → 显示简介 → 「打开方式」→ 全部更改。
+- macOS 下关闭所有窗口后应用保留在程序坞（⌘Q 退出）；再次点程序坞图标会恢复上次会话。
 
 ## 已知边界
 

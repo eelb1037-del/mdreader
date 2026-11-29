@@ -27,8 +27,14 @@ cp -R node_modules/electron/dist/Electron.app "$APP"
 # 3. 注入应用源码（Electron 会优先加载 Contents/Resources/app/）
 RES="$APP/Contents/Resources/app"
 mkdir -p "$RES"
-cp main.js preload.js local-access.js package.json "$RES/"
+cp main.js preload.js local-access.js "$RES/"
 cp -R src samples "$RES/"
+# 精简版 package.json：运行时只需要元信息；带 dependencies 会误导维护者以为要装 node_modules
+node -e "
+const fs = require('fs');
+const p = JSON.parse(fs.readFileSync('package.json', 'utf8'));
+fs.writeFileSync(process.argv[1], JSON.stringify({ name: p.name, productName: p.productName, version: p.version, description: p.description, main: p.main, license: p.license, private: true }, null, 2));
+" "$RES/package.json"
 
 # 4. 修改 Info.plist
 PLIST="$APP/Contents/Info.plist"
@@ -72,7 +78,12 @@ if [ -f "packaging/MDReader-dock.png" ]; then
 fi
 
 # 5. ad-hoc 重签名（本地修改过 plist，原签名失效）
+# 固定 designated requirement（按 Bundle ID 匹配）：ad-hoc 签名每次重建 cdhash 都变，
+# 不固定的话 macOS 的「文件和文件夹」TCC 授权会每次重建重弹（同闪记 build.sh 的做法）。
+# 分两步：--deep 给全部嵌套二进制补基础签名，再单独给外层套 DR（--deep 会把 DR 连带
+# 套到 Helper 上，它们的 identifier 与 DR 不符，严格校验会报 nested code invalid）
 codesign --force --deep --sign - "$APP" 2>/dev/null
+codesign --force --sign - --requirements '=designated => identifier "com.local.mdreader"' "$APP" 2>/dev/null
 
 codesign --verify --deep --strict "$APP"
 TEMP_DIR=$(mktemp -d "$APP_DIR/.archive.XXXXXXXX")

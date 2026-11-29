@@ -5,6 +5,9 @@ const fsp = fs.promises;
 const url = require('url');
 const { randomUUID } = require('node:crypto');
 const { absolutePath, within, createLocalAccess } = require('./local-access');
+// 与渲染层、测试三方共用的纯函数库（见 src/lib/shared.cjs）
+const { externalLink, mediaType, localAttachment, createLinkTargetResolver, buildNeedleRegex } = require('./src/lib/shared.cjs');
+const { Readable } = require('node:stream');
 const { version: APP_VERSION } = require('./package.json');
 
 const APP_NAME = 'MDReader';
@@ -50,12 +53,24 @@ let cfg = {
 };
 const configPath = () => path.join(app.getPath('userData'), 'config.json');
 function loadCfg() {
-  try { Object.assign(cfg, JSON.parse(fs.readFileSync(configPath(), 'utf8'))); } catch {}
+  let raw = null;
+  try { raw = fs.readFileSync(configPath(), 'utf8'); } catch { return; }
+  try {
+    Object.assign(cfg, JSON.parse(raw));
+  } catch {
+    // 断电/崩溃留下的半写文件：留档便于排查，本次用默认配置启动（渲染层会 toast 提示）
+    try { fs.renameSync(configPath(), `${configPath()}.corrupt-${Date.now()}`); } catch {}
+    cfg._corrupt = true;
+    console.error('config.json 损坏，已保留副本（.corrupt-*），本次使用默认配置');
+  }
 }
 function saveCfg() {
   try {
     fs.mkdirSync(path.dirname(configPath()), { recursive: true });
-    fs.writeFileSync(configPath(), JSON.stringify(cfg, null, 2));
+    // 临时文件 + rename 原子写；下划线开头的键是运行期标记，不落盘
+    const tmp = `${configPath()}.tmp`;
+    fs.writeFileSync(tmp, JSON.stringify(cfg, (k, v) => (k.startsWith('_') ? undefined : v), 2));
+    fs.renameSync(tmp, configPath());
   } catch {}
 }
 
@@ -82,7 +97,7 @@ function trustedWindow(event) {
   if (!frame || frame.parent || frame.url !== APP_URL) return null;
   return wins.get(event.sender.id) || null;
 }
-let pendingOpen = null; // 启动阶段收到的系统文件打开请求
+let pendingOpen = []; // 启动阶段收到的系统文件打开请求（Finder 多选会有多个）
 
 function sendTo(targetWin, ch, ...args) {
   if (targetWin && !targetWin.isDestroyed()) targetWin.webContents.send(ch, ...args);
@@ -96,6 +111,8 @@ function sendAll(ch, ...args) {
 }
 
 const isMd = (p) => MD_EXTS.has(path.extname(p || '').toLowerCase());
+// 目录树/监听/搜索统一跳过的目录（之前散着三份，watchTree 那份少了几项导致多余刷新）
+const SKIP_DIRS = new Set(['node_modules', '.git', 'dist-out', 'target', '.venv', '__pycache__', 'build']);
 
 // 文件监听按路径共享。轮询文件状态可以识别编辑器的原子保存。
 const fileWatchers = new Map();
@@ -137,8 +154,7 @@ function watchTree(root, win) {
   try {
     let timer;
     const watcher = fs.watch(root, { recursive: true }, (event, filename = '') => {
-      if ((filename || '').split(/[\\/]/).some((part) => part.startsWith('.')
-        || part === 'node_modules' || part === 'dist-out')) return;
+      if ((filename || '').split(/[\\/]/).some((part) => part.startsWith('.') || SKIP_DIRS.has(part))) return;
       clearTimeout(timer);
       timer = setTimeout(() => sendTo(win, 'tree:refresh'), 400);
     });
@@ -194,6 +210,7 @@ async function openPath(rawPath, explicitWin, { scoped = false, anchor = null, r
 }
 
 function addRecent(p) {
+  if (cfg.recent[0] === p) return; // 已是最近项首位，菜单无需重建
   cfg.recent = [p, ...cfg.recent.filter((x) => x !== p)].slice(0, 15);
   saveCfg();
   buildMenu();
@@ -233,21 +250,38 @@ const MIME = {
   '.pdf': 'application/pdf', '.json': 'application/json', '.txt': 'text/plain',
 };
 
-async function serveFile(p, ses, { media = false } = {}) {
+async function serveFile(p, ses, { media = false, req = null } = {}) {
   const type = MIME[path.extname(p).toLowerCase()];
   if (!type || (media && !mediaType(type))) {
     return new Response('unsupported type', { status: 415 });
   }
   try {
-    if (!(await fsp.stat(p)).isFile()) return new Response('not found', { status: 404 });
-    const res = await ses.fetch(url.pathToFileURL(p).toString(), { bypassCustomProtocolHandlers: true });
-    if (!res.ok) return new Response('read error', { status: res.status });
+    const st = await fsp.stat(p);
+    if (!st.isFile()) return new Response('not found', { status: 404 });
     const headers = new Headers({
       'content-type': type,
       'access-control-allow-origin': 'mdr://app',
       'x-content-type-options': 'nosniff',
     });
     if (media) headers.set('content-security-policy', "default-src 'none'; style-src 'unsafe-inline'; sandbox");
+    // 媒体的 Range 请求手动切片：file:// 透传不转发 Range，不处理的话视频进度条拖动失效
+    const range = media && req ? req.headers.get('range') : null;
+    const m = range ? /bytes=(\d*)-(\d*)/.exec(range) : null;
+    if (m) {
+      const size = st.size;
+      let start = m[1] === '' ? null : Number.parseInt(m[1], 10);
+      let end = m[2] === '' ? size - 1 : Math.min(Number.parseInt(m[2], 10), size - 1);
+      if (start === null) start = Math.max(0, size - Number.parseInt(m[2], 10)); // 后缀式 bytes=-N
+      if (Number.isNaN(start) || start > end || start >= size) {
+        return new Response(null, { status: 416, headers: { 'content-range': `bytes */${size}` } });
+      }
+      headers.set('content-range', `bytes ${start}-${end}/${size}`);
+      headers.set('accept-ranges', 'bytes');
+      headers.set('content-length', String(end - start + 1));
+      return new Response(Readable.toWeb(fs.createReadStream(p, { start, end })), { status: 206, headers });
+    }
+    const res = await ses.fetch(url.pathToFileURL(p).toString(), { bypassCustomProtocolHandlers: true });
+    if (!res.ok) return new Response('read error', { status: res.status });
     const len = res.headers.get('content-length');
     if (len) headers.set('content-length', len);
     return new Response(res.body, { headers });
@@ -273,7 +307,7 @@ async function mdrHandler(req, ses, access) {
     }
     if (u.hostname === 'local') {
       const p = await access.resolve(rel);
-      if (p) return serveFile(p, ses, { media: true });
+      if (p) return serveFile(p, ses, { media: true, req });
       return new Response('forbidden', { status: 403 });
     }
   } catch {}
@@ -454,23 +488,6 @@ function popupTreeMenu(win, x, y, info) {
   items.push({ type: 'separator' });
   items.push({ label: '刷新目录树', click: () => sendTo(win, 'tree:refresh') });
   Menu.buildFromTemplate(items).popup({ window: win, x, y });
-}
-
-function externalLink(value) {
-  try {
-    const u = new URL(value);
-    if (['http:', 'https:', 'mailto:', 'tel:'].includes(u.protocol)) return u.href;
-  } catch {}
-  return null;
-}
-
-function mediaType(type) {
-  return typeof type === 'string' && ['image', 'audio', 'video'].includes(type.split('/')[0]);
-}
-
-function localAttachment(p) {
-  const ext = path.extname(p).toLowerCase();
-  return ext === '.pdf' || ext === '.txt' || (ext !== '.svg' && mediaType(MIME[ext]));
 }
 
 function copyImageFile(p) {
@@ -902,7 +919,7 @@ function registerIpc() {
   handle('fs:listAllMd', async (win, rawRoot) => {
     if (!await resolve(win, rawRoot)) return denied;
     const root = nrm(path.resolve(rawRoot));
-    const SKIP = new Set(['node_modules', '.git', 'dist-out', 'target', '.venv', '__pycache__', 'build']);
+    const SKIP = SKIP_DIRS;
     const out = [];
     async function walk(dir, depth) {
       if (depth > 12 || out.length >= 3000) return;
@@ -929,18 +946,9 @@ function registerIpc() {
     const wholeWord = o.wholeWord === true;
     const needle = String(query || '').trim();
     if (!needle) return { ok: true, results: [] };
-    // 整词：两侧不能还有字母/数字（Unicode 属性类，中文同样适用）
-    let re = null;
-    try {
-      const esc = needle.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-      re = new RegExp(wholeWord ? `(?<![\\p{L}\\p{N}])${esc}(?![\\p{L}\\p{N}])` : esc, caseSensitive ? 'u' : 'iu');
-    } catch { re = null; }
-    const needleCmp = caseSensitive ? needle : needle.toLowerCase();
-    const matchLine = (line) => {
-      if (re) { re.lastIndex = 0; return re.test(line); }
-      return (caseSensitive ? line : line.toLowerCase()).includes(needleCmp);
-    };
-    const SKIP = new Set(['node_modules', '.git', 'dist-out', 'target', '.venv', '__pycache__', 'build']);
+    const re = buildNeedleRegex(needle, { caseSensitive, wholeWord });
+    const matchLine = (line) => { re.lastIndex = 0; return re.test(line); };
+    const SKIP = SKIP_DIRS;
     const files = [];
     async function walk(dir, depth) {
       if (depth > 12 || files.length >= 400) return;
@@ -984,7 +992,7 @@ function registerIpc() {
   handle('fs:linkIndex', async (win, rawRoot) => {
     if (!await resolve(win, rawRoot)) return denied;
     const root = nrm(path.resolve(rawRoot));
-    const SKIP = new Set(['node_modules', '.git', 'dist-out', 'target', '.venv', '__pycache__', 'build']);
+    const SKIP = SKIP_DIRS;
     const files = [];
     async function walk(dir, depth) {
       if (depth > 12 || files.length >= 1500) return;
@@ -1000,32 +1008,7 @@ function registerIpc() {
       }
     }
     await walk(root, 0);
-    const fileSet = new Set(files);
-    const byBase = new Map(); // 小写文件名 -> 路径数组（wiki 名解析用）
-    for (const f of files) {
-      const b = path.basename(f).toLowerCase();
-      if (!byBase.has(b)) byBase.set(b, []);
-      byBase.get(b).push(f);
-    }
-    const resolveTarget = (fromPath, raw) => {
-      let t = String(raw || '').trim();
-      if (!t) return null;
-      // 外部链接（http/mailto 等）不算；不误伤 Windows 盘符
-      if (/^[a-z][a-z0-9+.-]*:/i.test(t) && !/^[a-z]:[\\/]/i.test(t)) return null;
-      const hashIdx = t.indexOf('#');
-      if (hashIdx !== -1) t = t.slice(0, hashIdx);
-      try { t = decodeURIComponent(t.trim()); } catch {}
-      if (!t) return null;
-      const hasMdExt = /\.(md|markdown|mdown|mkd|mdx)$/i.test(t);
-      const p = nrm(path.resolve(path.dirname(fromPath), hasMdExt ? t : t + '.md'));
-      if (fileSet.has(p)) return p;
-      // wiki 名按文件名在整个树里找（大小写不敏感；同名优先同目录）
-      const cands = byBase.get(path.basename(p).toLowerCase());
-      if (cands && cands.length) {
-        return cands.find((f) => path.dirname(f) === path.dirname(fromPath)) || cands[0];
-      }
-      return null;
-    };
+    const resolveTarget = createLinkTargetResolver(files);
     const edges = [];
     outer:
     for (const f of files) {
@@ -1106,7 +1089,7 @@ function registerIpc() {
   });
   handle('shell:openPath', async (win, p) => {
     const actual = await resolve(win, p);
-    if (!actual || !localAttachment(actual)) return denied;
+    if (!actual || !localAttachment(actual, (ext) => MIME[ext])) return denied;
     return shell.openPath(actual).then((msg) => (msg ? { ok: false, err: msg } : { ok: true }));
   });
   handle('cfg:get', () => cfg);
@@ -1126,7 +1109,7 @@ function registerIpc() {
       const clean = {};
       let n = 0;
       for (const [k, v] of Object.entries(patch.readPositions)) {
-        if (typeof k === 'string' && k && k.length < 1024 && Number.isFinite(v) && v >= 0 && n < 120) {
+        if (typeof k === 'string' && k && k.length < 1024 && Number.isFinite(v) && v >= 0 && n < 80) {
           clean[k] = Math.min(10_000_000, Math.round(v));
           n++;
         }
@@ -1240,7 +1223,7 @@ if (!gotLock) {
   app.on('open-file', (e, p) => {
     e.preventDefault();
     if (app.isReady() && wins.size) openPath(p);
-    else pendingOpen = p;
+    else pendingOpen.push(p);
   });
 
   protocol.registerSchemesAsPrivileged([
@@ -1267,10 +1250,11 @@ if (!gotLock) {
       if (cfg.userTheme) return;
       for (const w of wins.values()) if (!w.isDestroyed()) w.setBackgroundColor(windowBackgroundColor());
     });
-    const initialPath = findMdArg(process.argv) || pendingOpen;
-    pendingOpen = null;
-    const win = createWindow({ restore: !initialPath });
-    if (initialPath) openPath(initialPath, win);
+    const argPath = findMdArg(process.argv);
+    const pending = pendingOpen.splice(0);
+    const win = createWindow({ restore: !(argPath || pending.length) });
+    if (argPath) openPath(argPath, win);
+    for (const p of pending) openPath(p, win);
   });
 
   app.on('activate', () => {
@@ -1281,5 +1265,6 @@ if (!gotLock) {
       if (w && !w.isDestroyed()) { w.show(); w.focus(); }
     }
   });
-  app.on('window-all-closed', () => app.quit());
+  // macOS 惯例：关完所有窗口留在程序坞，⌘Q 才真正退出（activate 里无窗口则新建）
+  app.on('window-all-closed', () => { if (!isMac) app.quit(); });
 }
