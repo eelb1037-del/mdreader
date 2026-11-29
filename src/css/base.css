@@ -369,9 +369,11 @@ html.is-dark .tree-row.is-dir .row-icon { color: #8aa3bd; }
   flex: none;
   font-size: 10px;
   color: var(--side-text-dim);
-  opacity: 0.85;
+  opacity: 0; /* 与折叠三角一致：悬停才显示，保持大纲干净的纯文字观感 */
+  transition: opacity 0.15s;
 }
-.outline-item.active .o-caret,
+.outline-item:hover .o-count { opacity: 0.85; }
+.outline-item.active .o-caret { color: var(--side-active-text); }
 .outline-item.active .o-count { color: var(--side-active-text); opacity: 0.75; }
 .outline-item.lv1 { font-weight: 600; padding-left: 10px; }
 .outline-item.lv2 { padding-left: 24px; }
@@ -708,10 +710,12 @@ body.user-theme .tabbar-list { background: transparent; }
   color: var(--side-text-dim);
   background: transparent;
   z-index: 50;
+  transition: opacity 0.45s ease;
   user-select: none;
   pointer-events: auto;
   font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif;
 }
+#footer.faded { opacity: 0; pointer-events: none; }
 #footer[hidden] { display: none; }
 
 /* ---------- 快速打开（⌘P，仿 Typora Quick Open） ---------- */

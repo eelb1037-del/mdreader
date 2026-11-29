@@ -1063,7 +1063,7 @@ function renderOutline() {
 
     const count = document.createElement('span');
     count.className = 'o-count';
-    count.textContent = fmtCount(it.words);
+    count.textContent = it.words > 0 ? fmtCount(it.words) : ''; // 纯图表节显示 0 没有意义，留空
 
     row.appendChild(caret);
     row.appendChild(text);
@@ -1981,6 +1981,20 @@ document.addEventListener('keydown', (e) => {
     else if (!qoEl.hidden) toggleQuickOpen(false);
     else if (!findBarEl.hidden) toggleFindBar(false);
   }
+  // 空格翻页（阅读器核心键位：空格下翻一屏，⇧空格上翻）。
+  // 输入框/大纲键盘导航/任何浮层打开时不接管；演示模式在上方分支已处理。
+  if (e.key === ' ' && !e.ctrlKey && !e.metaKey && !e.altKey && !presentMode) {
+    const t = e.target;
+    const inField = !!(t && (t.closest('input, textarea, select, [contenteditable="true"], #outline')
+      || t.isContentEditable));
+    const modalOpen = !lightboxEl.hidden || graphOpen || !settingsEl.hidden || !qoEl.hidden;
+    if (!inField && !modalOpen && currentFile && !writeEl.hidden) {
+      e.preventDefault();
+      userInteracted = true;
+      const page = Math.max(80, contentWrap.clientHeight - 90); // 留 90px 上下文衔接
+      contentWrap.scrollBy({ top: e.shiftKey ? -page : page, behavior: 'auto' });
+    }
+  }
   // 灯箱打开时 ←/→ 切换图片
   if (!lightboxEl.hidden && !lightboxEl.matches('[hidden]')) {
     if (e.key === 'ArrowLeft') { lbStep(-1); e.preventDefault(); }
@@ -2027,8 +2041,21 @@ function schedulePosSave() {
   clearTimeout(posSaveTimer);
   posSaveTimer = setTimeout(saveReadPositions, 800);
 }
+// 状态栏「滚动浮现、停止 2 秒后淡出」（macOS 原生风格；Typora 无状态栏，保持界面干净）
+let footerFadeTimer = null;
+function wakeFooter() {
+  if (footerEl.hidden) return;
+  footerEl.classList.remove('faded');
+  clearTimeout(footerFadeTimer);
+  footerFadeTimer = setTimeout(() => footerEl.classList.add('faded'), 2000);
+}
 contentWrap.addEventListener('scroll', () => {
-  if (currentFile) { scrollMemory.set(currentFile, contentWrap.scrollTop); schedulePosSave(); }
+  if (currentFile) {
+    scrollMemory.set(currentFile, contentWrap.scrollTop);
+    schedulePosSave();
+    wakeFooter();
+    updateFooterProgress();
+  }
 }, { passive: true });
 
 // ---------- 链接 hover 浮条（Typora behavior：左下角显示目标地址） ----------
@@ -2327,8 +2354,14 @@ function countText(text) {
   return { cjk, words, total: cjk + words, chars: text.replace(/\s/g, '').length };
 }
 function updateFooter() {
-  if (!currentFile || (writeEl.hidden && sourceViewEl.hidden)) { footerEl.hidden = true; return; }
+  if (!currentFile || (writeEl.hidden && sourceViewEl.hidden)) {
+    footerEl.hidden = true;
+    clearTimeout(footerFadeTimer);
+    footerEl.classList.remove('faded');
+    return;
+  }
   footerEl.hidden = false;
+  wakeFooter();
   const text = sourceMode ? (sourceViewEl.textContent || '') : bodyTextForCount();
   const c = countText(text);
   const minutes = Math.max(1, Math.round(c.total / 400));
@@ -3029,11 +3062,6 @@ $('#btn-copy-outline').addEventListener('click', () => {
   );
 });
 
-$('#btn-refresh-tree').addEventListener('click', () => {
-  dirCache.clear();
-  mdIndexCache.clear();
-  renderTree();
-});
 $('#btn-open-folder').addEventListener('click', () => mdr.openFolderDlg());
 $('#btn-sort').addEventListener('click', () => {
   cfg.treeSort = cfg.treeSort === 'name' ? 'mtime' : 'name';

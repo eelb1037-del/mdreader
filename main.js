@@ -450,6 +450,9 @@ function popupTreeMenu(win, x, y, info) {
     items.push({ type: 'separator' });
     items.push({ label: '复制路径', click: () => clipboard.writeText(info.path) });
   }
+  // 手动刷新（文件树平时靠 watch 自动刷新，这个兜底给网络盘等 watch 不灵的场景）
+  items.push({ type: 'separator' });
+  items.push({ label: '刷新目录树', click: () => sendTo(win, 'tree:refresh') });
   Menu.buildFromTemplate(items).popup({ window: win, x, y });
 }
 
