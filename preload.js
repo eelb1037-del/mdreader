@@ -42,7 +42,9 @@ contextBridge.exposeInMainWorld('mdr', {
   // 文件系统
   readFile: (p) => ipcRenderer.invoke('fs:readFile', p),
   listDir: (p) => ipcRenderer.invoke('fs:listDir', p),
-  listAllMd: (root) => ipcRenderer.invoke('fs:listAllMd', root),
+  listAllMd: (root, opts) => ipcRenderer.invoke('fs:listAllMd', root, opts),
+  // PDF：只取 stat（revision/size），文件本身由 mdr://local 整体 fetch 给 pdf.js
+  pdfInfo: (p) => ipcRenderer.invoke('fs:pdfInfo', p),
   searchFolder: (root, query, opts) => ipcRenderer.invoke('fs:searchFolder', root, query, opts),
   linkIndex: (root) => ipcRenderer.invoke('fs:linkIndex', root),
   watchTree: (p) => ipcRenderer.invoke('app:watchTree', p),

@@ -7,7 +7,7 @@ import deflistPlugin from 'markdown-it-deflist';
 // 纯函数库：与主进程、node --test 三方共用（见 src/lib/shared.cjs）
 import {
   nrmPath, preprocessMath, inlineMathEnd, extractFrontMatter, countText,
-  localHref, decodePart, buildNeedleRegex, slugBase, uniqueSlug,
+  localHref, decodePart, buildNeedleRegex, slugBase, uniqueSlug, fileKind, parsePdfAnchor,
 } from './lib/shared.cjs';
 // highlight.js 用 common 子集 + 本阅读器常见场景的补充语言，全量包拖慢启动
 import hljs from 'highlight.js/lib/common';
@@ -75,6 +75,22 @@ const qoResults = $('#qo-results');
 const tabbarEl = $('#tabbar');
 const titlebarTitleEl = $('#titlebar-title');
 const linkPreviewEl = $('#link-preview');
+// PDF 查看器（pdf.js 组件版）：首次打开 PDF 才动态加载 src/pdf-view.js，不拖慢 md 冷启动
+const pdfScrollEl = $('#pdf-scroll');
+const pdfBoxEl = $('#pdf-box'); // 显隐在这一层（#pdf-scroll 是 pdf.js 要求的绝对定位滚动容器）
+const pdfToolbarEl = $('#pdf-toolbar');
+let pdfView = null; // 动态加载后的模块命名空间（open/hide/find/zoomBy/…）
+let activeKind = 'md'; // 内容区当前显示的是 md 正文还是 pdf 页面
+let pdfPage = 0;
+let pdfPages = 0;
+let pdfOutlinePinned = null; // 刚点击的书签 id：同一页有多条书签时保持它高亮
+let pdfPinUntil = 0; // 钉住宽限期：滚动到目标页途中会先经过中间页，这段时间内的页码变化不解锁
+async function getPdfView() {
+  pdfView ||= await import('./pdf-view.js');
+  return pdfView;
+}
+// 当前的滚动容器：md 在 #content-wrap，pdf 在 #pdf-scroll（两者都是 flex:1 + overflow:auto）
+const activeScroller = () => (activeKind === 'pdf' ? pdfScrollEl : contentWrap);
 
 // ---------- 状态 ----------
 let cfg = null;
@@ -907,7 +923,7 @@ const fmtCount = (n) => (n >= 1000 ? `${(n / 1000).toFixed(1).replace(/\.0$/, ''
 function renderOutline() {
   outlineEl.innerHTML = '';
   if (!outlineItems.length) {
-    outlineEl.innerHTML = '<div class="empty-hint">（本文档没有标题）</div>';
+    outlineEl.innerHTML = `<div class="empty-hint">（本文档没有${activeKind === 'pdf' ? '书签' : '标题'}）</div>`;
     visibleOutlineIds = [];
     updateCrumb(null);
     return;
@@ -956,13 +972,16 @@ function renderOutline() {
     const text = document.createElement('span');
     text.className = 'o-text';
     text.textContent = it.text;
-    row.title = it.hasChildren
-      ? `${it.text}（含子级约 ${fmtCount(it.words)} 字，不含代码/图表/公式）`
-      : `${it.text}（约 ${fmtCount(it.words)} 字，不含代码/图表/公式）`;
+    row.title = it.pdf
+      ? `${it.text}${it.page ? `（第 ${it.page} 页）` : ''}`
+      : it.hasChildren
+        ? `${it.text}（含子级约 ${fmtCount(it.words)} 字，不含代码/图表/公式）`
+        : `${it.text}（约 ${fmtCount(it.words)} 字，不含代码/图表/公式）`;
 
     const count = document.createElement('span');
     count.className = 'o-count';
-    count.textContent = it.words > 0 ? fmtCount(it.words) : ''; // 纯图表节显示 0 没有意义，留空
+    // PDF 书签右侧显示页码；md 显示字数（纯图表节显示 0 没有意义，留空）
+    count.textContent = it.pdf ? (it.page ? `p.${it.page}` : '') : it.words > 0 ? fmtCount(it.words) : '';
 
     row.appendChild(caret);
     row.appendChild(text);
@@ -977,7 +996,7 @@ function renderOutline() {
   }
   outlineEl.appendChild(frag);
   markOutlineSelection();
-  updateOutlineActive();
+  if (activeKind === 'pdf') updatePdfOutlineActive(); else updateOutlineActive();
 }
 
 function toggleOutlineCollapse(id) {
@@ -1054,6 +1073,14 @@ function processTocPlaceholder() {
 
 // 只在正文里找目标（文档里某个标题的 id 可能和界面元素的 id 重名，如 "outline"）
 function scrollToHeading(id, smooth) {
+  // PDF：id 是书签项，跳转由 pdf-view 处理（含命名目标与页面坐标）
+  if (activeKind === 'pdf') {
+    // 钉住后立即刷新：目标页就是当前页时不会触发 pagechanging，否则点击行得不到高亮
+    pdfOutlinePinned = id;
+    pdfPinUntil = Date.now() + 1500;
+    updatePdfOutlineActive();
+    return pdfView ? pdfView.scrollToOutlineItem(id) : false;
+  }
   const el = writeEl.querySelector(`[id="${CSS.escape(id)}"]`);
   if (!el) return false;
   unfoldAncestorsOf(el);
@@ -1081,6 +1108,7 @@ contentWrap.addEventListener('scroll', () => {
 
 function updateOutlineActive() {
   if (!outlineItems.length) { updateCrumb(null); return; }
+  if (activeKind === 'pdf') return; // PDF 的当前书签由页码变化（onPageChange）驱动
   // 文档不可见时量到的位置全是 0，算出来的结果没有意义，等它显示后再算
   if (writeEl.hidden || sourceMode) return;
   const base = contentWrap.getBoundingClientRect().top + 90;
@@ -1179,6 +1207,7 @@ function applyScrollTarget() {
 }
 
 async function renderFile(p, anchor = null) {
+  if (fileKind(p) === 'pdf') return renderPdf(p, anchor);
   const seq = ++renderSeq;
   requestedFile = p;
   try { if ('speechSynthesis' in window) speechSynthesis.cancel(); } catch {} // 换文档时停止上一篇的朗读
@@ -1199,6 +1228,7 @@ async function renderFile(p, anchor = null) {
   // ---------- 缓存命中：零重绘直接挂回 ----------
   const cached = docCache.get(p);
   if (cached && cached.container && cached.revision === res.revision) {
+    hidePdfSurface();
     parkCurrentDoc();
     userInteracted = false;
     currentFile = p;
@@ -1239,6 +1269,7 @@ async function renderFile(p, anchor = null) {
   }
 
   // ---------- 常规渲染 ----------
+  hidePdfSurface();
   parkCurrentDoc();
   userInteracted = false;
   currentFile = p;
@@ -1341,6 +1372,120 @@ async function renderFile(p, anchor = null) {
   evictDocCache();
 }
 
+// ---------- PDF（pdf.js 组件版查看器；只取 stat，文件由 mdr://local 整体 fetch） ----------
+// pdf-view.js 通过这个 host 接口回调阅读器；不直接碰渲染层的其余状态
+const pdfHost = {
+  toast: showToast,
+  getCfg: () => cfg,
+  setCfg: (patch) => mdr.setCfg(patch),
+  openExternal: (u) => mdr.openExternal(u),
+  onPageChange: (page, total) => {
+    if (activeKind !== 'pdf') return;
+    pdfPage = page;
+    pdfPages = total;
+    updatePdfOutlineActive();
+    updateFooter();
+  },
+  onFindCount: (cur, total) => {
+    if (activeKind !== 'pdf') return;
+    findCountEl.textContent = total > 0 ? `${cur}/${total}` : '0/0';
+  },
+};
+
+async function renderPdf(p, anchor = null) {
+  const seq = ++renderSeq;
+  requestedFile = p;
+  try { if ('speechSynthesis' in window) speechSynthesis.cancel(); } catch {}
+  const res = await mdr.pdfInfo(p);
+  if (seq !== renderSeq) return;
+  requestedFile = null;
+  followSearchHit = false;
+  if (!res.ok) {
+    showToast(`文件无法读取或已删除：${fileName(p)}`);
+    if (openTabs.includes(p)) closeTab(p);
+    return;
+  }
+  mdr.activateTab(p);
+  // 从 md 切过来：先把正文停进缓存，再切换内容区（切回时零重绘）
+  if (activeKind !== 'pdf') parkCurrentDoc();
+  activeKind = 'pdf';
+  userInteracted = false;
+  currentFile = p;
+  currentDir = nrmPath(res.dir);
+  rawContent = null;
+  pendingAnchor = null;
+  sourceMode = false; // 源码模式对 PDF 无意义；回到 md 时按渲染视图显示
+  clearSearch();
+  welcomeEl.classList.remove('show');
+  writeEl.hidden = true;
+  sourceViewEl.hidden = true;
+  contentWrap.hidden = true; // md 的滚动容器整体让位（否则它会占着 flex 空间把 PDF 挤到底部）
+  pdfBoxEl.hidden = false;
+  pdfToolbarEl.hidden = false;
+  document.title = fileName(p);
+  titlebarTitleEl.textContent = fileName(p);
+  titlebarTitleEl.title = p;
+  crumbEl.hidden = true; // 面包屑是 md 的标题链，PDF 不适用
+  const view = await getPdfView();
+  if (seq !== renderSeq) return;
+  const savedTop = scrollMemory.get(p) ?? (cfg && cfg.readPositions ? cfg.readPositions[p] : 0) ?? 0;
+  const info = await view.open(p, { revision: res.revision }, pdfHost, {
+    scrollTop: savedTop, anchorPage: parsePdfAnchor(anchor),
+  });
+  if (seq !== renderSeq) return;
+  pdfPage = info?.page || 0;
+  pdfPages = info?.pages || 0;
+  // PDF 的"大纲" = 书签：复用大纲面板的行/键盘导航/过滤，右侧显示页码
+  outlineItems = (info?.outline || []).map((it, i) => ({
+    id: it.id, level: it.level, text: it.text, page: it.page, el: null, words: 0, hasChildren: it.hasChildren, end: i + 1, pdf: true,
+  }));
+  outlineSel = null;
+  pdfOutlinePinned = null;
+  renderOutline();
+  updateFooter();
+  if (!findBarEl.hidden) doSearch(findInput.value);
+  ensureVisibleInTree(p);
+  syncTreeActive(p);
+  if (!openTabs.includes(p)) openTabs.push(p);
+  updateTabBar();
+  updateLinksPanel();
+}
+
+// 从 PDF 切回 md / 欢迎页：收起查看器（canvas 交给 pdf-view 释放）
+function hidePdfSurface() {
+  if (activeKind !== 'pdf') return;
+  activeKind = 'md';
+  pdfBoxEl.hidden = true;
+  pdfToolbarEl.hidden = true;
+  contentWrap.hidden = false;
+  if (pdfView) pdfView.hide();
+}
+
+// PDF：当前书签 = 页码不超过当前页的最后一条（书签按文档顺序排列，折叠隐藏的行不高亮）
+function updatePdfOutlineActive() {
+  $$('#outline .outline-item.active').forEach((x) => x.classList.remove('active'));
+  if (!outlineItems.length || !pdfPage) return;
+  let active = null;
+  const pinned = pdfOutlinePinned && outlineItems.find((it) => it.id === pdfOutlinePinned);
+  if (pinned) {
+    if (pinned.page !== pdfPage && Date.now() > pdfPinUntil) pdfOutlinePinned = null; // 已停在别的页：回到"跟随页码"
+    else active = pinned.id;
+  }
+  if (!active) {
+    for (const it of outlineItems) {
+      if (!it.page) continue;
+      if (it.page <= pdfPage) active = it.id; else break;
+    }
+  }
+  if (!active) return;
+  const row = outlineEl.querySelector(`.outline-item[data-id="${CSS.escape(active)}"]`);
+  if (!row) return;
+  row.classList.add('active');
+  const r = row.getBoundingClientRect();
+  const box = outlineEl.getBoundingClientRect();
+  if (r.top < box.top || r.bottom > box.bottom) outlineEl.scrollTop += r.top - box.top - box.height / 3;
+}
+
 function syncTreeActive(p) {
   $$('#file-tree .tree-row').forEach((r) => r.classList.toggle('active', r.dataset.path === p));
 }
@@ -1437,7 +1582,7 @@ function switchTab(p) {
     if (requestedFile) { renderSeq++; requestedFile = null; }
     return;
   }
-  if (currentFile) scrollMemory.set(currentFile, contentWrap.scrollTop);
+  if (currentFile) scrollMemory.set(currentFile, activeScroller().scrollTop);
   renderFile(p);
 }
 
@@ -1458,10 +1603,13 @@ function closeTab(p) {
   if (closedTabs.length > 12) closedTabs.shift();
   scrollMemory.delete(p);
   docCache.delete(p); // 释放缓存
+  if (pdfView) pdfView.invalidate(p); // PDF 文档对象与 worker 线程一并释放
   if (p === currentFile) {
     const next = openTabs[Math.min(idx, openTabs.length - 1)];
     if (next) { switchTab(next); return; }
     // 所有标签都关闭 → 回到欢迎页
+    hidePdfSurface();
+    activeKind = null;
     writeEl.replaceChildren(); // 直接清空（缓存条目已删，勿再 park）
     currentFile = null;
     currentDir = null;
@@ -1507,11 +1655,11 @@ function navGo(back) {
   const other = back ? navFwd : navBack;
   if (!stack.length || !currentFile) return;
   const entry = stack.pop();
-  other.push({ file: currentFile, scroll: contentWrap.scrollTop });
+  other.push({ file: currentFile, scroll: activeScroller().scrollTop });
   if (entry.file === currentFile) {
     // 同页锚点跳转：直接回滚
     userInteracted = true;
-    contentWrap.scrollTop = entry.scroll ?? 0;
+    activeScroller().scrollTop = entry.scroll ?? 0;
     return;
   }
   navLock = true;
@@ -1521,7 +1669,7 @@ function navGo(back) {
 
 function pushNavSamePage() {
   if (!currentFile || navLock) return;
-  recordNav({ file: currentFile, scroll: contentWrap.scrollTop });
+  recordNav({ file: currentFile, scroll: activeScroller().scrollTop });
 }
 
 function openMarkdown(p, anchor, recent = false) {
@@ -1536,6 +1684,8 @@ function openMarkdown(p, anchor, recent = false) {
 // ---------- 文件树 ----------
 const ICON_DIR_SVG = '<svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round"><path d="M1.5 3.5c0-.6.4-1 1-1h3.2l1.4 1.6h7.4c.6 0 1 .4 1 1v7.4c0 .6-.4 1-1 1H2.5c-.6 0-1-.4-1-1v-8z"/></svg>';
 const ICON_FILE_SVG = '<svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round"><path d="M4 1.5h5L13 5.5v9c0 .6-.4 1-1 1H4c-.6 0-1-.4-1-1v-12c0-.6.4-1 1-1z"/><path d="M9 1.5v4h4"/></svg>';
+// PDF：同一张文件轮廓，折角里多一道"页"线，配合 .is-pdf 的暖色区分
+const ICON_PDF_SVG = '<svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round"><path d="M4 1.5h5L13 5.5v9c0 .6-.4 1-1 1H4c-.6 0-1-.4-1-1v-12c0-.6.4-1 1-1z"/><path d="M9 1.5v4h4"/><path d="M5.5 9h5M5.5 11.5h5" stroke-linecap="round"/></svg>';
 
 function persistExpanded() {
   mdr.setCfg({ expandedDirs: [...expandedDirs] });
@@ -1562,7 +1712,7 @@ async function loadDir(p) {
 async function renderDir(dirPath, container, depth) {
   const entries = sortEntries(await loadDir(dirPath));
   if (!entries.length && depth === 0) {
-    container.innerHTML = '<div class="empty-hint">（此文件夹没有 Markdown 文件）</div>';
+    container.innerHTML = '<div class="empty-hint">（此文件夹没有 Markdown 或 PDF 文件）</div>';
   }
   for (const en of entries) {
     const row = document.createElement('div');
@@ -1607,13 +1757,14 @@ async function renderDir(dirPath, container, depth) {
       row.appendChild(caret);
       const icon = document.createElement('span');
       icon.className = 'row-icon';
-      icon.innerHTML = ICON_FILE_SVG;
+      icon.innerHTML = en.kind === 'pdf' ? ICON_PDF_SVG : ICON_FILE_SVG;
       row.appendChild(icon);
       const name = document.createElement('span');
       name.className = 'name';
       name.textContent = en.name;
       row.appendChild(name);
       row.addEventListener('click', () => openMarkdown(en.path));
+      if (en.kind === 'pdf') row.classList.add('is-pdf');
       row.addEventListener('contextmenu', (e) => {
         e.preventDefault();
         mdr.showTreeMenu(e.screenX, e.screenY, { path: en.path, isDir: false });
@@ -1792,6 +1943,7 @@ function toggleFindBar(force) {
 }
 
 function clearSearch() {
+  if (activeKind === 'pdf' && pdfView) pdfView.find('', { close: true }); // 交给 pdf.js 清掉高亮
   if (hasHighlightApi) {
     CSS.highlights.delete('mdr-search');
     CSS.highlights.delete('mdr-search-cur');
@@ -1802,6 +1954,12 @@ function clearSearch() {
 }
 
 function doSearch(q) {
+  // PDF：全书搜索由 pdf.js 的 PDFFindController 负责（文本层高亮 + 自动滚到命中项）
+  if (activeKind === 'pdf') {
+    if (!q || findBarEl.hidden) { if (pdfView) pdfView.find('', { close: true }); findCountEl.textContent = '0/0'; return; }
+    if (pdfView) pdfView.find(q);
+    return;
+  }
   clearSearch();
   const container = sourceMode ? sourceViewEl : writeEl;
   if (!q || container.hidden || !hasHighlightApi) return;
@@ -1849,11 +2007,13 @@ function focusSearchCurrent() {
 }
 
 function searchNext() {
+  if (activeKind === 'pdf') { if (pdfView) pdfView.find(findInput.value, { again: true }); return; }
   if (!searchRanges.length) return;
   searchIdx = (searchIdx + 1) % searchRanges.length;
   focusSearchCurrent();
 }
 function searchPrev() {
+  if (activeKind === 'pdf') { if (pdfView) pdfView.find(findInput.value, { again: true, previous: true }); return; }
   if (!searchRanges.length) return;
   searchIdx = (searchIdx - 1 + searchRanges.length) % searchRanges.length;
   focusSearchCurrent();
@@ -1894,11 +2054,14 @@ document.addEventListener('keydown', (e) => {
     const inField = !!(t && (t.closest('input, textarea, select, [contenteditable="true"], #outline')
       || t.isContentEditable));
     const modalOpen = !lightboxEl.hidden || graphOpen || !settingsEl.hidden || !qoEl.hidden;
-    if (!inField && !modalOpen && currentFile && !writeEl.hidden) {
+    const scroller = activeScroller();
+    const docVisible = activeKind === 'pdf' ? !pdfBoxEl.hidden : !writeEl.hidden;
+    if (!inField && !modalOpen && currentFile && docVisible) {
       e.preventDefault();
       userInteracted = true;
-      const page = Math.max(80, contentWrap.clientHeight - 90); // 留 90px 上下文衔接
-      contentWrap.scrollBy({ top: e.shiftKey ? -page : page, behavior: 'auto' });
+      if (activeKind === 'pdf') pdfOutlinePinned = null;
+      const page = Math.max(80, scroller.clientHeight - 90); // 留 90px 上下文衔接
+      scroller.scrollBy({ top: e.shiftKey ? -page : page, behavior: 'auto' });
     }
   }
   // 灯箱打开时 ←/→ 切换图片
@@ -1958,6 +2121,17 @@ function wakeFooter() {
 contentWrap.addEventListener('scroll', () => {
   if (currentFile) {
     scrollMemory.set(currentFile, contentWrap.scrollTop);
+    schedulePosSave();
+    wakeFooter();
+    updateFooterProgress();
+  }
+}, { passive: true });
+// 用户主动滚动 PDF（滚轮）→ 书签钉住解除，活动行回到跟随页码
+pdfScrollEl.addEventListener('wheel', () => { pdfOutlinePinned = null; }, { passive: true });
+// PDF 滚动容器：阅读位置按 scrollTop 记（和 md 同一套 scrollMemory / 跨重启持久化）
+pdfScrollEl.addEventListener('scroll', () => {
+  if (currentFile && activeKind === 'pdf') {
+    scrollMemory.set(currentFile, pdfScrollEl.scrollTop);
     schedulePosSave();
     wakeFooter();
     updateFooterProgress();
@@ -2048,7 +2222,8 @@ writeEl.addEventListener('click', (e) => {
   const hash = hashIdx === -1 ? null : decodePart(href.slice(hashIdx + 1));
   const abs = localHref(filePart, currentDir);
   if (!abs) return;
-  if (MD_RE.test(abs)) openMarkdown(abs, hash);
+  // md 与 pdf 都在应用内的标签页里打开；其余本地文件交给系统应用
+  if (MD_RE.test(abs) || fileKind(abs) === 'pdf') openMarkdown(abs, hash);
   else mdr.openSystem(abs).then((r) => { if (!r.ok) showToast(r.err); });
 });
 
@@ -2254,6 +2429,15 @@ function addHeadingAnchors() {
 }
 
 function updateFooter() {
+  if (activeKind === 'pdf') {
+    if (!currentFile || pdfBoxEl.hidden) { footerEl.hidden = true; return; }
+    footerEl.hidden = false;
+    wakeFooter();
+    footerWordsEl.textContent = pdfPages ? `PDF · ${pdfPages} 页 · 第 ${pdfPage} 页` : 'PDF';
+    footerWordsEl.title = 'PDF 文档（pdf.js 渲染，可选中文字）';
+    updateFooterProgress();
+    return;
+  }
   if (!currentFile || (writeEl.hidden && sourceViewEl.hidden)) {
     footerEl.hidden = true;
     clearTimeout(footerFadeTimer);
@@ -2272,6 +2456,10 @@ function updateFooter() {
   updateFooterProgress();
 }
 function updateFooterProgress() {
+  if (activeKind === 'pdf') {
+    footerProgressEl.textContent = `${pdfPages ? Math.min(100, Math.round(pdfPage / pdfPages * 100)) : 0}%`;
+    return;
+  }
   const max = contentWrap.scrollHeight - contentWrap.clientHeight;
   const pct = max > 0 ? Math.min(100, Math.round((contentWrap.scrollTop / max) * 100)) : 100;
   footerProgressEl.textContent = `${pct}%`;
@@ -2279,6 +2467,7 @@ function updateFooterProgress() {
 
 // ---------- 源代码模式（⌘/，带语法着色，位置保持——同 Typora） ----------
 function setSourceMode(on) {
+  if (activeKind === 'pdf') return; // 源码模式只对 md 有意义
   if (on && !rawContent) return;
   // 两种视图的长度不同，按"读到了全文的百分之多少"把阅读位置带过去（同 Typora）
   const maxBefore = contentWrap.scrollHeight - contentWrap.clientHeight;
@@ -2396,7 +2585,7 @@ async function toggleQuickOpen(force) {
       qoResults.innerHTML = '<div class="qo-hint">先打开一个文件夹（⌥⌘O）再使用快速打开</div>';
     } else {
       qoResults.innerHTML = '<div class="qo-hint">加载中…</div>';
-      const r = await mdr.listAllMd(root);
+      const r = await mdr.listAllMd(root, { includePdf: true }); // 快速打开也列 PDF
       qoEntries = r.ok ? r.entries.slice(0, 3000) : [];
       renderQo(baseQoEntries());
     }
@@ -3094,6 +3283,11 @@ let zoomAcc = 0, zoomSaveTimer = null;
 window.addEventListener('wheel', (e) => {
   if (!e.ctrlKey || !e.deltaY) return;
   e.preventDefault();
+  // PDF 标签：⌘+滚轮 / 触控板捏合 → 缩放页面（按增量连续缩放，和 md 的字号缩放互不干扰）
+  if (activeKind === 'pdf') {
+    if (pdfView) pdfView.zoomBy(Math.exp(-e.deltaY * 0.0025));
+    return;
+  }
   let steps;
   if (Math.abs(e.deltaY) >= WHEEL_STEP) { steps = Math.trunc(e.deltaY / WHEEL_STEP); zoomAcc = 0; }
   else {
@@ -3117,6 +3311,7 @@ outlineEl.addEventListener('contextmenu', (e) => {
   const row = e.target.closest('.outline-item');
   if (!row) return;
   e.preventDefault();
+  if (activeKind === 'pdf') return; // 右键菜单（复制整节源码等）只对 md 标题有意义
   const it = outlineItems.find((i) => i.id === row.dataset.id);
   if (!it || !currentFile) return;
   mdr.showOutlineMenu(e.screenX, e.screenY, {
@@ -3180,7 +3375,7 @@ function renderRecentChips() {
 // ---------- 主进程事件 ----------
 mdr.on('open:path', (p, anchor, request) => {
   if (currentFile && p !== currentFile && !navLock) {
-    recordNav({ file: currentFile, scroll: contentWrap.scrollTop });
+    recordNav({ file: currentFile, scroll: activeScroller().scrollTop });
   }
   navLock = false;
   if (!openTabs.includes(p)) {
@@ -3188,7 +3383,7 @@ mdr.on('open:path', (p, anchor, request) => {
     updateTabBar();
   }
   if (request != null && request !== renderSeq) return;
-  if (currentFile && p !== currentFile) scrollMemory.set(currentFile, contentWrap.scrollTop);
+  if (currentFile && p !== currentFile) scrollMemory.set(currentFile, activeScroller().scrollTop);
   renderFile(p, anchor);
 });
 // 重启恢复：上次打开的全部标签（当前文件由紧随其后的 open:path 事件渲染）
@@ -3239,10 +3434,11 @@ mdr.on('menu:toggle-numbering', (on) => setNumbering(on));
 mdr.on('menu:toggle-cjk-spacing', (on) => setCjkSpacing(on));
 mdr.on('file:changed', (p, removed) => {
   docCache.delete(p);
+  if (pdfView) pdfView.invalidate(p); // 已解析的 PDF 文档作废，重新打开时重新 fetch
   invalidateLinkIndex(); // 内容变了，链接关系可能变
   if (removed) { closeTab(p); return; }
   if (p !== currentFile || (requestedFile && requestedFile !== p)) return;
-  scrollMemory.set(p, contentWrap.scrollTop);
+  scrollMemory.set(p, activeScroller().scrollTop);
   renderFile(p, pendingAnchor);
 });
 mdr.on('menu:toggle-sidebar', (visible) => {
@@ -3430,8 +3626,18 @@ window.__mdrDebug = {
   openGraph,
   closeGraph,
   updateLinksPanel,
+  // PDF：直接驱动查看器（缩放 / 跳页 / 反色 / 书签跳转），配合 state().pdf 做断言
+  pdfZoom: (f) => pdfView?.zoomBy(f),
+  pdfGoTo: (n) => pdfView?.goToPage(n),
+  pdfScale: (m) => pdfView?.setScale(m),
+  pdfInvert: (on) => pdfView?.setInvert(on),
+  pdfOutline: (id) => pdfView?.scrollToOutlineItem(id),
   state: () => ({
     currentFile,
+    kind: activeKind,
+    pdf: pdfView ? pdfView.debugState() : null,
+    pdfToolbarVisible: !pdfToolbarEl.hidden,
+    pdfPin: pdfOutlinePinned, // 调试：当前钉住的书签 id
     treeRoot,
     theme: document.documentElement.dataset.theme || '',
     isDark: document.documentElement.classList.contains('is-dark'),

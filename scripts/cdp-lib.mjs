@@ -21,7 +21,7 @@ export async function connect(port = 9224, timeoutMs = 45000) {
     const d = JSON.parse(ev.data);
     if (d.id && pend.has(d.id)) { pend.get(d.id)(d); pend.delete(d.id); }
     else if (listeners.has(d.method)) { for (const cb of listeners.get(d.method)) cb(d.params); }
-    else if (d.method === 'Runtime.exceptionThrown') errors.push('异常: ' + String(d.params.exceptionDetails.exception?.description || d.params.exceptionDetails.text).split('\n')[0]);
+    else if (d.method === 'Runtime.exceptionThrown') errors.push('异常: ' + String(d.params.exceptionDetails.exception?.description || d.params.exceptionDetails.text).split('\n').slice(0, 3).join(' ⏎ ')); // 保留前三行：首行往往看不出是哪段代码
     else if (d.method === 'Log.entryAdded' && d.params.entry.level === 'error') errors.push('日志: ' + String(d.params.entry.text).slice(0, 160));
   };
   const send = (method, params = {}) => new Promise(r => { pend.set(++id, r); ws.send(JSON.stringify({ id, method, params })); });

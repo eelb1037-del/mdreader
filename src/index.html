@@ -2,13 +2,17 @@
 <html lang="zh-CN" data-theme="light">
 <head>
   <meta charset="UTF-8">
+  <!-- 'wasm-unsafe-eval'：pdf.js 的 JPX/JBIG2/ICC 解码器是 wasm，Chromium 要求显式放行 WebAssembly 编译；
+       仍不允许任何内联/远程脚本 -->
   <meta http-equiv="Content-Security-Policy"
-        content="default-src 'self'; img-src 'self' mdr: data:; media-src 'self' mdr: data:; style-src 'self' mdr: 'unsafe-inline'; script-src 'self'; frame-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'; font-src 'self' mdr: data:; connect-src 'self' mdr:;">
+        content="default-src 'self'; img-src 'self' mdr: data:; media-src 'self' mdr: data:; style-src 'self' mdr: 'unsafe-inline'; script-src 'self' 'wasm-unsafe-eval'; frame-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'; font-src 'self' mdr: data:; connect-src 'self' mdr:;">
   <title>MDReader</title>
   <link rel="stylesheet" href="./dist/katex.min.css">
+  <link rel="stylesheet" href="./dist/pdf_viewer.css">
   <link rel="stylesheet" href="./css/base.css">
   <link rel="stylesheet" href="./css/github.css">
   <link rel="stylesheet" href="./css/night.css">
+  <link rel="stylesheet" href="./css/pdf.css">
 </head>
 <body>
   <div id="app">
@@ -79,12 +83,39 @@
             <button id="welcome-open-file">打开文件 <kbd>⌘O</kbd></button>
             <button id="welcome-open-folder">打开文件夹 <kbd>⌥⌘O</kbd></button>
           </div>
-          <div class="welcome-hint">也可以把 .md 文件或文件夹拖进窗口</div>
+          <div class="welcome-hint">也可以把 .md / .pdf 文件或文件夹拖进窗口</div>
           <div id="welcome-recent"></div>
         </div>
         <div id="write" class="typora-body" hidden></div>
         <pre id="source-view" class="typora-body" hidden></pre>
       </div>
+      <!-- PDF 工具栏 + 查看器容器（pdf.js 组件版）。
+           #pdf-box 只负责在纵向 flex 里占位；#pdf-scroll 绝对定位铺满它并作为 PDFViewer 的滚动容器
+           （pdf.js 要求 container 必须是 absolute），其第一个子元素交给 PDFViewer 填充页面 -->
+      <div id="pdf-toolbar" hidden>
+        <button id="pdf-prev" class="ptb-btn" title="上一页">‹</button>
+        <input id="pdf-page" type="text" inputmode="numeric" title="页码（输入后回车跳转）" aria-label="当前页码">
+        <span id="pdf-pages">/ –</span>
+        <button id="pdf-next" class="ptb-btn" title="下一页">›</button>
+        <span class="ptb-sep"></span>
+        <button id="pdf-zoom-out" class="ptb-btn" title="缩小（⌘+滚轮 / 触控板捏合）">−</button>
+        <span id="pdf-zoom-label" title="当前缩放">–</span>
+        <button id="pdf-zoom-in" class="ptb-btn" title="放大（⌘+滚轮 / 触控板捏合）">+</button>
+        <select id="pdf-fit" title="缩放方式" aria-label="缩放方式">
+          <option value="" disabled hidden>自定义倍率</option>
+          <option value="page-width">适合宽度</option>
+          <option value="page-fit">适合页面</option>
+          <option value="page-actual">实际大小</option>
+        </select>
+        <span class="ptb-sep"></span>
+        <button id="pdf-invert" class="ptb-btn" title="夜间反色（只反转页面内容，不动界面）">◐</button>
+      </div>
+      <div id="pdf-box" class="pdf-box" hidden>
+        <div id="pdf-scroll" class="pdf-scroll" tabindex="0">
+          <div id="pdf-viewer" class="pdfViewer"></div>
+        </div>
+      </div>
+      <div id="pdf-status" hidden></div>
     </div>
     </div>
   </div>

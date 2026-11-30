@@ -20,7 +20,7 @@
 ```bash
 npm ci             # 之后启动或打包时会按需自动下载 Electron（网络慢可设 ELECTRON_MIRROR=https://npmmirror.com/mirrors/electron/）
 npm start          # 开发模式运行
-npm test          # 检查文件权限隔离
+npm test          # 纯函数单元测试 + 文件权限隔离
 npm run package   # Apple Silicon 打包，生成 .app 和版本化 ZIP
 ```
 
@@ -54,7 +54,8 @@ npm run package   # Apple Silicon 打包，生成 .app 和版本化 ZIP
 | 排版开关 | 标题自动编号（视图菜单）、中英文自动加空格（视图菜单，渲染层不改正文） |
 | 状态栏 | 字数 · 预计阅读时长 · 阅读进度（滚动时浮现，停止约 2 秒后自动淡出） |
 | 导出 | 打印（⌘P）、PDF（⇧⌘E，按当前主题导出，含标题书签）、单文件 HTML（⇧⌘H，主题+图片+公式字体全内嵌，可直接滚动阅读）、长图 PNG（⇧⌘M，整篇一张，过长自动分段） |
-| 导航 | 相对 `.md` 链接应用内跳转；外部链接系统浏览器；拖 .md 打开 / 拖文件夹设为树根；文件被删自动关标签 |
+| 导航 | 相对 `.md` 链接应用内跳转；外部链接系统浏览器；拖 .md / .pdf 打开 / 拖文件夹设为树根；文件被删自动关标签 |
+| PDF 阅读 | `.pdf` 在应用内标签页打开（pdf.js 组件版查看器，首次打开才加载）：连续滚动、书签进「大纲」面板（右侧页码、点击跳转、当前书签高亮）、全书搜索高亮（复用 ⌘F）、页内链接 / 外部链接（系统浏览器）、适合宽度 / 页面 / 实际大小 + ⌘滚轮缩放、夜间反色（只反转页面）、阅读位置记忆、文件变更自动重载；md 里 `[文档](x.pdf#page=3)` 直达页码；文件树 / 快速打开 / 最近文件 / 会话恢复都包含 PDF |
 | 主题 | 浅色 / 深色 / 跟随系统 |
 | 本地图片 | `mdr://` 协议直读磁盘；图片圆角阴影、点击放大灯箱（**滚轮缩放、拖动平移、←→ 切图、双击放大**；右键复制图片 / 用「预览」打开 / 在访达中显示） |
 | macOS 集成 | 程序坞图标右键列出最近文件；窗口置顶（⌥⌘T） |
@@ -87,6 +88,7 @@ npm run package   # Apple Silicon 打包，生成 .app 和版本化 ZIP
 | ⌘P | 打印 | Typora 同款 |
 | 空格 / ⇧空格 | 下翻一屏 / 上翻一屏（阅读视图） | |
 | ⌘＋ ⌘－ ⌘0 | 缩放 | |
+| ⌘＋滚轮 / 触控板捏合 | md：正文字号；PDF：页面倍率（工具栏可切回适合宽度 / 页面 / 实际大小） | |
 
 ## 目录结构
 
@@ -97,10 +99,14 @@ md-reader/
 ├── src/
 │   ├── index.html        # 布局：侧栏(文件树|大纲) + 内容区
 │   ├── renderer.js       # 渲染管线 + 交互（esbuild 打包为 src/dist/bundle.js）
+│   ├── pdf-view.js       # PDF 查看器（pdf.js 组件版；动态加载，只在使用 PDF 时才下载 chunk）
+│   ├── lib/shared.cjs    # 主进程 / 渲染层 / 测试共用的纯函数
 │   └── css/base.css      # 布局与侧栏
 │   └── css/github.css    # 浅色正文主题（复刻 Typora GitHub）
 │   └── css/night.css     # 深色主题（复刻 Typora Night）
+│   └── css/pdf.css       # PDF 工具栏 / 页面外观 / 反色
 ├── samples/sample.md     # 覆盖全部渲染元素的验收样例
+├── samples/sample.pdf    # 手写的 3 页 PDF（书签、页内/外部链接、可搜索文本），验收用
 ├── scripts/              # 构建/打包/CDP 验收脚本
 └── packaging/            # 图标源图与生成脚本（generate-icons.sh）、打包辅助
 ```
@@ -110,6 +116,7 @@ md-reader/
 - Electron 45 + 原生 JS，无前端框架；markdown-it + highlight.js + mermaid + katex 全部本地打包，运行时不依赖网络。渲染层按 ESM 分包：主包约 0.7MB，mermaid/katex/markmap 在首次用到时才加载——冷启动到正文显示实测约 0.5 秒（含公式的复杂文档约 0.6 秒）。
 - 页面通过自定义协议 `mdr://app/` 加载（非 file://），保证字体等资源同源可用；本地图片和媒体仅能读取当前窗口已打开的文档目录。图像在项目其他目录时，可先打开共同的上级文件夹。
 - md 内嵌 HTML 经消毒（移除 script/iframe/on* 属性）后渲染。
+- PDF 用 [pdf.js](https://mozilla.github.io/pdf.js/) 的查看器组件（`PDFViewer` / `PDFFindController` / `PDFLinkService`）在应用内渲染：worker、CMap、标准字体、wasm 解码器随包分发（`src/dist/`，构建时复制），运行时同样不联网；注释层只渲染外观与链接，不启用表单交互 / 批注，PDF 内嵌 JavaScript 不会执行；文件本身经 `mdr://local` 整体 fetch（仅放行 `application/pdf`），已解析文档最多缓存 2 份。CSP 为 wasm 解码器加了 `'wasm-unsafe-eval'`，脚本仍只允许同源。
 - 配置持久化在 `~/Library/Application Support/MDReader/config.json`（上次会话的全部标签页与当前文件、每篇的阅读位置、最近文件、主题、字体、窗口大小、侧栏宽度）。
 - `.md` 文件关联为 `LSHandlerRank=Alternate`：不抢占系统默认打开方式；想设为默认可在 Finder 中右键 .md → 显示简介 → 「打开方式」→ 全部更改。
 - macOS 下关闭所有窗口后应用保留在程序坞（⌘Q 退出）；再次点程序坞图标会恢复上次会话。
@@ -117,6 +124,7 @@ md-reader/
 ## 已知边界
 
 - 纯阅读器，无编辑功能（需求如此；如需偶尔修改，用 VSCode 等编辑器改完本应用会自动刷新）。
+- PDF：不支持密码保护的文件（会提示后放弃）、表单填写与批注；暂无缩略图面板（书签走大纲面板）；导出菜单对 PDF 标签无意义。
 - 极长文档（数千行 + 大量图表）首屏渲染略慢，属正常。
 
 ## 致谢

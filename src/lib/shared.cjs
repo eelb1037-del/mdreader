@@ -25,6 +25,21 @@ const pathResolve = (base, t) => {
   return /^(?:\/|[a-z]:\/)/i.test(t) ? t : nrmPath(base.replace(/\/+$/, '') + '/' + t);
 };
 
+// ---------- 文件类型 ----------
+// 本阅读器能打开的文件：md 渲染成正文，pdf 走内置查看器（src/pdf-view.js）
+const MD_EXTS = new Set(['.md', '.markdown', '.mdown', '.mkd', '.mdx']);
+const PDF_EXTS = new Set(['.pdf']);
+function fileKind(value) {
+  const ext = pathExtname(value || '');
+  return PDF_EXTS.has(ext) ? 'pdf' : MD_EXTS.has(ext) ? 'md' : null;
+}
+
+// PDF 链接锚点：doc.pdf#page=12 → 12（支持 page=12 / 12 两种写法；无效返回 null）
+function parsePdfAnchor(hash) {
+  const m = /^\s*(?:page=)?(\d+)\s*$/i.exec(String(hash || ''));
+  return m ? Math.max(1, Number.parseInt(m[1], 10)) : null;
+}
+
 
 // ---------- Markdown 数学预处理 ----------
 // 把独占多行的 $$...$$ 块级公式转换为内部 fence '!mathblock'：
@@ -151,11 +166,12 @@ function mediaType(type) {
   return typeof type === 'string' && ['image', 'audio', 'video'].includes(type.split('/')[0]);
 }
 
-// 本地附件（可在系统默认应用中打开）：PDF/文本/媒体，SVG 除外（可执行内容）
+// 本地附件（可在系统默认应用中打开）：文本/媒体，SVG 除外（可执行内容）；
+// PDF 自 1.4 起在应用内打开，不再交给系统应用
 function localAttachment(p, mimeLookup) {
   const ext = pathExtname(p || '');
   const mime = mimeLookup ? mimeLookup(ext) : '';
-  return ext === '.pdf' || ext === '.txt' || (ext !== '.svg' && mediaType(mime));
+  return ext === '.txt' || (ext !== '.svg' && mediaType(mime));
 }
 
 // ---------- 全局搜索的匹配正则 ----------
@@ -225,6 +241,8 @@ function uniqueSlug(base, used) {
 
 module.exports = {
   nrmPath,
+  fileKind,
+  parsePdfAnchor,
   preprocessMath,
   inlineMathEnd,
   extractFrontMatter,

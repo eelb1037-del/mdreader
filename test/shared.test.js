@@ -5,7 +5,26 @@ const {
   preprocessMath, inlineMathEnd, extractFrontMatter, countText,
   localHref, decodePart, externalLink, mediaType, localAttachment,
   buildNeedleRegex, createLinkTargetResolver, slugBase, uniqueSlug,
+  fileKind, parsePdfAnchor,
 } = require('../src/lib/shared.cjs');
+
+test('fileKind：md / pdf（大小写不敏感）/ 其他返回 null', () => {
+  assert.equal(fileKind('/a/b.md'), 'md');
+  assert.equal(fileKind('notes.MARKDOWN'), 'md');
+  assert.equal(fileKind('/a/b.pdf'), 'pdf');
+  assert.equal(fileKind('C:\\docs\\Spec.PDF'), 'pdf');
+  assert.equal(fileKind('/a/b.txt'), null);
+  assert.equal(fileKind('a.pdf.md'), 'md'); // 按最后一个扩展名判断
+  assert.equal(fileKind(''), null);
+});
+
+test('parsePdfAnchor：#page=12 / #12 解析为页码，其他锚点返回 null', () => {
+  assert.equal(parsePdfAnchor('page=12'), 12);
+  assert.equal(parsePdfAnchor('12'), 12);
+  assert.equal(parsePdfAnchor('page=0'), 1); // 页码从 1 起
+  assert.equal(parsePdfAnchor('nameddest=intro'), null);
+  assert.equal(parsePdfAnchor(null), null);
+});
 
 test('preprocessMath：输出与输入行数守恒（标题行号映射的硬约束）', () => {
   const src = ['a', '$$', 'x^2', '$$', 'b'].join('\n');
@@ -72,13 +91,14 @@ test('externalLink：白名单协议，javascript: 拒绝', () => {
   assert.equal(externalLink('not a url'), null);
 });
 
-test('mediaType / localAttachment：SVG 排除在可打开附件之外', () => {
+test('mediaType / localAttachment：SVG 排除在可打开附件之外，PDF 在应用内打开不交给系统', () => {
   assert.equal(mediaType('image/png'), true);
   assert.equal(mediaType('text/plain'), false);
-  const mime = { '.png': 'image/png', '.svg': 'image/svg+xml', '.txt': 'text/plain' };
+  const mime = { '.png': 'image/png', '.svg': 'image/svg+xml', '.txt': 'text/plain', '.pdf': 'application/pdf' };
   assert.equal(localAttachment('a.png', (e) => mime[e]), true);
   assert.equal(localAttachment('a.svg', (e) => mime[e]), false);
   assert.equal(localAttachment('a.txt', (e) => mime[e]), true);
+  assert.equal(localAttachment('a.pdf', (e) => mime[e]), false);
 });
 
 test('buildNeedleRegex：整词/大小写/元字符转义', () => {

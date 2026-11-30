@@ -6,12 +6,11 @@ const url = require('url');
 const { randomUUID } = require('node:crypto');
 const { absolutePath, within, createLocalAccess } = require('./local-access');
 // 与渲染层、测试三方共用的纯函数库（见 src/lib/shared.cjs）
-const { externalLink, mediaType, localAttachment, createLinkTargetResolver, buildNeedleRegex } = require('./src/lib/shared.cjs');
+const { externalLink, mediaType, localAttachment, createLinkTargetResolver, buildNeedleRegex, fileKind } = require('./src/lib/shared.cjs');
 const { Readable } = require('node:stream');
 const { version: APP_VERSION } = require('./package.json');
 
 const APP_NAME = 'MDReader';
-const MD_EXTS = new Set(['.md', '.markdown', '.mdown', '.mkd', '.mdx']);
 const isMac = process.platform === 'darwin';
 // Windows 路径统一为正斜杠（fs 全兼容，渲染进程字符串处理更简单）
 const nrm = (p) => String(p || '').replace(/\\/g, '/');
@@ -50,6 +49,8 @@ let cfg = {
   readPositions: {}, // path -> scrollTop，跨重启记住每个文件读到哪
   fontFamily: null, // 偏好面板选择的正文字体
   lastSession: null, // 上次关闭时的 { tabs, current, treeRoot }，用于恢复会话
+  pdfScale: 'page-width', // PDF 查看器缩放：数值倍率或 page-width / page-fit / page-actual
+  pdfInvert: false, // PDF 夜间反色（只反转页面位图，不动界面）
 };
 const configPath = () => path.join(app.getPath('userData'), 'config.json');
 function loadCfg() {
@@ -110,7 +111,9 @@ function sendAll(ch, ...args) {
   for (const w of wins.values()) sendTo(w, ch, ...args);
 }
 
-const isMd = (p) => MD_EXTS.has(path.extname(p || '').toLowerCase());
+const isMd = (p) => fileKind(p) === 'md';
+const isPdf = (p) => fileKind(p) === 'pdf';
+const isReadable = (p) => fileKind(p) !== null; // md + pdf（pdf 走内置查看器）
 // 目录树/监听/搜索统一跳过的目录（之前散着三份，watchTree 那份少了几项导致多余刷新）
 const SKIP_DIRS = new Set(['node_modules', '.git', 'dist-out', 'target', '.venv', '__pycache__', 'build']);
 
@@ -188,7 +191,7 @@ async function openPath(rawPath, explicitWin, { scoped = false, anchor = null, r
     if (!actual) throw new Error('文件不在已打开的目录内');
     const st = await fsp.stat(actual);
     const isDirectory = st.isDirectory();
-    if (!isDirectory && !(st.isFile() && isMd(p))) throw new Error('不支持的文件类型');
+    if (!isDirectory && !(st.isFile() && isReadable(p))) throw new Error('不支持的文件类型');
     if (!scoped && !await state.access.grant(p, isDirectory)) throw new Error('无法访问该路径');
     if (win.isDestroyed()) return false;
     const event = isDirectory ? ['open:folder', nrm(p)] : ['open:path', nrm(p), anchor, request];
@@ -220,10 +223,11 @@ function addRecent(p) {
 // ---------- 对话框（parent = 触发窗口） ----------
 async function pickFile(parent) {
   const r = await dialog.showOpenDialog(parent, {
-    title: '打开 Markdown 文件',
+    title: '打开文档',
     properties: ['openFile'],
     filters: [
-      { name: 'Markdown', extensions: ['md', 'markdown', 'mdown', 'mkd', 'mdx'] },
+      { name: 'Markdown / PDF', extensions: ['md', 'markdown', 'mdown', 'mkd', 'mdx', 'pdf'] },
+      { name: 'PDF', extensions: ['pdf'] },
       { name: '所有文件', extensions: ['*'] },
     ],
     defaultPath: cfg.lastFolder || undefined,
@@ -248,11 +252,15 @@ const MIME = {
   '.mp4': 'video/mp4', '.webm': 'video/webm', '.mov': 'video/quicktime',
   '.mp3': 'audio/mpeg', '.wav': 'audio/wav', '.ogg': 'audio/ogg', '.m4a': 'audio/mp4',
   '.pdf': 'application/pdf', '.json': 'application/json', '.txt': 'text/plain',
+  // pdf.js 运行时资源（mdr://app/dist/ 下）：wasm 解码器、CMap（中日韩字体映射）、标准字体、ICC 配置
+  '.wasm': 'application/wasm', '.bcmap': 'application/octet-stream',
+  '.pfb': 'application/octet-stream', '.icc': 'application/octet-stream',
 };
 
 async function serveFile(p, ses, { media = false, req = null } = {}) {
   const type = MIME[path.extname(p).toLowerCase()];
-  if (!type || (media && !mediaType(type))) {
+  // mdr://local 只放行媒体与 PDF（PDF 由内置查看器整体 fetch），其余类型一律 415
+  if (!type || (media && !mediaType(type) && type !== 'application/pdf')) {
     return new Response('unsupported type', { status: 415 });
   }
   try {
@@ -263,7 +271,7 @@ async function serveFile(p, ses, { media = false, req = null } = {}) {
       'access-control-allow-origin': 'mdr://app',
       'x-content-type-options': 'nosniff',
     });
-    if (media) headers.set('content-security-policy', "default-src 'none'; style-src 'unsafe-inline'; sandbox");
+    if (media && mediaType(type)) headers.set('content-security-policy', "default-src 'none'; style-src 'unsafe-inline'; sandbox");
     // 媒体的 Range 请求手动切片：file:// 透传不转发 Range，不处理的话视频进度条拖动失效
     const range = media && req ? req.headers.get('range') : null;
     const m = range ? /bytes=(\d*)-(\d*)/.exec(range) : null;
@@ -308,9 +316,13 @@ async function mdrHandler(req, ses, access) {
     if (u.hostname === 'local') {
       const p = await access.resolve(rel);
       if (p) return serveFile(p, ses, { media: true, req });
+      console.warn('[mdr] 403 local:', rel.slice(0, 200)); // 授权范围外的读取企图，留痕便于排查
       return new Response('forbidden', { status: 403 });
     }
-  } catch {}
+    console.warn('[mdr] 404:', u.host, rel.slice(0, 200));
+  } catch (err) {
+    console.warn('[mdr] error:', req.url.slice(0, 200), String(err && err.message || err));
+  }
   return new Response('not found', { status: 404 });
 }
 
@@ -520,8 +532,10 @@ function popupContentMenu(win, x, y, info) {
       const u = externalLink(info.link);
       if (u) shell.openExternal(u).catch(() => {});
     } });
-    else if (isMd && info.target) items.push({ label: '打开链接的文档',
-      click: () => openPath(info.target, win, { scoped: true, anchor: info.anchor }) });
+    else if ((/\.(md|markdown|mdown|mkd|mdx)(#.*)?$/i.test(info.link) || fileKind(info.target) === 'pdf') && info.target) {
+      items.push({ label: '打开链接的文档',
+        click: () => openPath(info.target, win, { scoped: true, anchor: info.anchor }) });
+    }
     items.push({ label: '复制链接地址', click: () => clipboard.writeText(info.link) });
     items.push({ type: 'separator' });
   }
@@ -893,6 +907,22 @@ function registerIpc() {
     }
   });
 
+  // PDF 不读进渲染进程当文本：只给 stat（revision 用于缓存与变更检测），
+  // 文件本身由 mdr://local 整体 fetch 给 pdf.js
+  handle('fs:pdfInfo', async (win, raw) => {
+    if (!absolutePath(raw) || !isPdf(raw)) return denied;
+    const p = await resolve(win, raw);
+    if (!p) return denied;
+    try {
+      const st = await fsp.stat(p);
+      if (!st.isFile()) return { ok: false, err: '不是普通文件' };
+      return { ok: true, dir: nrm(path.dirname(raw)), size: st.size,
+        revision: [st.dev, st.ino, st.mtimeMs, st.ctimeMs, st.size].join(':') };
+    } catch (err) {
+      return { ok: false, err: String((err && err.message) || err) };
+    }
+  });
+
   handle('fs:listDir', async (win, raw) => {
     const actual = await resolve(win, raw);
     if (!actual) return denied;
@@ -904,10 +934,10 @@ function registerIpc() {
         if (d.name.startsWith('.')) continue;
         const full = nrm(path.join(p, d.name));
         if (d.isDirectory()) out.push({ name: d.name, path: full, isDir: true, mtimeMs: 0 });
-        else if (d.isFile() && isMd(d.name)) {
+        else if (d.isFile() && isReadable(d.name)) {
           let mtimeMs = 0;
           try { mtimeMs = (await fsp.stat(path.join(actual, d.name))).mtimeMs; } catch {}
-          out.push({ name: d.name, path: full, isDir: false, mtimeMs });
+          out.push({ name: d.name, path: full, isDir: false, mtimeMs, kind: fileKind(d.name) });
         }
       }
       return { ok: true, entries: out };
@@ -916,9 +946,11 @@ function registerIpc() {
     }
   });
 
-  handle('fs:listAllMd', async (win, rawRoot) => {
+  handle('fs:listAllMd', async (win, rawRoot, opts) => {
     if (!await resolve(win, rawRoot)) return denied;
     const root = nrm(path.resolve(rawRoot));
+    // 快速打开要把 PDF 也列进来（opts.includePdf）；wiki 链接解析只要 md
+    const includePdf = !!(opts && typeof opts === 'object' && opts.includePdf === true);
     const SKIP = SKIP_DIRS;
     const out = [];
     async function walk(dir, depth) {
@@ -931,7 +963,9 @@ function registerIpc() {
         if (d.name.startsWith('.') || SKIP.has(d.name)) continue;
         const full = nrm(path.join(dir, d.name));
         if (d.isDirectory()) await walk(full, depth + 1);
-        else if (d.isFile() && isMd(d.name)) out.push({ name: d.name, path: full, dir: path.dirname(full) });
+        else if (d.isFile() && (includePdf ? isReadable(d.name) : isMd(d.name))) {
+          out.push({ name: d.name, path: full, dir: path.dirname(full), kind: fileKind(d.name) });
+        }
       }
     }
     await walk(root, 0);
@@ -1103,6 +1137,13 @@ function registerIpc() {
       if (value === null || (Number.isFinite(value) && value >= min && value <= max)) cfg[key] = value;
     }
     if (patch.userThemeDark === true || patch.userThemeDark === false) cfg.userThemeDark = patch.userThemeDark;
+    if (patch.pdfInvert === true || patch.pdfInvert === false) cfg.pdfInvert = patch.pdfInvert;
+    // PDF 缩放：数值倍率（0.25–5）或预设（适合宽度 / 适合页面 / 实际大小）
+    if (Object.hasOwn(patch, 'pdfScale')) {
+      const s = patch.pdfScale;
+      cfg.pdfScale = Number.isFinite(s) && s >= 0.25 && s <= 5 ? s
+        : typeof s === 'string' && ['page-width', 'page-fit', 'page-actual'].includes(s) ? s : null;
+    }
     // 阅读位置：path -> scrollTop，上限 120 条（渲染层已经裁剪过，这里再兜一次底）
     if (Object.hasOwn(patch, 'readPositions') && patch.readPositions && typeof patch.readPositions === 'object'
       && !Array.isArray(patch.readPositions)) {
@@ -1170,7 +1211,7 @@ function registerIpc() {
     } else if (ses && Array.isArray(ses.tabs) && ses.tabs.length) {
       // 恢复上次会话：先给文件树根授权，再给其余标签授权（当前文件由 openPath 走完整流程渲染）
       const tabs = ses.tabs
-        .filter((p) => { try { return typeof p === 'string' && isMd(p) && fs.existsSync(p); } catch { return false; } })
+        .filter((p) => { try { return typeof p === 'string' && isReadable(p) && fs.existsSync(p); } catch { return false; } })
         .slice(0, 30);
       const current = tabs.includes(ses.current) ? ses.current : tabs[tabs.length - 1];
       if (ses.treeRoot && !win.isDestroyed()) {
@@ -1196,9 +1237,10 @@ function registerIpc() {
 }
 
 // ---------- 启动参数 ----------
+// 命令行里第一个可打开的文档（md 或 pdf），用于双击文件启动
 function findMdArg(args) {
   for (const a of args || []) {
-    if (a && !a.startsWith('-') && isMd(a) && fs.existsSync(a)) return path.resolve(a);
+    if (a && !a.startsWith('-') && isReadable(a) && fs.existsSync(a)) return path.resolve(a);
   }
   return null;
 }

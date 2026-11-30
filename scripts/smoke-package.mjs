@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { mkdtemp, mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, mkdir, readFile, rename, rm, writeFile, copyFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { createServer } from 'node:net';
 import path from 'node:path';
@@ -13,7 +13,8 @@ if (!executable || !packagedSources) {
   throw new Error('Usage: node scripts/smoke-package.mjs <executable> <resources/app>');
 }
 for (const relative of ['main.js', 'local-access.js', 'preload.js', 'src/index.html',
-  'src/lib/shared.cjs', 'src/dist/bundle.js', 'samples/sample.md']) {
+  'src/lib/shared.cjs', 'src/pdf-view.js', 'src/css/pdf.css', 'src/dist/bundle.js',
+  'samples/sample.md', 'samples/sample.pdf']) {
   assert.deepEqual(await readFile(path.join(packagedSources, relative)), await readFile(relative), relative);
 }
 // 打包时生成精简版 package.json（去掉 dependencies），只核对运行时需要的字段
@@ -32,7 +33,7 @@ const docs = path.join(temporary, 'notes');
 await Promise.all([mkdir(profile), mkdir(docs)]);
 const fixture = path.join(docs, 'test.md');
 const text = '# Smoke test\n\n**Bold** and $x^2$\n\n| A | B |\n| - | - |\n| a | b |\n\n'
-  + '![Preview](preview.png)\n\n## Next section\n\n[[new-note]]\n\n';
+  + '![Preview](preview.png)\n\n## Next section\n\n[[new-note]]\n\n[Open the PDF at page 2](sample.pdf#page=2)\n\n';
 await writeFile(fixture, text + 'Initial text');
 await writeFile(path.join(docs, 'preview.png'), Buffer.from(
   'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+bB6sAAAAASUVORK5CYII=', 'base64'));
@@ -119,6 +120,21 @@ try {
   await waitFor(() => evaluate("document.querySelector('#write h1')?.textContent.includes('New target')"), 'new Wiki target');
   await evaluate("Array.from(document.querySelectorAll('.tab-file')).find((tab) => tab.title.endsWith('test.md')).click()");
   await waitFor(() => evaluate("document.querySelector('#write h1')?.textContent.includes('Smoke test')"), 'tab switch');
+
+  // PDF：md 里的链接 → 应用内 pdf.js 查看器（worker / CMap / wasm 等资源都在包内 src/dist/），#page=2 锚点生效
+  const samplePdf = path.join(docs, 'sample.pdf');
+  await copyFile(path.resolve('samples/sample.pdf'), samplePdf);
+  await waitFor(() => evaluate("document.querySelector('#file-tree').textContent.includes('sample.pdf')"), 'pdf listed in tree');
+  await evaluate("document.querySelector('#write a[href$=\"sample.pdf#page=2\"]').click()");
+  await waitFor(() => evaluate("(() => { const s = window.__mdrDebug.state(); return s.kind === 'pdf' && s.pdf && s.pdf.pages === 3 && s.pdf.page === 2 && s.pdf.renderedPages > 0 && s.pdf.textSpans > 0; })()"), 'pdf rendered');
+  assert.ok(await evaluate("!document.getElementById('pdf-toolbar').hidden && document.getElementById('pdf-pages').textContent.trim() === '/ 3'"), 'pdf toolbar');
+  await evaluate("document.querySelector('#tab-outline').click()");
+  await waitFor(() => evaluate("document.querySelectorAll('#outline .outline-item').length === 4"), 'pdf outline');
+  await evaluate("window.__mdrDebug.find('pineapples')");
+  await waitFor(() => evaluate("document.querySelector('#find-count').textContent === '1/1'"), 'pdf find');
+  await evaluate("window.__mdrDebug.findClose()");
+  await evaluate("Array.from(document.querySelectorAll('.tab-file')).find((tab) => tab.title.endsWith('test.md')).click()");
+  await waitFor(() => evaluate("window.__mdrDebug.state().kind === 'md' && document.getElementById('pdf-box').hidden && !document.querySelector('#write').hidden"), 'pdf → md');
 
   await writeFile(fixture + '.replacement', text + 'Atomic save');
   await rename(fixture + '.replacement', fixture);

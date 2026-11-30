@@ -60,6 +60,16 @@ done
 "$PB" -c "Add :CFBundleDocumentTypes:0:LSItemContentTypes array" "$PLIST"
 "$PB" -c "Add :CFBundleDocumentTypes:0:LSItemContentTypes:0 string net.daringfireball.markdown" "$PLIST"
 
+# .pdf 也以 Alternate 关联（v1.4 起应用内可读 PDF；不抢占预览.app 的默认打开方式，右键"打开方式"可选）
+"$PB" -c "Add :CFBundleDocumentTypes:1 dict" "$PLIST" 2>/dev/null || true
+"$PB" -c "Add :CFBundleDocumentTypes:1:CFBundleTypeName string 'PDF 文档'" "$PLIST"
+"$PB" -c "Add :CFBundleDocumentTypes:1:CFBundleTypeRole string Viewer" "$PLIST"
+"$PB" -c "Add :CFBundleDocumentTypes:1:LSHandlerRank string Alternate" "$PLIST"
+"$PB" -c "Add :CFBundleDocumentTypes:1:CFBundleTypeExtensions array" "$PLIST"
+"$PB" -c "Add :CFBundleDocumentTypes:1:CFBundleTypeExtensions:0 string pdf" "$PLIST"
+"$PB" -c "Add :CFBundleDocumentTypes:1:LSItemContentTypes array" "$PLIST"
+"$PB" -c "Add :CFBundleDocumentTypes:1:LSItemContentTypes:0 string com.adobe.pdf" "$PLIST"
+
 # 应用包主图标（程序坞退出态 + 访达应用图标）与 .md 文档图标自 1.3.1 起分开：
 # 主图标 = 蓝色版（用户指定程序坞退出态使用）；文档图标 = 霓虹版（保持不变）
 ICON_SRC="packaging/MDReader.icns"

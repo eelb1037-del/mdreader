@@ -1,0 +1,125 @@
+/* pdf.css — PDF 查看器（pdf.js 组件版）的界面样式：工具栏、容器、页面外观、夜间反色 */
+/* 页面/文本层/注释层的基础样式来自 pdf_viewer.css（构建时复制到 dist/），这里只做与阅读器外观对齐的覆盖 */
+
+#content-col { position: relative; }
+
+/* ---------- 工具栏 ---------- */
+#pdf-toolbar {
+  flex: none;
+  height: 34px;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 0 10px;
+  background: var(--md-bg, #fff);
+  border-bottom: 1px solid var(--side-border);
+  color: var(--side-text);
+  font-size: 12px;
+  -webkit-app-region: drag; /* 空白处可拖动窗口 */
+}
+/* 只有一个标签时标签栏收起，工具栏顶到窗口上沿：左侧让出红绿灯（仅 macOS 自绘标题栏） */
+body.single-tab:not(.win32) #pdf-toolbar { padding-left: 84px; }
+#pdf-toolbar button, #pdf-toolbar input, #pdf-toolbar select { -webkit-app-region: no-drag; }
+#pdf-toolbar[hidden] { display: none; }
+.ptb-btn {
+  min-width: 26px;
+  height: 24px;
+  padding: 0 7px;
+  border: 0;
+  border-radius: 5px;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  font-size: 14px;
+  line-height: 1;
+  cursor: pointer;
+}
+.ptb-btn:hover { background: var(--side-hover); }
+.ptb-btn.on { background: var(--side-active); color: var(--side-active-text); }
+.ptb-sep { width: 1px; height: 16px; margin: 0 4px; background: var(--side-border); }
+#pdf-page {
+  width: 44px;
+  height: 22px;
+  padding: 0 4px;
+  border: 1px solid transparent;
+  border-radius: 5px;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: center;
+  outline: none;
+}
+#pdf-page:hover, #pdf-page:focus { border-color: var(--side-border); background: var(--side-bg); }
+#pdf-pages { color: var(--side-text-dim); min-width: 34px; }
+#pdf-zoom-label { min-width: 42px; text-align: center; color: var(--side-text-dim); font-variant-numeric: tabular-nums; }
+#pdf-fit {
+  height: 22px;
+  margin-left: 4px;
+  border: 1px solid var(--side-border);
+  border-radius: 5px;
+  background: var(--md-bg, #fff);
+  color: inherit;
+  font: inherit;
+  outline: none;
+}
+
+/* ---------- 滚动容器（PDFViewer 的 container） ---------- */
+/* #pdf-box 在纵向 flex 里占位；#pdf-scroll 铺满它（pdf.js 要求 container 为 absolute） */
+.pdf-box {
+  flex: 1;
+  min-height: 0;
+  position: relative;
+}
+.pdf-box[hidden] { display: none; }
+.pdf-scroll {
+  position: absolute;
+  inset: 0;
+  overflow: auto;
+  outline: none;
+  background: var(--md-bg, #fff);
+  overscroll-behavior: contain;
+}
+/* pdf_viewer.css 把页面底色留给宿主应用（--page-bg-color: unset），这里补上：页面永远是白纸 */
+.pdfViewer { --page-bg-color: #fff; }
+/* 深色下页面仍是白纸（和预览.app 一致），用阴影把页和底分开 */
+.pdfViewer .page {
+  margin: 16px auto;
+  border: 0;
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.22), 0 6px 18px rgba(0, 0, 0, 0.12);
+}
+html.is-dark .pdfViewer .page { box-shadow: 0 2px 6px rgba(0, 0, 0, 0.6), 0 10px 28px rgba(0, 0, 0, 0.45); }
+/* 文本层的光标与选择色沿用阅读器 */
+.pdfViewer .textLayer { cursor: text; }
+/* 注释层里的链接：外观与正文链接一致（pdf_viewer.css 已给 internalLink/externalLink 指针手型） */
+.annotationLayer a:hover { opacity: 0.8; }
+
+/* 夜间反色：只反转页面位图（文字变浅色、底变深色），界面与文本层不动 */
+.pdf-scroll.invert .pdfViewer canvas { filter: invert(93%) hue-rotate(180deg); }
+
+/* ---------- 加载 / 错误提示 ---------- */
+#pdf-status {
+  position: absolute;
+  inset: 34px 0 0 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  pointer-events: none;
+  color: var(--side-text-dim);
+  font-size: 13px;
+  text-align: center;
+  padding: 0 24px;
+  line-height: 1.6;
+  white-space: pre-line;
+}
+#pdf-status[hidden] { display: none; }
+#pdf-status.error { color: #d9534f; }
+
+/* ---------- 文件树里的 PDF 行：图标暖色区分 ---------- */
+.tree-row.is-pdf .row-icon { color: #c0503c; }
+html.is-dark .tree-row.is-pdf .row-icon { color: #e59a86; }
+
+/* 打印/演示/截图时把 PDF 的界面件藏掉（与 base.css 对其他 chrome 的处理一致） */
+@media print {
+  #pdf-toolbar, #pdf-status { display: none !important; }
+}
+body.present-mode #pdf-toolbar, body.capture-mode #pdf-toolbar { display: none; }
