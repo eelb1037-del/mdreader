@@ -1,0 +1,171 @@
+const assert = require('node:assert/strict');
+const { EventEmitter } = require('node:events');
+const fs = require('node:fs/promises');
+const { createRequire } = require('node:module');
+const os = require('node:os');
+const path = require('node:path');
+const { test } = require('node:test');
+const vm = require('node:vm');
+
+const mainPath = path.resolve(__dirname, '../main.js');
+
+async function loadMain(t, dir, argv = []) {
+  const profile = path.join(dir, 'profile');
+  await fs.mkdir(profile, { recursive: true });
+  const app = Object.assign(new EventEmitter(), {
+    setName() {}, setAboutPanelOptions() {}, requestSingleInstanceLock: () => true,
+    getPath: () => profile, whenReady: () => Promise.resolve(),
+  });
+  const windows = [];
+  let menu;
+  let focused;
+  let save;
+  const handlers = new Map();
+  const events = new Map();
+  const protocol = { handle() {}, unhandle() {}, registerSchemesAsPrivileged() {} };
+  class BrowserWindow extends EventEmitter {
+    constructor(options) {
+      super();
+      this.options = options;
+      this.destroyed = false;
+      this.messages = [];
+      this.webContents = Object.assign(new EventEmitter(), {
+        id: windows.length + 1,
+        setWindowOpenHandler() {},
+        send: (...args) => this.messages.push(args),
+        isDestroyed: () => this.destroyed,
+      });
+      windows.push(this);
+      focused = this;
+    }
+    static getFocusedWindow() { return focused; }
+    loadURL() {}
+    isAlwaysOnTop() { return false; }
+    isDestroyed() { return this.destroyed; }
+    isFullScreen() { return false; }
+    isMaximized() { return false; }
+    getNormalBounds() { return { x: 0, y: 0, width: this.options.width, height: this.options.height }; }
+    close() { this.emit('close'); this.destroyed = true; this.emit('closed'); }
+  }
+  const electron = {
+    app, BrowserWindow, protocol, nativeTheme: new EventEmitter(),
+    Menu: { buildFromTemplate: (items) => items, setApplicationMenu: (items) => { menu = items; } },
+    ipcMain: { handle: (ch, fn) => handlers.set(ch, fn), on: (ch, fn) => events.set(ch, fn) },
+    session: { fromPartition: () => ({
+      protocol, webRequest: { onBeforeRequest() {} }, setPermissionRequestHandler() {}, setPermissionCheckHandler() {},
+    }) },
+    dialog: { showSaveDialog: async (win, opts) => save(win, opts) },
+    shell: { showItemInFolder() {} },
+  };
+  const mainRequire = createRequire(mainPath);
+  vm.runInNewContext(await fs.readFile(mainPath, 'utf8'), {
+    __dirname: path.dirname(mainPath), require: (name) => name === 'electron' ? electron : mainRequire(name),
+    process: { argv, env: {}, platform: process.platform }, console, Buffer, setTimeout, clearTimeout,
+  }, { filename: mainPath });
+  await new Promise((r) => setImmediate(r));
+  t.after(() => {
+    for (const win of windows) {
+      if (!win.isDestroyed()) {
+        win.destroyed = true;
+        win.emit('closed');
+      }
+    }
+  });
+  const event = (win) => ({ sender: win.webContents, senderFrame: { parent: null, url: 'mdr://app/index.html' } });
+  return {
+    app, windows,
+    invoke: (win, channel, ...args) => handlers.get(channel)(event(win), ...args),
+    ready: (win) => events.get('renderer:ready')(event(win)),
+    pickSavePath: (fn) => { save = fn; },
+    click: (label) => menu.flatMap((item) => item.submenu || []).find((item) => item.label === label).click(),
+    async config() { return JSON.parse(await fs.readFile(path.join(profile, 'config.json'), 'utf8')); },
+  };
+}
+
+async function fixtures(t) {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'mdreader-main-'));
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  const paths = ['a.md', 'b.md', 'startup.md'].map((name) => path.join(dir, name));
+  await Promise.all(paths.map((file) => fs.writeFile(file, '# Document')));
+  return { dir, paths };
+}
+
+test('正式导出菜单按当前窗口命名，并在保存对话框后写入 HTML 和长图', async (t) => {
+  const { dir, paths: [doc] } = await fixtures(t);
+  const main = await loadMain(t, dir, [doc]);
+  const [win] = main.windows;
+  await main.ready(win);
+  await main.invoke(win, 'app:activateTab', doc);
+  win.webContents.executeJavaScript = async (code) => {
+    assert.doesNotMatch(code, /__mdrDebug/);
+    if (code === 'window.mdrExport.buildHtml()') return '<!DOCTYPE html><p>Audit fixture</p>';
+    if (code === 'window.mdrExport.enterImageCapture()') return true;
+    if (code.includes('getBoundingClientRect')) return { x: 0, y: 0, width: 200, height: 150, dpr: 1 };
+  };
+  win.webContents.debugger = {
+    isAttached: () => false, attach() {}, detach() {},
+    sendCommand: async (command) => command === 'Page.captureScreenshot' ? { data: 'YWJj' } : {},
+  };
+  main.pickSavePath((parent, opts) => {
+    assert.equal(parent, win);
+    return { canceled: false, filePath: opts.defaultPath };
+  });
+  await main.click('导出 HTML…');
+  await main.click('导出长图 PNG…');
+  assert.match(await fs.readFile(path.join(dir, 'a.html'), 'utf8'), /Audit fixture/);
+  assert.equal(await fs.readFile(path.join(dir, 'a.png'), 'utf8'), 'abc');
+});
+
+test('旧会话可迁移，启动文件追加，退出时各窗口保存自己的标签和阅读位置', async (t) => {
+  const { dir, paths: [a, b, startup] } = await fixtures(t);
+  const profile = path.join(dir, 'profile');
+  await fs.mkdir(profile);
+  await fs.writeFile(path.join(profile, 'config.json'), JSON.stringify({
+    lastSession: { tabs: [a, b], current: a, treeRoot: dir },
+  }));
+  const main = await loadMain(t, dir, [startup]);
+  const [first] = main.windows;
+  await main.ready(first);
+  assert.deepEqual(Array.from(first.messages.find(([ch]) => ch === 'session:restore')[1].tabs), [a, b]);
+  assert.deepEqual(first.messages.filter(([ch]) => ch === 'open:path').map(([, p]) => p), [a, startup]);
+  await main.invoke(first, 'app:activateTab', a);
+  await main.invoke(first, 'app:orderTabs', [startup, b, a]);
+  await main.invoke(first, 'app:newWindow');
+  const second = main.windows[1];
+  await main.ready(second);
+  assert.equal(second.messages.length, 0);
+  await main.invoke(second, 'app:openRecent', startup);
+  await main.invoke(second, 'app:activateTab', startup);
+  await main.invoke(first, 'app:saveReadPositions', { [a]: 750 });
+  await main.invoke(second, 'app:saveReadPositions', { [startup]: 910 });
+  main.app.emit('before-quit');
+  first.close();
+  second.close();
+  const cfg = await main.config();
+  assert.deepEqual(cfg.readPositions, { [startup]: 910, [a]: 750 });
+  assert.deepEqual(cfg.lastSessions.map(({ tabs, current }) => ({ tabs, current })), [
+    { tabs: [startup, b, a], current: a }, { tabs: [startup], current: startup },
+  ]);
+  const restarted = await loadMain(t, dir);
+  assert.equal(restarted.windows.length, 2);
+  await restarted.ready(restarted.windows[0]);
+  await restarted.ready(restarted.windows[1]);
+  assert.equal(restarted.windows[0].messages.find(([ch]) => ch === 'open:path')[1], a);
+  assert.equal(restarted.windows[1].messages.find(([ch]) => ch === 'open:path')[1], startup);
+  restarted.app.emit('before-quit');
+  for (const win of restarted.windows) win.close();
+});
+
+test('跨文件搜索读取超过 2 MiB 的文档，返回行列并提示结果截断', async (t) => {
+  const { dir, paths: [doc] } = await fixtures(t);
+  await fs.writeFile(doc, ' '.repeat(2 * 1024 * 1024) + '\r\n  <hit>\n' + 'hit\n'.repeat(6));
+  const main = await loadMain(t, dir, [doc]);
+  const [win] = main.windows;
+  await main.ready(win);
+  const out = await main.invoke(win, 'fs:searchFolder', dir, 'hit', { wholeWord: true });
+  assert.equal(out.truncated, true);
+  assert.equal(out.results.length, 5);
+  assert.equal(out.results[0].line, 2);
+  assert.equal(out.results[0].column, 3);
+  assert.equal(out.results[0].text.slice(out.results[0].matchOffset, out.results[0].matchOffset + out.results[0].matchLength), 'hit');
+});

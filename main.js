@@ -8,6 +8,7 @@ const { absolutePath, within, createLocalAccess } = require('./local-access');
 // 与渲染层、测试三方共用的纯函数库（见 src/lib/shared.cjs）
 const { externalLink, mediaType, localAttachment, createLinkTargetResolver, buildNeedleRegex, fileKind } = require('./src/lib/shared.cjs');
 const { Readable } = require('node:stream');
+const { createInterface } = require('node:readline');
 const { version: APP_VERSION } = require('./package.json');
 
 const APP_NAME = 'MDReader';
@@ -48,11 +49,24 @@ let cfg = {
   cjkSpacing: false,
   readPositions: {}, // path -> scrollTop，跨重启记住每个文件读到哪
   fontFamily: null, // 偏好面板选择的正文字体
-  lastSession: null, // 上次关闭时的 { tabs, current, treeRoot }，用于恢复会话
+  lastSessions: null, // 上次退出时每个窗口的标签、活动文件、树根和边界
   pdfScale: 'page-width', // PDF 查看器缩放：数值倍率或 page-width / page-fit / page-actual
   pdfInvert: false, // PDF 夜间反色（只反转页面位图，不动界面）
 };
 const configPath = () => path.join(app.getPath('userData'), 'config.json');
+
+function saveReadPositions(positions) {
+  if (!positions || typeof positions !== 'object' || Array.isArray(positions)) return false;
+  const entries = Object.entries(positions).filter(([p, top]) =>
+    absolutePath(p) && p.length < 1024 && Number.isFinite(top) && top >= 0)
+    .map(([p, top]) => [p, Math.min(10_000_000, Math.round(top))]);
+  if (!entries.length) return false;
+  const updated = new Set(entries.map(([p]) => p));
+  cfg.readPositions = Object.fromEntries([...entries.reverse(),
+    ...Object.entries(cfg.readPositions || {}).filter(([p]) => !updated.has(p))].slice(0, 80));
+  saveCfg();
+  return true;
+}
 function loadCfg() {
   let raw = null;
   try { raw = fs.readFileSync(configPath(), 'utf8'); } catch { return; }
@@ -183,7 +197,7 @@ function targetWindow(explicit) {
 
 async function openPath(rawPath, explicitWin, { scoped = false, anchor = null, request = null } = {}) {
   if (explicitWin?.isDestroyed()) return false;
-  const win = targetWindow(explicitWin) || createWindow({ restore: false });
+  const win = targetWindow(explicitWin) || createWindow();
   const state = windowStates.get(win);
   const p = absolutePath(rawPath);
   try {
@@ -201,6 +215,7 @@ async function openPath(rawPath, explicitWin, { scoped = false, anchor = null, r
       watchTree(p, win);
     } else {
       watchFile(nrm(p), win);
+      if (state.restoring) state.activeFile = nrm(p);
       addRecent(nrm(p));
     }
     if (state.ready) sendTo(win, ...event);
@@ -327,18 +342,22 @@ async function mdrHandler(req, ses, access) {
 }
 
 // ---------- 导出 ----------
-function defaultExportBase() {
-  return cfg.lastFile ? path.basename(cfg.lastFile, path.extname(cfg.lastFile)) : '文档';
+function exportDefaults(win) {
+  const { activeFile, treeRoot } = windowStates.get(win);
+  return {
+    base: activeFile ? path.basename(activeFile, path.extname(activeFile)) : '文档',
+    directory: treeRoot || (activeFile && path.dirname(activeFile)) || app.getPath('documents'),
+  };
 }
 
 async function exportPDF(win, autoPath) {
   if (!win || win.isDestroyed()) return;
-  const base = defaultExportBase();
+  const { base, directory } = exportDefaults(win);
   let target = autoPath; // autoPath：自动化测试用，跳过保存对话框
   if (!target) {
     const r = await dialog.showSaveDialog(win, {
       title: '导出 PDF',
-      defaultPath: path.join(cfg.lastFolder || app.getPath('documents'), `${base}.pdf`),
+      defaultPath: path.join(directory, `${base}.pdf`),
       filters: [{ name: 'PDF', extensions: ['pdf'] }],
     });
     if (r.canceled || !r.filePath || win.isDestroyed()) return;
@@ -365,26 +384,23 @@ async function exportPDF(win, autoPath) {
 
 async function exportHTML(win) {
   if (!win || win.isDestroyed()) return;
-  const html = await win.webContents.executeJavaScript(
-    'window.__mdrDebug && window.__mdrDebug.buildExportHtml ? window.__mdrDebug.buildExportHtml() : null',
-    true,
-  ).catch(() => null);
-  if (!html || win.isDestroyed()) { if (!win.isDestroyed()) sendTo(win, 'open:error', '当前没有可导出的文档'); return; }
-  const base = defaultExportBase();
-  dialog.showSaveDialog(win, {
-    title: '导出 HTML',
-    defaultPath: path.join(cfg.lastFolder || app.getPath('documents'), `${base}.html`),
-    filters: [{ name: 'HTML', extensions: ['html'] }],
-  }).then((r) => {
+  const { base, directory } = exportDefaults(win);
+  try {
+    const html = await win.webContents.executeJavaScript('window.mdrExport.buildHtml()', true);
+    if (win.isDestroyed()) return;
+    if (!html) { sendTo(win, 'open:error', '当前没有可导出的文档'); return; }
+    const r = await dialog.showSaveDialog(win, {
+      title: '导出 HTML',
+      defaultPath: path.join(directory, `${base}.html`),
+      filters: [{ name: 'HTML', extensions: ['html'] }],
+    });
     if (r.canceled || !r.filePath || win.isDestroyed()) return;
-    try {
-      fs.writeFileSync(r.filePath, html, 'utf8');
-      shell.showItemInFolder(r.filePath);
-      sendTo(win, 'open:error', `已导出：${r.filePath}`);
-    } catch (err) {
-      sendTo(win, 'open:error', `导出失败：${String((err && err.message) || err)}`);
-    }
-  });
+    await fsp.writeFile(r.filePath, html, 'utf8');
+    shell.showItemInFolder(r.filePath);
+    sendTo(win, 'open:error', `已导出：${r.filePath}`);
+  } catch (err) {
+    sendTo(win, 'open:error', `导出失败：${err.message}`);
+  }
 }
 
 // ---------- 导出长图 PNG ----------
@@ -395,7 +411,7 @@ const CAPTURE_MAX_PX = 16000; // 单张截图的设备像素上限（Chromium �
 async function captureLongImages(win) {
   const wc = win.webContents;
   const evalJs = (code) => wc.executeJavaScript(code, true);
-  await evalJs('window.__mdrDebug.enterImageCapture()');
+  if (!await evalJs('window.mdrExport.enterImageCapture()')) throw new Error('没有可导出的内容或正在导出');
   try {
     // 等捕获模式的样式生效并完成布局
     await evalJs('new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))');
@@ -439,7 +455,7 @@ async function captureLongImages(win) {
       if (attachedHere) { try { dbg.detach(); } catch {} }
     }
   } finally {
-    if (!wc.isDestroyed()) await evalJs('window.__mdrDebug.exitImageCapture()').catch(() => {});
+    if (!wc.isDestroyed()) await evalJs('window.mdrExport.exitImageCapture()').catch(() => {});
   }
 }
 
@@ -451,18 +467,19 @@ async function exportLongImage(win, autoPath) {
     const names = (base) => (buffers.length === 1
       ? [`${base}.png`]
       : buffers.map((_, i) => `${base}-${i + 1}.png`));
-    let paths = names(autoPath.replace(/\.png$/i, ''));
-    if (!autoPath) {
-      const base = defaultExportBase();
+    let target = autoPath;
+    if (!target) {
+      const { base, directory } = exportDefaults(win);
       const dlg = await dialog.showSaveDialog(win, {
         title: '导出长图 PNG',
-        defaultPath: path.join(cfg.lastFolder || app.getPath('documents'), `${base}.png`),
+        defaultPath: path.join(directory, `${base}.png`),
         filters: [{ name: 'PNG 图片', extensions: ['png'] }],
       });
       if (dlg.canceled || !dlg.filePath || win.isDestroyed()) return;
-      paths = names(dlg.filePath.replace(/\.png$/i, ''));
+      target = dlg.filePath;
     }
-    buffers.forEach((buf, i) => fs.writeFileSync(paths[i], buf));
+    const paths = names(target.replace(/\.png$/i, ''));
+    for (const [i, buffer] of buffers.entries()) await fsp.writeFile(paths[i], buffer);
     if (autoPath) {
       console.log('[export-png] saved:', paths.join(', '),
         `(${Math.round(buffers[0].length / 1024)}KB each)`);
@@ -484,14 +501,14 @@ function popupTreeMenu(win, x, y, info) {
   const items = [];
   if (!info.isDir) {
     items.push({ label: '打开', click: () => openPath(info.path, win, { scoped: true }) });
-    items.push({ label: '在新窗口打开', click: () => openPath(info.path, createWindow({ restore: false })) });
+    items.push({ label: '在新窗口打开', click: () => openPath(info.path, createWindow()) });
     items.push({ label: '在访达中显示', click: () => shell.showItemInFolder(info.path) });
     items.push({ type: 'separator' });
     items.push({ label: '复制路径', click: () => clipboard.writeText(info.path) });
     items.push({ label: '复制文件名', click: () => clipboard.writeText(path.basename(info.path)) });
   } else {
     items.push({ label: '设为文件树根目录', click: () => openPath(info.path, win, { scoped: true }) });
-    items.push({ label: '在新窗口打开文件夹', click: () => openPath(info.path, createWindow({ restore: false })) });
+    items.push({ label: '在新窗口打开文件夹', click: () => openPath(info.path, createWindow()) });
     items.push({ label: '在访达中显示', click: () => shell.showItemInFolder(info.path) });
     items.push({ type: 'separator' });
     items.push({ label: '复制路径', click: () => clipboard.writeText(info.path) });
@@ -591,14 +608,47 @@ function windowBackgroundColor() {
     ? '#363B40' : '#ffffff';
 }
 
-function createWindow({ restore = true } = {}) {
-  const last = [...wins.values()].pop();
-  const b = last ? null : cfg.bounds; // 新窗口继承上次保存的边界
-  const base = b || {};
+let quitting = false;
+
+function savedSessions() {
+  if (Array.isArray(cfg.lastSessions)) return cfg.lastSessions;
+  // 兼容 1.4.0 及更早版本的单窗口记录。
+  if (cfg.lastSession) return [{ ...cfg.lastSession, bounds: cfg.bounds }];
+  return [{ tabs: cfg.lastFile ? [cfg.lastFile] : [], current: cfg.lastFile,
+    treeRoot: cfg.lastFolder, bounds: cfg.bounds }];
+}
+
+function windowSnapshot(win) {
+  const state = windowStates.get(win);
+  const incomplete = state.restoring ? state.initialSession : null;
+  const tabs = [...new Set([...(incomplete?.tabs || []), ...state.files, ...state.startupPaths].filter(isReadable))];
+  const activeFile = state.activeFile || incomplete?.current;
+  const bounds = win.isFullScreen()
+    ? state.initialSession?.bounds || cfg.bounds
+    : { ...win.getNormalBounds(), maximized: win.isMaximized() };
+  return { tabs, current: tabs.includes(activeFile) ? activeFile : tabs.at(-1) || null,
+    treeRoot: state.treeRoot || incomplete?.treeRoot || null, bounds };
+}
+
+function saveSessions(windows) {
+  cfg.lastSessions = windows.map(windowSnapshot);
+  delete cfg.lastSession;
+  cfg.bounds = cfg.lastSessions.at(-1)?.bounds || cfg.bounds;
+  saveCfg();
+}
+
+function restoreWindows(startupPaths = []) {
+  const sessions = savedSessions();
+  if (!sessions.length) return createWindow({ startupPaths });
+  for (const initialSession of sessions.slice(0, -1)) createWindow({ initialSession, background: true });
+  return createWindow({ initialSession: sessions.at(-1), startupPaths });
+}
+
+function createWindow({ initialSession = null, startupPaths = [], background = false } = {}) {
+  const base = initialSession?.bounds || (wins.size ? null : cfg.bounds) || {};
   const ses = session.fromPartition(`mdreader-${randomUUID()}`, { cache: false });
   const state = { access: createLocalAccess(), ready: false, pending: [], files: new Set(),
-    initialFile: restore ? cfg.lastFile : null, initialFolder: restore ? cfg.lastFolder : null,
-    initialSession: restore ? cfg.lastSession : null };
+    activeFile: null, initialSession, startupPaths, restoring: true };
   ses.protocol.handle('mdr', (req) => mdrHandler(req, ses, state.access));
   ses.webRequest.onBeforeRequest({ urls: ['http://*/*', 'https://*/*', 'ws://*/*', 'wss://*/*'] },
     (details, callback) => callback({ cancel: true }));
@@ -630,23 +680,15 @@ function createWindow({ restore = true } = {}) {
   win.once('ready-to-show', () => {
     if (win.isDestroyed()) return;
     if (base.maximized) win.maximize();
-    win.show();
+    if (background) win.showInactive();
+    else win.show();
   });
   win.loadURL(APP_URL);
   win.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
   win.webContents.on('will-frame-navigate', (e) => e.preventDefault());
   win.webContents.on('will-attach-webview', (e) => e.preventDefault());
   win.on('close', () => {
-    if (win.isDestroyed()) return;
-    // 会话（打开的标签、当前文件、树根）随时可存；全屏时只跳过窗口边界（全屏尺寸不可复用）
-    const files = [...state.files];
-    cfg.lastSession = files.length
-      ? { tabs: files, current: cfg.lastFile && files.includes(cfg.lastFile) ? cfg.lastFile : files[files.length - 1], treeRoot: state.treeRoot || null }
-      : null;
-    if (win.isFullScreen()) { saveCfg(); return; }
-    const gb = win.getBounds();
-    cfg.bounds = { ...gb, maximized: win.isMaximized() };
-    saveCfg();
+    if (!quitting && wins.size === 1) saveSessions([win]);
   });
   win.on('closed', () => {
     wins.delete(wcId);
@@ -887,7 +929,7 @@ function registerIpc() {
   });
   const on = (channel, handler) => ipcMain.on(channel, (event, ...args) => {
     const win = trustedWindow(event);
-    if (win) handler(win, ...args);
+    if (win) return handler(win, ...args);
   });
   const resolve = (win, value) => windowStates.get(win).access.resolve(value);
 
@@ -981,44 +1023,59 @@ function registerIpc() {
     const needle = String(query || '').trim();
     if (!needle) return { ok: true, results: [] };
     const re = buildNeedleRegex(needle, { caseSensitive, wholeWord });
-    const matchLine = (line) => { re.lastIndex = 0; return re.test(line); };
-    const SKIP = SKIP_DIRS;
+    const fileLimit = 400;
+    const resultLimit = 120;
     const files = [];
+    let truncated = false;
     async function walk(dir, depth) {
-      if (depth > 12 || files.length >= 400) return;
       let dirents;
       const actual = await resolve(win, dir);
       if (!actual) return;
       try { dirents = await fsp.readdir(actual, { withFileTypes: true }); } catch { return; }
       for (const d of dirents) {
-        if (d.name.startsWith('.') || SKIP.has(d.name)) continue;
+        if (truncated && files.length === fileLimit) return;
+        if (d.name.startsWith('.') || SKIP_DIRS.has(d.name)) continue;
         const full = nrm(path.join(dir, d.name));
-        if (d.isDirectory()) await walk(full, depth + 1);
-        else if (d.isFile() && isMd(d.name)) files.push(full);
+        if (d.isDirectory()) {
+          if (depth < 12) await walk(full, depth + 1);
+          else truncated = true;
+        } else if (d.isFile() && isMd(d.name)) {
+          if (files.length === fileLimit) { truncated = true; return; }
+          files.push(full);
+        }
       }
     }
     await walk(root, 0);
     const results = [];
     for (const p of files) {
-      if (results.length >= 120) break;
-      let content = '';
+      if (results.length === resultLimit) { truncated = true; break; }
       try {
         const actual = await resolve(win, p);
-        if (!actual) continue;
-        const st = await fsp.stat(actual);
-        if (!st.isFile() || st.size > 2 * 1024 * 1024) continue;
-        content = await fsp.readFile(actual, 'utf8');
-      } catch { continue; }
-      const lines = content.split('\n');
-      let perFile = 0;
-      for (let i = 0; i < lines.length && perFile < 5; i++) {
-        if (matchLine(lines[i])) {
-          results.push({ path: p, name: path.basename(p), line: i + 1, text: lines[i].trim().slice(0, 200) });
-          perFile++;
+        if (!actual || !(await fsp.stat(actual)).isFile()) continue;
+        const input = fs.createReadStream(actual, { encoding: 'utf8' });
+        const lines = createInterface({ input, crlfDelay: Infinity });
+        let line = 0;
+        let perFile = 0;
+        try {
+          for await (const text of lines) {
+            line++;
+            const hit = re.exec(text);
+            if (!hit) continue;
+            if (perFile === 5 || results.length === resultLimit) { truncated = true; break; }
+            const column = hit.index;
+            const start = Math.max(0, column - 60);
+            results.push({ path: p, name: path.basename(p), line, column,
+              text: text.slice(start, column + Math.min(hit[0].length, 140) + 60),
+              matchOffset: column - start, matchLength: Math.min(hit[0].length, 140) });
+            perFile++;
+          }
+        } finally {
+          lines.close();
+          input.destroy();
         }
-      }
+      } catch { continue; }
     }
-    return { ok: true, results };
+    return { ok: true, results, truncated };
   });
 
   // ---------- 链接关系索引（反链面板 / 关系图谱） ----------
@@ -1090,13 +1147,20 @@ function registerIpc() {
     return false;
   });
   handle('app:activateTab', (win, p) => {
-    if (!windowStates.get(win).files.has(p)) return false;
+    const state = windowStates.get(win);
+    if (!state.files.has(p)) return false;
+    state.activeFile = p;
     cfg.lastFile = p;
-    cfg.lastFolder = nrm(windowStates.get(win).treeRoot || path.dirname(p));
+    cfg.lastFolder = nrm(state.treeRoot || path.dirname(p));
     saveCfg();
     return true;
   });
   handle('app:closeTab', (win, p) => unwatchFile(p, win));
+  handle('app:orderTabs', (win, order) => {
+    if (!Array.isArray(order)) return;
+    const state = windowStates.get(win);
+    state.files = new Set([...order.filter((p) => state.files.has(p)), ...state.files]);
+  });
   handle('app:closeWindow', (win) => {
     setTimeout(() => { if (!win.isDestroyed()) win.close(); }, 50);
     return true;
@@ -1144,19 +1208,6 @@ function registerIpc() {
       cfg.pdfScale = Number.isFinite(s) && s >= 0.25 && s <= 5 ? s
         : typeof s === 'string' && ['page-width', 'page-fit', 'page-actual'].includes(s) ? s : null;
     }
-    // 阅读位置：path -> scrollTop，上限 120 条（渲染层已经裁剪过，这里再兜一次底）
-    if (Object.hasOwn(patch, 'readPositions') && patch.readPositions && typeof patch.readPositions === 'object'
-      && !Array.isArray(patch.readPositions)) {
-      const clean = {};
-      let n = 0;
-      for (const [k, v] of Object.entries(patch.readPositions)) {
-        if (typeof k === 'string' && k && k.length < 1024 && Number.isFinite(v) && v >= 0 && n < 80) {
-          clean[k] = Math.min(10_000_000, Math.round(v));
-          n++;
-        }
-      }
-      cfg.readPositions = clean;
-    }
     // 正文字体：只放行安全的 CSS 字体栈（来自偏好面板的固定选项，防注入兜底）
     if (Object.hasOwn(patch, 'fontFamily')) {
       const f = patch.fontFamily;
@@ -1165,6 +1216,10 @@ function registerIpc() {
     saveCfg();
     if (Object.hasOwn(patch, 'sidebar')) buildMenu();
     return true;
+  });
+  handle('app:saveReadPositions', (win, positions) => saveReadPositions(positions));
+  ipcMain.on('app:flushReadPositions', (event, positions) => {
+    event.returnValue = !!trustedWindow(event) && saveReadPositions(positions);
   });
   // 主题（偏好面板与菜单共用；切换后广播给所有窗口）
   handle('app:themeList', () => listUserThemes());
@@ -1205,28 +1260,28 @@ function registerIpc() {
     if (state.ready) return;
     state.ready = true;
     const ses = state.initialSession;
-    if (state.pending.length) {
-      const events = state.pending.splice(0);
-      for (const event of events) sendTo(win, ...event);
-    } else if (ses && Array.isArray(ses.tabs) && ses.tabs.length) {
-      // 恢复上次会话：先给文件树根授权，再给其余标签授权（当前文件由 openPath 走完整流程渲染）
-      const tabs = ses.tabs
-        .filter((p) => { try { return typeof p === 'string' && isReadable(p) && fs.existsSync(p); } catch { return false; } })
-        .slice(0, 30);
-      const current = tabs.includes(ses.current) ? ses.current : tabs[tabs.length - 1];
-      if (ses.treeRoot && !win.isDestroyed()) {
-        try { if (fs.existsSync(ses.treeRoot)) await openPath(ses.treeRoot, win); } catch {}
-      }
-      for (const p of tabs) {
-        if (p === current || win.isDestroyed()) continue;
-        try { if (await state.access.grant(p, false)) watchFile(p, win); } catch {}
-      }
-      if (!win.isDestroyed()) sendTo(win, 'session:restore', { tabs, current });
-      if (current && !win.isDestroyed()) await openPath(current, win);
-    } else {
-      if (state.initialFolder) await openPath(state.initialFolder, win);
-      if (state.initialFile && !win.isDestroyed()) await openPath(state.initialFile, win);
+    if (ses?.treeRoot && !win.isDestroyed() && fs.existsSync(ses.treeRoot)) {
+      await openPath(ses.treeRoot, win);
     }
+    if (Array.isArray(ses?.tabs)) {
+      for (const p of ses.tabs) {
+        if (win.isDestroyed()) return;
+        try {
+          if (!isReadable(p) || !(await fsp.stat(p)).isFile()) continue;
+          if (await state.access.grant(p, false) && !win.isDestroyed()) watchFile(p, win);
+        } catch {}
+      }
+      const tabs = [...state.files];
+      const current = tabs.includes(ses.current) ? ses.current : tabs.at(-1);
+      if (tabs.length) sendTo(win, 'session:restore', { tabs });
+      if (current && !win.isDestroyed()) await openPath(current, win);
+    }
+    for (const event of state.pending.splice(0)) sendTo(win, ...event);
+    // Finder / 命令行文件在恢复后追加，最后一个启动文件成为当前标签。
+    while (state.startupPaths.length && !win.isDestroyed()) {
+      await openPath(state.startupPaths.shift(), win);
+    }
+    state.restoring = false;
     if (process.env.MDR_TEST_EXPORT) {
       setTimeout(() => exportLongImage(win, process.env.MDR_TEST_EXPORT).catch(() => {}), 1500);
     }
@@ -1246,6 +1301,15 @@ function findMdArg(args) {
 }
 
 // ---------- 单实例 & 生命周期 ----------
+function openFromSystem(p) {
+  const win = targetWindow();
+  if (!win) { restoreWindows([p]); return; }
+  const state = windowStates.get(win);
+  if (state.restoring) state.startupPaths.push(p);
+  else openPath(p, win);
+}
+
+let launched = false;
 const gotLock = app.requestSingleInstanceLock();
 if (!gotLock) {
   app.quit();
@@ -1259,12 +1323,12 @@ if (!gotLock) {
       w.focus();
     }
     const f = findMdArg(argv);
-    if (f) openPath(f);
+    if (f) openFromSystem(f);
   });
 
   app.on('open-file', (e, p) => {
     e.preventDefault();
-    if (app.isReady() && wins.size) openPath(p);
+    if (launched) openFromSystem(p);
     else pendingOpen.push(p);
   });
 
@@ -1292,20 +1356,30 @@ if (!gotLock) {
       if (cfg.userTheme) return;
       for (const w of wins.values()) if (!w.isDestroyed()) w.setBackgroundColor(windowBackgroundColor());
     });
+    launched = true;
     const argPath = findMdArg(process.argv);
     const pending = pendingOpen.splice(0);
-    const win = createWindow({ restore: !(argPath || pending.length) });
-    if (argPath) openPath(argPath, win);
-    for (const p of pending) openPath(p, win);
+    restoreWindows([...new Set(argPath ? [argPath, ...pending] : pending)]);
   });
 
   app.on('activate', () => {
-    if (wins.size === 0) createWindow();
+    if (!launched) return;
+    if (wins.size === 0) restoreWindows();
     else {
       const arr = [...wins.values()];
       const w = arr[arr.length - 1];
       if (w && !w.isDestroyed()) { w.show(); w.focus(); }
     }
+  });
+  app.on('before-quit', () => {
+    quitting = true;
+    const windows = [...wins.values()];
+    const focused = BrowserWindow.getFocusedWindow();
+    if (focused && windows.includes(focused)) {
+      windows.splice(windows.indexOf(focused), 1);
+      windows.push(focused);
+    }
+    if (windows.length) saveSessions(windows);
   });
   // macOS 惯例：关完所有窗口留在程序坞，⌘Q 才真正退出（activate 里无窗口则新建）
   app.on('window-all-closed', () => { if (!isMac) app.quit(); });

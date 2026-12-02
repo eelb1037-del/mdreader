@@ -74,7 +74,9 @@ function ensureViewer() {
   });
   eventBus.on('updatefindcontrolstate', ({ state, matchesCount }) => {
     if (state === FindState.NOT_FOUND) host?.onFindCount?.(0, 0);
-    else if (state === FindState.FOUND && matchesCount) host?.onFindCount?.(matchesCount.current, matchesCount.total);
+    else if ((state === FindState.FOUND || state === FindState.WRAPPED) && matchesCount) {
+      host?.onFindCount?.(matchesCount.current, matchesCount.total);
+    }
   });
 
   // 容器尺寸变化（窗口缩放、侧栏开合）：pdf_viewer 组件本身不监听 resize，这里重新套用当前缩放模式
@@ -291,10 +293,10 @@ export function find(query, { previous = false, again = false, close = false } =
   if (!findController || !viewer?.pdfDocument) return;
   if (close) {
     lastFindQuery = null;
-    eventBus.dispatch('find', { source: null, type: 'findbarclose' });
+    eventBus.dispatch('findbarclose', { source: null });
     return;
   }
-  const type = again && query && query === lastFindQuery ? 'findagain' : 'find';
+  const type = again && query && query === lastFindQuery ? 'again' : '';
   lastFindQuery = query;
   eventBus.dispatch('find', {
     source: null, type, query, caseSensitive: false, entireWord: false,

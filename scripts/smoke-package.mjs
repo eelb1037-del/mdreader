@@ -109,7 +109,7 @@ try {
   await evaluate("const slider = document.querySelector('#set-fs'); slider.value = '21'; slider.dispatchEvent(new Event('input'))");
   await waitFor(async () => JSON.parse(await readFile(path.join(profile, 'config.json'), 'utf8')).fontSize === 21,
     'preferences saved');
-  assert.ok(await evaluate("window.__mdrDebug.buildExportHtml().then((html) => html.includes('id=\"write\"') && html.includes('data:image/png;base64,'))"));
+  assert.ok(await evaluate("window.mdrExport.buildHtml().then((html) => html.includes('id=\"write\"') && html.includes('data:image/png;base64,'))"));
 
   const wiki = "document.querySelector('a[data-wiki=\"new-note\"]').click()";
   await evaluate(wiki);
@@ -132,15 +132,31 @@ try {
   await waitFor(() => evaluate("document.querySelectorAll('#outline .outline-item').length === 4"), 'pdf outline');
   await evaluate("window.__mdrDebug.find('pineapples')");
   await waitFor(() => evaluate("document.querySelector('#find-count').textContent === '1/1'"), 'pdf find');
+  await evaluate("window.__mdrDebug.find('text layer')");
+  const hit = await waitFor(() => evaluate("document.querySelector('#find-count').textContent.match(/^([1-3])[/]3$/)?.[1]"), 'three PDF matches');
+  const next = `${Number(hit) % 3 + 1}/3`;
+  await evaluate("document.querySelector('#find-next').click()");
+  await waitFor(() => evaluate(`document.querySelector('#find-count').textContent === '${next}'`), 'next PDF match');
+  await evaluate("document.querySelector('#find-prev').click()");
+  await waitFor(() => evaluate(`document.querySelector('#find-count').textContent === '${hit}/3'`), 'previous PDF match');
+  await waitFor(() => evaluate("!!document.querySelector('#pdf-scroll .textLayer .highlight')"), 'PDF highlight');
   await evaluate("window.__mdrDebug.findClose()");
+  await waitFor(() => evaluate("!document.querySelector('#pdf-scroll .textLayer .highlight')"), 'cleared PDF highlights');
   await evaluate("Array.from(document.querySelectorAll('.tab-file')).find((tab) => tab.title.endsWith('test.md')).click()");
   await waitFor(() => evaluate("window.__mdrDebug.state().kind === 'md' && document.getElementById('pdf-box').hidden && !document.querySelector('#write').hidden"), 'pdf → md');
 
   await writeFile(fixture + '.replacement', text + 'Atomic save');
   await rename(fixture + '.replacement', fixture);
   await waitFor(() => evaluate("document.querySelector('#write').textContent.includes('Atomic save')"), 'atomic save');
-  await writeFile(fixture, text + 'Next save');
+  await writeFile(fixture, text + 'Next save\n\n**AUDIT_SENTINEL**\n\n**AUDIT_SENTINEL**');
   await waitFor(() => evaluate("document.querySelector('#write').textContent.includes('Next save')"), 'following save');
+  await evaluate(`document.querySelector('#tab-search').click();
+    const input = document.querySelector('#cross-search-input');
+    input.value = 'AUDIT_SENTINEL';
+    input.dispatchEvent(new Event('input'));`);
+  await waitFor(() => evaluate("document.querySelectorAll('#cross-results .cr-match').length === 2"), 'two folder search hits');
+  await evaluate("document.querySelectorAll('#cross-results .cr-match')[1].click()");
+  await waitFor(() => evaluate("!document.querySelector('#source-view').hidden && document.querySelector('#find-count').textContent === '2/2'"), 'exact second source match');
   console.log('Packaged app smoke passed');
 } finally {
   socket?.close();

@@ -50,6 +50,7 @@ contextBridge.exposeInMainWorld('mdr', {
   watchTree: (p) => ipcRenderer.invoke('app:watchTree', p),
   openPath: (p, anchor, request) => ipcRenderer.invoke('app:openPath', p, anchor, request),
   openRecent: (p, request) => ipcRenderer.invoke('app:openRecent', p, request),
+  orderTabs: (tabs) => ipcRenderer.invoke('app:orderTabs', tabs),
   closeTab: (p) => ipcRenderer.invoke('app:closeTab', p),
   activateTab: (p) => ipcRenderer.invoke('app:activateTab', p),
   closeWindow: () => ipcRenderer.invoke('app:closeWindow'),
@@ -69,6 +70,8 @@ contextBridge.exposeInMainWorld('mdr', {
   listThemes: () => ipcRenderer.invoke('app:themeList'),
   setTheme: (mode, userFile) => ipcRenderer.invoke('app:setTheme', mode, userFile),
   // 配置
+  saveReadPositions: (positions) => ipcRenderer.invoke('app:saveReadPositions', positions),
+  flushReadPositions: (positions) => ipcRenderer.sendSync('app:flushReadPositions', positions),
   getCfg: () => ipcRenderer.invoke('cfg:get'),
   setCfg: (patch) => ipcRenderer.invoke('cfg:set', patch),
   // 窗口底色（跟随主题深浅，避免启动/切换时闪白）

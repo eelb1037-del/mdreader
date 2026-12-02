@@ -1188,7 +1188,6 @@ outlineEl.addEventListener('keydown', (e) => {
 });
 
 // ---------- 渲染主流程 ----------
-let followSearchHit = false; // 本次渲染是否由跨文件搜索触发（布局稳定后要把命中项滚进可视区）
 function restoreScrollFor(p) {
   // 优先本次会话里的记忆，其次是跨重启持久化的阅读位置
   return scrollMemory.get(p) ?? (cfg && cfg.readPositions ? cfg.readPositions[p] : 0) ?? 0;
@@ -1203,10 +1202,9 @@ function applyScrollTarget() {
   if (!userInteracted && currentFile) {
     contentWrap.scrollTop = restoreScrollFor(currentFile);
   }
-  if (followSearchHit && searchRanges.length) focusSearchCurrent();
 }
 
-async function renderFile(p, anchor = null) {
+async function renderFile(p, anchor = null, searchHit = null) {
   if (fileKind(p) === 'pdf') return renderPdf(p, anchor);
   const seq = ++renderSeq;
   requestedFile = p;
@@ -1215,7 +1213,6 @@ async function renderFile(p, anchor = null) {
   if (seq !== renderSeq) return;
   requestedFile = null;
   pendingAnchor = anchor;
-  followSearchHit = false;
   if (!res.ok) {
     // 优雅降级：文件被删/不可读时提示并自动关掉对应标签
     showToast(`文件无法读取或已删除：${fileName(p)}`);
@@ -1224,11 +1221,12 @@ async function renderFile(p, anchor = null) {
   }
 
   mdr.activateTab(p);
+  hidePdfSurface();
+  activeKind = 'md';
 
   // ---------- 缓存命中：零重绘直接挂回 ----------
   const cached = docCache.get(p);
   if (cached && cached.container && cached.revision === res.revision) {
-    hidePdfSurface();
     parkCurrentDoc();
     userInteracted = false;
     currentFile = p;
@@ -1241,7 +1239,7 @@ async function renderFile(p, anchor = null) {
     welcomeEl.classList.remove('show');
     writeEl.hidden = sourceMode;
     sourceViewEl.hidden = !sourceMode;
-    if (sourceMode) setSourceMode(true); // 刷新源码视图（着色）
+    if (sourceMode) setSourceMode(true, false); // 刷新源码视图（着色）
     document.body.classList.toggle('show-numbering', cfg?.showNumbering === true);
     document.title = fileName(p);
     titlebarTitleEl.textContent = fileName(p);
@@ -1250,16 +1248,9 @@ async function renderFile(p, anchor = null) {
     collectFocusBlocks();
     updateFooter();
     requestAnimationFrame(updateOutlineActive); // 此时正文刚显示，要等布局完成再算当前章节
-    if (!findBarEl.hidden) doSearch(findInput.value);
-    if (pendingSearch) {
-      toggleFindBar(true);
-      doSearch(pendingSearch);
-      pendingSearch = null;
-      followSearchHit = true;
-    }
-    if (pendingAnchor) { scrollToHeading(pendingAnchor, false); pendingAnchor = null; }
-    else contentWrap.scrollTop = restoreScrollFor(p);
-    if (followSearchHit && searchRanges.length) focusSearchCurrent();
+    applyScrollTarget();
+    if (searchHit) showCrossSearchHit(searchHit);
+    else if (!findBarEl.hidden) doSearch(findInput.value);
     ensureVisibleInTree(p);
     syncTreeActive(p);
     if (!openTabs.includes(p)) openTabs.push(p);
@@ -1269,7 +1260,6 @@ async function renderFile(p, anchor = null) {
   }
 
   // ---------- 常规渲染 ----------
-  hidePdfSurface();
   parkCurrentDoc();
   userInteracted = false;
   currentFile = p;
@@ -1333,25 +1323,19 @@ async function renderFile(p, anchor = null) {
   welcomeEl.classList.remove('show');
   writeEl.hidden = sourceMode;
   sourceViewEl.hidden = !sourceMode;
-  if (sourceMode) setSourceMode(true);
+  if (sourceMode) setSourceMode(true, false);
   document.body.classList.toggle('show-numbering', cfg?.showNumbering === true);
   document.title = fileName(p);
   titlebarTitleEl.textContent = fileName(p);
   titlebarTitleEl.title = p;
-  if (!findBarEl.hidden) doSearch(findInput.value);
-  // 跨文件搜索点进来时，自动用关键词打开页内搜索
-  if (pendingSearch) {
-    toggleFindBar(true);
-    doSearch(pendingSearch);
-    pendingSearch = null;
-    followSearchHit = true;
-  }
+  if (!searchHit && !findBarEl.hidden) doSearch(findInput.value);
   updateFooter();
   requestAnimationFrame(updateOutlineActive);
 
   renderMermaidAll();
   renderMarkmaps();
   applyScrollTarget();
+  if (searchHit) showCrossSearchHit(searchHit);
 
   // 图片加载后高度变化，未滚动前重新对齐
   $$('img', writeEl).forEach((img) => {
@@ -1399,7 +1383,6 @@ async function renderPdf(p, anchor = null) {
   const res = await mdr.pdfInfo(p);
   if (seq !== renderSeq) return;
   requestedFile = null;
-  followSearchHit = false;
   if (!res.ok) {
     showToast(`文件无法读取或已删除：${fileName(p)}`);
     if (openTabs.includes(p)) closeTab(p);
@@ -1557,6 +1540,7 @@ function updateTabBar() {
       const rect = tab.getBoundingClientRect();
       const to = openTabs.indexOf(p) + (e.clientX >= rect.left + rect.width / 2 ? 1 : 0);
       openTabs.splice(to, 0, moved);
+      mdr.orderTabs(openTabs);
       updateTabBar();
     });
     tabbarEl.appendChild(tab);
@@ -1601,7 +1585,6 @@ function closeTab(p) {
   mdr.closeTab(p);
   closedTabs.push(p);
   if (closedTabs.length > 12) closedTabs.shift();
-  scrollMemory.delete(p);
   docCache.delete(p); // 释放缓存
   if (pdfView) pdfView.invalidate(p); // PDF 文档对象与 worker 线程一并释放
   if (p === currentFile) {
@@ -1672,12 +1655,13 @@ function pushNavSamePage() {
   recordNav({ file: currentFile, scroll: activeScroller().scrollTop });
 }
 
-function openMarkdown(p, anchor, recent = false) {
+function openMarkdown(p, anchor, recent = false, searchHit = null) {
   const request = ++renderSeq;
   requestedFile = p;
+  pendingSearch = searchHit ? { ...searchHit, request } : null;
   const opened = recent ? mdr.openRecent(p, request) : mdr.openPath(p, anchor, request);
   opened.then((ok) => {
-    if (ok !== true && request === renderSeq) { requestedFile = null; navLock = false; }
+    if (ok !== true && request === renderSeq) { requestedFile = null; pendingSearch = null; navLock = false; }
   });
 }
 
@@ -1953,7 +1937,7 @@ function clearSearch() {
   findCountEl.textContent = '0/0';
 }
 
-function doSearch(q) {
+function doSearch(q, hit = null) {
   // PDF：全书搜索由 pdf.js 的 PDFFindController 负责（文本层高亮 + 自动滚到命中项）
   if (activeKind === 'pdf') {
     if (!q || findBarEl.hidden) { if (pdfView) pdfView.find('', { close: true }); findCountEl.textContent = '0/0'; return; }
@@ -1963,7 +1947,7 @@ function doSearch(q) {
   clearSearch();
   const container = sourceMode ? sourceViewEl : writeEl;
   if (!q || container.hidden || !hasHighlightApi) return;
-  const needle = q.toLowerCase();
+  const re = buildNeedleRegex(q, hit?.opts, true);
   const walker = document.createTreeWalker(container, NodeFilter.SHOW_TEXT, {
     acceptNode(n) {
       const p = n.parentElement;
@@ -1972,26 +1956,54 @@ function doSearch(q) {
     },
   });
   const ranges = [];
-  let node;
-  while ((node = walker.nextNode())) {
-    const lower = node.nodeValue.toLowerCase();
-    let i = 0;
-    while ((i = lower.indexOf(needle, i)) !== -1) {
-      const r = document.createRange();
-      r.setStart(node, i);
-      r.setEnd(node, i + needle.length);
-      ranges.push(r);
-      i += needle.length;
+  let selected = -1;
+  if (sourceMode) {
+    // 源码着色会把一行拆成多个文本节点，搜索原文后再映射回 DOM。
+    const text = container.textContent;
+    const nodes = [];
+    let node;
+    while ((node = walker.nextNode())) nodes.push(node);
+    let start = 0;
+    if (hit) {
+      for (let line = 1; line < hit.line && start >= 0; line++) {
+        const newline = text.indexOf('\n', start);
+        start = newline < 0 ? -1 : newline + 1;
+      }
+    }
+    let nodeIndex = 0;
+    let nodeOffset = 0;
+    function setBoundary(range, method, offset) {
+      while (offset > nodeOffset + nodes[nodeIndex].length) {
+        nodeOffset += nodes[nodeIndex++].length;
+      }
+      range[method](nodes[nodeIndex], offset - nodeOffset);
+    }
+    for (const match of text.matchAll(re)) {
+      const range = document.createRange();
+      setBoundary(range, 'setStart', match.index);
+      setBoundary(range, 'setEnd', match.index + match[0].length);
+      if (hit && start >= 0 && match.index === start + hit.column) selected = ranges.length;
+      ranges.push(range);
+    }
+  } else {
+    let node;
+    while ((node = walker.nextNode())) {
+      for (const match of node.nodeValue.matchAll(re)) {
+        const range = document.createRange();
+        range.setStart(node, match.index);
+        range.setEnd(node, match.index + match[0].length);
+        ranges.push(range);
+      }
     }
   }
   searchRanges = ranges;
-  if (ranges.length) {
-    CSS.highlights.set('mdr-search', new Highlight(...ranges));
-    searchIdx = 0;
-    focusSearchCurrent();
-  } else {
-    findCountEl.textContent = '0/0';
-  }
+  if (!ranges.length) return false;
+  const highlight = new Highlight();
+  for (const range of ranges) highlight.add(range);
+  CSS.highlights.set('mdr-search', highlight);
+  searchIdx = selected < 0 ? 0 : selected;
+  focusSearchCurrent();
+  return !hit || selected >= 0;
 }
 
 function focusSearchCurrent() {
@@ -2089,27 +2101,23 @@ contentWrap.addEventListener('wheel', () => { userInteracted = true; }, { passiv
 
 // ---------- 阅读位置持久化（跨重启记住每个文件读到哪） ----------
 let posSaveTimer = null;
-function saveReadPositions() {
-  if (!cfg) return;
-  const merged = {};
-  const old = cfg.readPositions || {};
-  for (const k of Object.keys(old)) merged[k] = old[k];
-  for (const [p, v] of scrollMemory) merged[p] = Math.round(v);
-  // 上限 80：优先保留打开着的标签，其余按原有顺序填入
-  const out = {};
-  let n = 0;
-  for (const p of openTabs) { if (merged[p] !== undefined) { out[p] = merged[p]; n++; } }
-  for (const k of Object.keys(merged)) {
-    if (n >= 80) break;
-    if (out[k] === undefined) { out[k] = merged[k]; n++; }
-  }
-  cfg.readPositions = out;
-  mdr.setCfg({ readPositions: out });
+const dirtyPositions = new Map();
+function saveReadPositions(flush = false) {
+  if (!dirtyPositions.size) return;
+  const positions = Object.fromEntries(dirtyPositions);
+  dirtyPositions.clear();
+  if (flush) mdr.flushReadPositions(positions);
+  else mdr.saveReadPositions(positions);
 }
-function schedulePosSave() {
+function recordReadPosition(file, top) {
+  if (scrollMemory.get(file) === top) return;
+  scrollMemory.set(file, top);
+  dirtyPositions.delete(file);
+  dirtyPositions.set(file, top);
   clearTimeout(posSaveTimer);
   posSaveTimer = setTimeout(saveReadPositions, 800);
 }
+window.addEventListener('beforeunload', () => saveReadPositions(true));
 // 状态栏「滚动浮现、停止 2 秒后淡出」（macOS 原生风格；Typora 无状态栏，保持界面干净）
 let footerFadeTimer = null;
 function wakeFooter() {
@@ -2119,9 +2127,8 @@ function wakeFooter() {
   footerFadeTimer = setTimeout(() => footerEl.classList.add('faded'), 2000);
 }
 contentWrap.addEventListener('scroll', () => {
-  if (currentFile) {
-    scrollMemory.set(currentFile, contentWrap.scrollTop);
-    schedulePosSave();
+  if (currentFile && activeKind === 'md' && !imageCapture) {
+    recordReadPosition(currentFile, contentWrap.scrollTop);
     wakeFooter();
     updateFooterProgress();
   }
@@ -2131,8 +2138,7 @@ pdfScrollEl.addEventListener('wheel', () => { pdfOutlinePinned = null; }, { pass
 // PDF 滚动容器：阅读位置按 scrollTop 记（和 md 同一套 scrollMemory / 跨重启持久化）
 pdfScrollEl.addEventListener('scroll', () => {
   if (currentFile && activeKind === 'pdf') {
-    scrollMemory.set(currentFile, pdfScrollEl.scrollTop);
-    schedulePosSave();
+    recordReadPosition(currentFile, pdfScrollEl.scrollTop);
     wakeFooter();
     updateFooterProgress();
   }
@@ -2466,7 +2472,7 @@ function updateFooterProgress() {
 }
 
 // ---------- 源代码模式（⌘/，带语法着色，位置保持——同 Typora） ----------
-function setSourceMode(on) {
+function setSourceMode(on, refreshFind = true) {
   if (activeKind === 'pdf') return; // 源码模式只对 md 有意义
   if (on && !rawContent) return;
   // 两种视图的长度不同，按"读到了全文的百分之多少"把阅读位置带过去（同 Typora）
@@ -2484,6 +2490,7 @@ function setSourceMode(on) {
   }
   const maxAfter = contentWrap.scrollHeight - contentWrap.clientHeight;
   contentWrap.scrollTop = Math.max(0, Math.round(frac * maxAfter));
+  if (refreshFind && !findBarEl.hidden) doSearch(findInput.value);
   updateFooter();
   if (!on) updateOutlineActive();
 }
@@ -2635,7 +2642,14 @@ qoInput.addEventListener('keydown', (e) => {
 // ---------- 跨文件搜索（侧栏「搜索」Tab，⇧⌘F） ----------
 const crossInput = $('#cross-search-input');
 const crossResults = $('#cross-results');
-let pendingSearch = null; // 打开文档后要自动执行的页内搜索（跨文件搜索点进来时设置）
+let pendingSearch = null; // 只随对应的打开请求生效
+function showCrossSearchHit(hit) {
+  setSourceMode(true, false);
+  userInteracted = true;
+  findBarEl.hidden = false;
+  findInput.value = hit.query;
+  if (!doSearch(hit.query, hit)) showToast('该行的搜索结果已变化，请重新搜索');
+}
 let crossSearchSeq = 0;
 
 function escapeHtml(s) {
@@ -2645,18 +2659,25 @@ function escapeHtml(s) {
 async function runCrossSearch() {
   const root = treeRoot || currentDir;
   const q = crossInput.value.trim();
+  const seq = ++crossSearchSeq;
+  const opts = { ...crossOpts };
   if (!root) { crossResults.innerHTML = '<div class="empty-hint">先打开一个文件夹</div>'; return; }
   if (!q) { crossResults.innerHTML = ''; return; }
-  const seq = ++crossSearchSeq; // 连按回车时只认最后一次的结果
   crossResults.innerHTML = '<div class="empty-hint">搜索中…</div>';
-  const r = await mdr.searchFolder(root, q, crossOpts);
-  if (seq !== crossSearchSeq) return;
+  const r = await mdr.searchFolder(root, q, opts);
+  if (seq !== crossSearchSeq || q !== crossInput.value.trim() || root !== (treeRoot || currentDir)) return;
   crossResults.innerHTML = '';
-  if (!r.ok || !r.results.length) {
-    crossResults.innerHTML = '<div class="empty-hint">（无匹配结果）</div>';
+  if (!r.ok) {
+    crossResults.innerHTML = '<div class="empty-hint">无法搜索此文件夹</div>';
     return;
   }
-  const re = buildNeedleRegex(q, crossOpts, true);
+  if (r.truncated || !r.results.length) {
+    const hint = document.createElement('div');
+    hint.className = 'empty-hint';
+    hint.textContent = r.truncated ? (r.results.length ? '部分结果未显示，可缩小搜索范围' : '已扫描范围内无匹配，可缩小搜索范围后重试')
+      : '（无匹配结果）';
+    crossResults.appendChild(hint);
+  }
   // 按文件分组渲染（主进程已按选项过滤）
   const groups = new Map();
   for (const m of r.results) {
@@ -2682,12 +2703,15 @@ async function runCrossSearch() {
       lineNo.textContent = String(m.line);
       const text = document.createElement('span');
       text.className = 'cr-text';
-      text.innerHTML = escapeHtml(m.text).replace(re, (mm) => `<mark>${mm}</mark>`);
+      const mark = document.createElement('mark');
+      const end = m.matchOffset + m.matchLength;
+      mark.textContent = m.text.slice(m.matchOffset, end);
+      text.append(m.text.slice(0, m.matchOffset), mark, m.text.slice(end));
       row.appendChild(lineNo);
       row.appendChild(text);
-      // 点某一行：打开文档并高亮关键词、定位到第一处命中
-      row.title = `第 ${m.line} 行 — 点击打开并定位`;
-      row.addEventListener('click', () => { pendingSearch = q; openMarkdown(p); });
+      row.title = `第 ${m.line} 行 — 点击定位到源码`;
+      row.addEventListener('click', () => openMarkdown(p, null, false,
+        { query: q, opts, line: m.line, column: m.column }));
       crossResults.appendChild(row);
     }
   }
@@ -3374,17 +3398,19 @@ function renderRecentChips() {
 
 // ---------- 主进程事件 ----------
 mdr.on('open:path', (p, anchor, request) => {
-  if (currentFile && p !== currentFile && !navLock) {
-    recordNav({ file: currentFile, scroll: activeScroller().scrollTop });
-  }
-  navLock = false;
   if (!openTabs.includes(p)) {
     openTabs.push(p);
     updateTabBar();
   }
   if (request != null && request !== renderSeq) return;
+  if (currentFile && p !== currentFile && !navLock) {
+    recordNav({ file: currentFile, scroll: activeScroller().scrollTop });
+  }
+  navLock = false;
+  const searchHit = pendingSearch?.request === request ? pendingSearch : null;
+  pendingSearch = null;
   if (currentFile && p !== currentFile) scrollMemory.set(currentFile, activeScroller().scrollTop);
-  renderFile(p, anchor);
+  renderFile(p, anchor, searchHit);
 });
 // 重启恢复：上次打开的全部标签（当前文件由紧随其后的 open:path 事件渲染）
 mdr.on('session:restore', ({ tabs }) => {
@@ -3484,13 +3510,19 @@ async function init() {
 init();
 
 // 导出长图：捕获模式（隐藏所有 chrome、全展开），由主进程截取 #write 矩形
+let imageCapture = null;
 function enterImageCapture() {
+  if (imageCapture || !currentFile || writeEl.hidden) return false;
+  imageCapture = { file: currentFile, top: contentWrap.scrollTop };
   document.body.classList.add('capture-mode');
-  contentWrap.scrollTo(0, 0);
+  contentWrap.scrollTop = 0;
+  return true;
 }
 function exitImageCapture() {
+  if (!imageCapture) return;
   document.body.classList.remove('capture-mode');
-  if (currentFile) contentWrap.scrollTop = scrollMemory.get(currentFile) || 0;
+  if (currentFile === imageCapture.file) contentWrap.scrollTop = imageCapture.top;
+  imageCapture = null;
 }
 
 async function inlineAsset(u) {
@@ -3593,6 +3625,11 @@ html,body{margin:0;padding:0;height:auto !important;overflow:auto !important;}
 </body>
 </html>`;
 }
+
+// 主进程的导出菜单在当前窗口调用这些方法。
+Object.defineProperty(window, 'mdrExport', {
+  value: Object.freeze({ buildHtml: buildExportHtml, enterImageCapture, exitImageCapture }),
+});
 
 // 供 CDP 自动化验收使用的调试钩子：只调用同样的受限 IPC，不构成提权，
 // 但生产构建无需暴露——仅在测试环境挂载（标记由 preload 判定：沙盒渲染层没有 process.env）
