@@ -9,12 +9,16 @@ const vm = require('node:vm');
 
 const mainPath = path.resolve(__dirname, '../main.js');
 
-async function loadMain(t, dir, argv = []) {
+async function loadMain(t, dir, argv = [], platform = process.platform) {
   const profile = path.join(dir, 'profile');
   await fs.mkdir(profile, { recursive: true });
   const app = Object.assign(new EventEmitter(), {
     setName() {}, setAboutPanelOptions() {}, requestSingleInstanceLock: () => true,
     getPath: () => profile, whenReady: () => Promise.resolve(),
+    hidden: false, focusCalls: [],
+    isHidden() { return this.hidden; },
+    show() { this.hidden = false; },
+    focus(options) { this.focusCalls.push(options.steal); },
   });
   const windows = [];
   let menu;
@@ -28,6 +32,8 @@ async function loadMain(t, dir, argv = []) {
       super();
       this.options = options;
       this.destroyed = false;
+      this.minimized = false;
+      this.actions = [];
       this.messages = [];
       this.webContents = Object.assign(new EventEmitter(), {
         id: windows.length + 1,
@@ -44,6 +50,10 @@ async function loadMain(t, dir, argv = []) {
     isDestroyed() { return this.destroyed; }
     isFullScreen() { return false; }
     isMaximized() { return false; }
+    isMinimized() { return this.minimized; }
+    restore() { this.minimized = false; this.actions.push('restore'); }
+    show() { this.actions.push('show'); }
+    focus() { focused = this; this.actions.push('focus'); }
     getNormalBounds() { return { x: 0, y: 0, width: this.options.width, height: this.options.height }; }
     close() { this.emit('close'); this.destroyed = true; this.emit('closed'); }
   }
@@ -60,7 +70,7 @@ async function loadMain(t, dir, argv = []) {
   const mainRequire = createRequire(mainPath);
   vm.runInNewContext(await fs.readFile(mainPath, 'utf8'), {
     __dirname: path.dirname(mainPath), require: (name) => name === 'electron' ? electron : mainRequire(name),
-    process: { argv, env: {}, platform: process.platform }, console, Buffer, setTimeout, clearTimeout,
+    process: { argv, env: {}, platform }, console, Buffer, setTimeout, clearTimeout,
   }, { filename: mainPath });
   await new Promise((r) => setImmediate(r));
   t.after(() => {
@@ -168,4 +178,45 @@ test('跨文件搜索读取超过 2 MiB 的文档，返回行列并提示结果�
   assert.equal(out.results[0].line, 2);
   assert.equal(out.results[0].column, 3);
   assert.equal(out.results[0].text.slice(out.results[0].matchOffset, out.results[0].matchOffset + out.results[0].matchLength), 'hit');
+});
+
+
+test('Finder 打开文档会前置已有窗口，恢复隐藏和最小化状态', async (t) => {
+  const { dir, paths: [first, next, third] } = await fixtures(t);
+  const main = await loadMain(t, dir, [first], 'darwin');
+  const [win] = main.windows;
+  win.emit('ready-to-show');
+  await main.ready(win);
+
+  win.actions.length = 0;
+  main.app.focusCalls.length = 0;
+  main.app.hidden = true;
+  win.minimized = true;
+  let prevented = false;
+  const [openFile] = main.app.listeners('open-file');
+  await openFile({ preventDefault() { prevented = true; } }, next);
+
+  assert.ok(prevented);
+  assert.equal(main.app.isHidden(), false);
+  assert.deepEqual(main.app.focusCalls, [true]);
+  assert.deepEqual(win.actions, ['restore', 'show', 'focus']);
+  assert.equal(main.windows.length, 1);
+  assert.equal(win.messages.at(-1)[1], next);
+
+  const [secondInstance] = main.app.listeners('second-instance');
+  await secondInstance({}, [third]);
+  assert.equal(win.messages.at(-1)[1], third);
+  assert.equal(main.windows.length, 1);
+});
+
+test('窗口在首次绘制前收到 Finder 打开请求，绘制后前置并打开文档', async (t) => {
+  const { dir, paths: [doc] } = await fixtures(t);
+  const main = await loadMain(t, dir);
+  const [win] = main.windows;
+  main.app.emit('open-file', { preventDefault() {} }, doc);
+  assert.deepEqual(win.actions, []);
+  win.emit('ready-to-show');
+  await main.ready(win);
+  assert.deepEqual(win.actions, ['show', 'focus']);
+  assert.equal(win.messages.at(-1)[1], doc);
 });

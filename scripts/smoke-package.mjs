@@ -103,6 +103,7 @@ try {
 
   await waitFor(() => evaluate("document.querySelector('#write h1')?.textContent.includes('Smoke test')"), 'document');
   await waitFor(() => evaluate("document.querySelector('#write img')?.naturalWidth > 0"), 'scoped image');
+  assert.ok(await evaluate("document.querySelector('#tab-outline').getAttribute('aria-selected') === 'true' && getComputedStyle(document.querySelector('#panel-outline')).display !== 'none' && getComputedStyle(document.querySelector('#panel-files')).display === 'none'"), 'outline on startup');
   assert.ok(await evaluate("!!document.querySelector('#write .katex') && !!document.querySelector('#write table')"));
   assert.ok(await evaluate("window.__mdrDebug.enterPresent(); !!document.querySelector('#present-bar')?.textContent"));
   await evaluate('window.__mdrDebug.exitPresent()');

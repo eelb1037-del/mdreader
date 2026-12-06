@@ -26,20 +26,20 @@
     <div id="app-body">
     <aside id="sidebar">
       <div id="sidebar-tabs">
-        <button id="tab-files" class="tab active" data-tab="files" title="文件 (⌘⌃1)">
+        <button id="tab-files" class="tab" data-tab="files" aria-selected="false" title="文件 (⌘⌃1)">
           <svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"><path d="M1.5 3.5c0-.6.4-1 1-1h3.2l1.4 1.6h7.4c.6 0 1 .4 1 1v7.4c0 .6-.4 1-1 1H2.5c-.6 0-1-.4-1-1v-8z"/></svg>
         </button>
-        <button id="tab-outline" class="tab" data-tab="outline" title="大纲 (⌘⌃2)">
+        <button id="tab-outline" class="tab active" data-tab="outline" aria-selected="true" title="大纲 (⌘⌃2)">
           <svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"><path d="M5.5 3.5h9M5.5 8h9M5.5 12.5h9"/><circle cx="2.4" cy="3.5" r="1" fill="currentColor" stroke="none"/><circle cx="2.4" cy="8" r="1" fill="currentColor" stroke="none"/><circle cx="2.4" cy="12.5" r="1" fill="currentColor" stroke="none"/></svg>
         </button>
-        <button id="tab-search" class="tab" data-tab="search" title="搜索 (⌘⌃3)">
+        <button id="tab-search" class="tab" data-tab="search" aria-selected="false" title="搜索 (⌘⌃3)">
           <svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"><circle cx="6.8" cy="6.8" r="4.6"/><path d="M10.4 10.4 14 14"/></svg>
         </button>
-        <button id="tab-links" class="tab" data-tab="links" title="反链与图谱 (⌘⌃4)">
+        <button id="tab-links" class="tab" data-tab="links" aria-selected="false" title="反链与图谱 (⌘⌃4)">
           <svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="M6.6 9.4a2.7 2.7 0 0 1 0-3.8l2.4-2.4a2.7 2.7 0 0 1 3.8 3.8L11.4 8.4"/><path d="M9.4 6.6a2.7 2.7 0 0 1 0 3.8L7 12.8a2.7 2.7 0 0 1-3.8-3.8L4.6 7.6"/></svg>
         </button>
       </div>
-      <div id="panel-files" class="panel active">
+      <div id="panel-files" class="panel">
         <div id="tree-toolbar">
           <span id="tree-root-name" title=""></span>
           <button id="btn-sort" title="排序：名称">⇅</button>
@@ -47,7 +47,7 @@
         </div>
         <div id="file-tree" class="tree"></div>
       </div>
-      <div id="panel-outline" class="panel">
+      <div id="panel-outline" class="panel active">
         <div id="outline-toolbar">
           <input id="outline-filter" type="text" placeholder="过滤标题…" spellcheck="false">
           <button id="btn-copy-outline" title="复制大纲为 Markdown">⧉</button>

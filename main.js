@@ -644,11 +644,27 @@ function restoreWindows(startupPaths = []) {
   return createWindow({ initialSession: sessions.at(-1), startupPaths });
 }
 
+// 系统传来的文档打开请求是用户主动操作，即使应用被隐藏也应前置窗口。
+function revealWindow(win) {
+  if (!win || win.isDestroyed()) return;
+  const state = windowStates.get(win);
+  if (!state.readyToShow) {
+    state.revealOnShow = true;
+    return;
+  }
+  if (isMac && app.isHidden()) app.show();
+  if (win.isMinimized()) win.restore();
+  win.show();
+  if (isMac) app.focus({ steal: true });
+  win.focus();
+}
+
 function createWindow({ initialSession = null, startupPaths = [], background = false } = {}) {
   const base = initialSession?.bounds || (wins.size ? null : cfg.bounds) || {};
   const ses = session.fromPartition(`mdreader-${randomUUID()}`, { cache: false });
   const state = { access: createLocalAccess(), ready: false, pending: [], files: new Set(),
-    activeFile: null, initialSession, startupPaths, restoring: true };
+    activeFile: null, initialSession, startupPaths, restoring: true,
+    readyToShow: false, revealOnShow: startupPaths.length > 0 };
   ses.protocol.handle('mdr', (req) => mdrHandler(req, ses, state.access));
   ses.webRequest.onBeforeRequest({ urls: ['http://*/*', 'https://*/*', 'ws://*/*', 'wss://*/*'] },
     (details, callback) => callback({ cancel: true }));
@@ -680,7 +696,9 @@ function createWindow({ initialSession = null, startupPaths = [], background = f
   win.once('ready-to-show', () => {
     if (win.isDestroyed()) return;
     if (base.maximized) win.maximize();
-    if (background) win.showInactive();
+    state.readyToShow = true;
+    if (state.revealOnShow) revealWindow(win);
+    else if (background) win.showInactive();
     else win.show();
   });
   win.loadURL(APP_URL);
@@ -1304,9 +1322,10 @@ function findMdArg(args) {
 function openFromSystem(p) {
   const win = targetWindow();
   if (!win) { restoreWindows([p]); return; }
+  revealWindow(win);
   const state = windowStates.get(win);
   if (state.restoring) state.startupPaths.push(p);
-  else openPath(p, win);
+  else return openPath(p, win);
 }
 
 let launched = false;
@@ -1315,21 +1334,16 @@ if (!gotLock) {
   app.quit();
 } else {
   app.on('second-instance', (e, argv) => {
-    const arr = [...wins.values()];
-    if (arr.length) {
-      const w = arr[arr.length - 1];
-      if (w.isMinimized()) w.restore();
-      w.show();
-      w.focus();
-    }
-    const f = findMdArg(argv);
-    if (f) openFromSystem(f);
+    const file = findMdArg(argv);
+    if (!file) { revealWindow(targetWindow()); return; }
+    if (launched) return openFromSystem(file);
+    pendingOpen.push(file);
   });
 
   app.on('open-file', (e, p) => {
     e.preventDefault();
-    if (launched) openFromSystem(p);
-    else pendingOpen.push(p);
+    if (launched) return openFromSystem(p);
+    pendingOpen.push(p);
   });
 
   protocol.registerSchemesAsPrivileged([
@@ -1364,11 +1378,12 @@ if (!gotLock) {
 
   app.on('activate', () => {
     if (!launched) return;
-    if (wins.size === 0) restoreWindows();
+    const win = targetWindow();
+    if (!win) restoreWindows();
     else {
-      const arr = [...wins.values()];
-      const w = arr[arr.length - 1];
-      if (w && !w.isDestroyed()) { w.show(); w.focus(); }
+      if (win.isMinimized()) win.restore();
+      win.show();
+      win.focus();
     }
   });
   app.on('before-quit', () => {

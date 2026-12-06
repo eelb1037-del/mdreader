@@ -3138,7 +3138,7 @@ $('#btn-open-graph').addEventListener('click', openGraph);
 
 // ---------- 侧栏交互 ----------
 $('#tab-files').addEventListener('click', () => switchPanel('files'));
-$('#tab-outline').addEventListener('click', () => { switchPanel('outline'); outlineEl.focus({ preventScroll: true }); });
+$('#tab-outline').addEventListener('click', () => switchPanel('outline'));
 $('#tab-search').addEventListener('click', () => { switchPanel('search'); $('#cross-search-input').focus(); });
 $('#tab-links').addEventListener('click', () => switchPanel('links'));
 const SIDEBAR_TABS = ['files', 'outline', 'search', 'links'];
@@ -3151,7 +3151,6 @@ function switchPanel(tab) {
   if (tab === 'outline') outlineEl.focus({ preventScroll: true });
   if (tab === 'links') updateLinksPanel();
 }
-switchPanel('files');
 
 $('#outline-filter').addEventListener('input', (e) => {
   outlineQuery = e.target.value.trim();
@@ -3637,7 +3636,7 @@ if (mdr.isTest)
 window.__mdrDebug = {
   open: openMarkdown,
   openFolder: setTreeRoot,
-  find: (q) => { toggleFindBar(true); doSearch(q || ''); },
+  find: (q) => { findInput.value = q || ''; toggleFindBar(true); },
   findClose: () => toggleFindBar(false),
   setTheme: (m) => { themeMode = m; applyTheme(); },
   source: (on) => setSourceMode(on),
