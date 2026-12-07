@@ -38,10 +38,12 @@ jobs:
           node scripts/smoke-package.mjs "$app/Contents/MacOS/Electron" "$app/Contents/Resources/app"
 
       - uses: actions/upload-artifact@v5
+        if: startsWith(github.ref, 'refs/tags/') || github.event_name == 'workflow_dispatch'
         with:
           name: MDReader-macOS-arm64
           path: dist-out/MDReader-darwin-arm64/MDReader-v*-macOS-arm64.zip
           if-no-files-found: error
+          retention-days: 2
 
   attach:
     # 只有打标签触发的构建才上传。同名 Release 需要事先建好（草稿也可以），这里不会自动创建。
