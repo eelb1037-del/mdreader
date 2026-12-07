@@ -6,7 +6,18 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 
 APP_DIR="dist-out/MDReader-darwin-arm64"
-APP="$APP_DIR/MDReader.app"
+APP_NAME=MDReader
+BUNDLE_ID=com.local.mdreader
+if [ -f "$APP_DIR/bundle-id" ]; then
+  BUNDLE_ID=$(<"$APP_DIR/bundle-id")
+  if [[ ! "$BUNDLE_ID" =~ ^[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)+$ ]]; then
+    echo "应用标识无效：$APP_DIR/bundle-id" >&2
+    exit 1
+  fi
+  APP_DIR="dist-out/MDReader-tools-darwin-arm64"
+  APP_NAME=MDReader-Tools
+fi
+LIVE_APP="$APP_DIR/$APP_NAME.app"
 VERSION=$(node -p "require('./package.json').version")
 ZIP="$APP_DIR/MDReader-v$VERSION-macOS-arm64.zip"
 if [ "$(uname -s)" != Darwin ] || [ "$(uname -m)" != arm64 ]; then
@@ -20,8 +31,11 @@ npm run build
 # 2. 复制 Electron 运行时
 # 新版 npm 默认不执行依赖的安装脚本，npm ci 之后 Electron 的二进制可能还没下载
 node scripts/ensure-electron.js
-rm -rf "$APP"
 mkdir -p "$APP_DIR"
+# 先在隐藏目录完成打包，避免 Launch Services 在固定路径把半成品登记为 Electron。
+TEMP_DIR=$(mktemp -d "$APP_DIR/.package.XXXXXXXX")
+trap 'rm -rf "$TEMP_DIR"' EXIT
+APP="$TEMP_DIR/$APP_NAME.app"
 cp -R node_modules/electron/dist/Electron.app "$APP"
 
 # 3. 注入应用源码（Electron 会优先加载 Contents/Resources/app/）
@@ -40,9 +54,9 @@ fs.writeFileSync(process.argv[1], JSON.stringify({ name: p.name, productName: p.
 PLIST="$APP/Contents/Info.plist"
 PB=/usr/libexec/PlistBuddy
 "$PB" -c "Set :CFBundleName MDReader" "$PLIST"
-"$PB" -c "Set :CFBundleDisplayName MDReader" "$PLIST" 2>/dev/null || \
-  "$PB" -c "Add :CFBundleDisplayName string MDReader" "$PLIST"
-"$PB" -c "Set :CFBundleIdentifier com.local.mdreader" "$PLIST"
+"$PB" -c "Set :CFBundleDisplayName $APP_NAME" "$PLIST" 2>/dev/null || \
+  "$PB" -c "Add :CFBundleDisplayName string $APP_NAME" "$PLIST"
+"$PB" -c "Set :CFBundleIdentifier $BUNDLE_ID" "$PLIST"
 "$PB" -c "Set :CFBundleShortVersionString $VERSION" "$PLIST"
 "$PB" -c "Set :CFBundleVersion $VERSION" "$PLIST"
 
@@ -102,12 +116,29 @@ fi
 # 分两步：--deep 给全部嵌套二进制补基础签名，再单独给外层套 DR（--deep 会把 DR 连带
 # 套到 Helper 上，它们的 identifier 与 DR 不符，严格校验会报 nested code invalid）
 codesign --force --deep --sign - "$APP" 2>/dev/null
-codesign --force --sign - --requirements '=designated => identifier "com.local.mdreader"' "$APP" 2>/dev/null
+codesign --force --sign - --requirements "=designated => identifier \"$BUNDLE_ID\"" "$APP" 2>/dev/null
 
 codesign --verify --deep --strict "$APP"
-TEMP_DIR=$(mktemp -d "$APP_DIR/.archive.XXXXXXXX")
-trap 'rm -rf "$TEMP_DIR"' EXIT
 ditto -c -k --sequesterRsrc --keepParent "$APP" "$TEMP_DIR/MDReader.zip"
+
+# 保留 .app 目录，让程序坞的文件书签在重打包后继续指向同一目录。
+LOCK="$APP_DIR/.publish-lock"
+if ! mkdir "$LOCK"; then
+  echo "无法取得应用更新锁：$LOCK" >&2
+  exit 1
+fi
+trap 'rmdir "$LOCK"; rm -rf "$TEMP_DIR"' EXIT
+mkdir -p "$LIVE_APP"
+if [ -d "$LIVE_APP/Contents" ]; then
+  mv "$LIVE_APP/Contents" "$TEMP_DIR/previous-contents"
+fi
+if ! mv "$APP/Contents" "$LIVE_APP/Contents"; then
+  if [ -d "$TEMP_DIR/previous-contents" ] && ! mv "$TEMP_DIR/previous-contents" "$LIVE_APP/Contents"; then
+    trap 'rmdir "$LOCK"' EXIT
+    echo "旧应用内容保留在：$TEMP_DIR/previous-contents" >&2
+  fi
+  exit 1
+fi
 mv "$TEMP_DIR/MDReader.zip" "$ZIP"
 echo "打包完成：$ZIP"
 du -sh "$ZIP"

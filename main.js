@@ -292,10 +292,21 @@ async function serveFile(p, ses, { media = false, req = null } = {}) {
     const m = range ? /bytes=(\d*)-(\d*)/.exec(range) : null;
     if (m) {
       const size = st.size;
-      let start = m[1] === '' ? null : Number.parseInt(m[1], 10);
-      let end = m[2] === '' ? size - 1 : Math.min(Number.parseInt(m[2], 10), size - 1);
-      if (start === null) start = Math.max(0, size - Number.parseInt(m[2], 10)); // 后缀式 bytes=-N
-      if (Number.isNaN(start) || start > end || start >= size) {
+      let start;
+      let end;
+      if (m[1] === '') {
+        // 后缀式 bytes=-N：取最后 N 字节
+        const suffix = Number.parseInt(m[2], 10);
+        if (!Number.isFinite(suffix) || suffix <= 0) {
+          return new Response(null, { status: 416, headers: { 'content-range': `bytes */${size}` } });
+        }
+        start = Math.max(0, size - suffix);
+        end = size - 1;
+      } else {
+        start = Number.parseInt(m[1], 10);
+        end = m[2] === '' ? size - 1 : Math.min(Number.parseInt(m[2], 10), size - 1);
+      }
+      if (Number.isNaN(start) || Number.isNaN(end) || start > end || start >= size) {
         return new Response(null, { status: 416, headers: { 'content-range': `bytes */${size}` } });
       }
       headers.set('content-range', `bytes ${start}-${end}/${size}`);
@@ -374,7 +385,7 @@ async function exportPDF(win, autoPath) {
       generateTaggedPDF: true,
     });
     if (win.isDestroyed()) return;
-    fs.writeFileSync(target, data);
+    await fsp.writeFile(target, data);
     if (!autoPath) shell.showItemInFolder(target);
     sendTo(win, 'open:error', `已导出：${target}`);
   } catch (err) {
@@ -534,7 +545,9 @@ function popupContentMenu(win, x, y, info) {
   const items = [];
   if (info.image) {
     items.push({ label: '复制图片', click: () => copyImageFile(info.image) });
-    items.push({ label: '用「预览」打开', click: () => { shell.openPath(info.image); } });
+    if (localAttachment(info.image, (ext) => MIME[ext])) {
+      items.push({ label: '用「预览」打开', click: () => { shell.openPath(info.image); } });
+    }
     items.push({ label: '在访达中显示图片', click: () => shell.showItemInFolder(info.image) });
     items.push({ type: 'separator' });
   }
@@ -549,7 +562,7 @@ function popupContentMenu(win, x, y, info) {
       const u = externalLink(info.link);
       if (u) shell.openExternal(u).catch(() => {});
     } });
-    else if ((/\.(md|markdown|mdown|mkd|mdx)(#.*)?$/i.test(info.link) || fileKind(info.target) === 'pdf') && info.target) {
+    else if ((isMd || fileKind(info.target) === 'pdf') && info.target) {
       items.push({ label: '打开链接的文档',
         click: () => openPath(info.target, win, { scoped: true, anchor: info.anchor }) });
     }

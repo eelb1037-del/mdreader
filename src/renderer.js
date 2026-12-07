@@ -14,7 +14,9 @@ import hljs from 'highlight.js/lib/common';
 import hljsDockerfile from 'highlight.js/lib/languages/dockerfile';
 import hljsPowershell from 'highlight.js/lib/languages/powershell';
 import hljsNginx from 'highlight.js/lib/languages/nginx';
-// mermaid / katex / markmap 体积大，改为按需动态加载（见下方 getMermaid/getKatex/getMarkmap）
+import { createLightbox, decodeLocalPath } from './lightbox.js';
+import { createPresentMode } from './present-mode.js';
+// mermaid / katex / markmap / graph-view / export 体积较大或低频使用，改为按需动态加载
 
 hljs.registerLanguage('dockerfile', hljsDockerfile);
 hljs.registerLanguage('powershell', hljsPowershell);
@@ -29,12 +31,12 @@ function getKatex() {
     katex = (await import('katex')).default;
     renderMathInElement = (await import('katex/contrib/auto-render')).default;
     await import('katex/dist/contrib/mhchem.mjs'); // \ce 化学公式支持（副作用注册）
-  })();
+  })().catch((err) => { katexPromise = null; throw err; });
   return katexPromise;
 }
 let mermaidPromise = null;
 function getMermaid() {
-  mermaidPromise ||= import('mermaid').then((m) => m.default);
+  mermaidPromise ||= import('mermaid').then((m) => m.default).catch((err) => { mermaidPromise = null; throw err; });
   return mermaidPromise;
 }
 let markmapPromise = null;
@@ -42,7 +44,7 @@ function getMarkmap() {
   markmapPromise ||= Promise.all([import('markmap-lib'), import('markmap-view')]).then(([lib, view]) => ({
     transformer: new lib.Transformer(),
     Markmap: view.Markmap,
-  }));
+  })).catch((err) => { markmapPromise = null; throw err; });
   return markmapPromise;
 }
 
@@ -130,12 +132,26 @@ function parkCurrentDoc() {
   docCache.set(currentFile, entry);
   evictDocCache();
 }
+function disposeDocContainer(container) {
+  if (!container) return;
+  $$('.md-markmap', container).forEach((d) => {
+    if (d._mm) { try { d._mm.destroy(); } catch {} d._mm = null; }
+  });
+  container.replaceChildren();
+}
+function deleteDocCache(p) {
+  const e = docCache.get(p);
+  if (e?.container) disposeDocContainer(e.container);
+  docCache.delete(p);
+}
+function clearDocCache() {
+  for (const e of docCache.values()) if (e?.container) disposeDocContainer(e.container);
+  docCache.clear();
+}
 function evictDocCache() {
   while (docCache.size > DOC_CACHE_MAX) {
     const oldest = docCache.keys().next().value;
-    const e = docCache.get(oldest);
-    if (e && e.container) e.container.replaceChildren(); // 释放内存
-    docCache.delete(oldest);
+    deleteDocCache(oldest);
   }
 }
 
@@ -268,31 +284,58 @@ md.renderer.rules.wiki_link = (tokens, idx) => {
 };
 
 // 清理原始 HTML 并在节点进入活动 DOM 之前重写媒体路径。
-function sanitizeHtml(html, directory) {
-  const template = document.createElement('template');
-  template.innerHTML = html;
-  $$('script, iframe, frame, frameset, object, embed, link, meta, base, form, style, input[type=hidden]', template.content)
-    .forEach((el) => el.remove());
-  $$('*', template.content).forEach((el) => {
+const DANGEROUS_TAGS = 'script, iframe, frame, frameset, object, embed, link, meta, base, form, style, template, foreignobject, input[type=hidden]';
+const URL_ATTRS = new Set(['src', 'href', 'xlink:href', 'poster', 'formaction', 'action', 'data']);
+function isUnsafeUrl(val) {
+  const cleaned = String(val || '').replace(/[\x00-\x20]+/g, '');
+  return /^(?:javascript|vbscript):/i.test(cleaned) || /^data:text\/html/i.test(cleaned);
+}
+function sanitizeSubtree(root, directory) {
+  $$(DANGEROUS_TAGS, root).forEach((el) => el.remove());
+  $$('*', root).forEach((el) => {
+    const tag = el.tagName.toLowerCase();
     for (const attr of [...el.attributes]) {
       const name = attr.name.toLowerCase();
-      if (name.startsWith('on') || name === 'srcset' || name === 'ping'
-        || (['src', 'href', 'xlink:href', 'poster'].includes(name)
-          && /^javascript:/i.test(attr.value.replace(/[\t\n\r]/g, '').trim()))) {
+      if (name.startsWith('on') || name === 'srcset' || name === 'ping' || name === 'name'
+        || (URL_ATTRS.has(name) && isUnsafeUrl(attr.value))) {
         el.removeAttribute(attr.name);
+        continue;
+      }
+      if (name === 'style') {
+        // 仅保留 Markdown 表格对齐产生的 text-align，防止 position:fixed 等 UI 遮蔽攻击
+        const align = (tag === 'td' || tag === 'th') && /^\s*text-align\s*:\s*(left|center|right)\s*;?\s*$/i.exec(attr.value);
+        if (align) el.setAttribute('style', `text-align:${align[1].toLowerCase()}`);
+        else el.removeAttribute(attr.name);
+        continue;
+      }
+      if (name === 'id') {
+        // 防止正文 HTML 伪造应用 UI 的 id（如 #user-theme-link、#settings）导致 DOM Clobbering；
+        // 仅允许标题锚点和脚注保留不与应用元素冲突的 id
+        const isHeading = /^h[1-6]$/.test(tag);
+        const isFootnote = /^fn(?:ref)?\d*$/i.test(attr.value);
+        if ((!isHeading && !isFootnote) || attr.value === 'user-theme-link' || document.getElementById(attr.value)) {
+          el.removeAttribute(attr.name);
+        }
       }
     }
   });
 
-  for (const element of $$('img[src], video[src], video[poster], audio[src], source[src]', template.content)) {
-    for (const attr of ['src', 'poster']) {
-      const raw = element.getAttribute(attr);
-      if (!raw || /^data:(image|audio|video)\//i.test(raw)) continue;
-      const p = localHref(raw, directory);
-      if (p) element.setAttribute(attr, 'mdr://local/' + encodeURIComponent(p));
-      else element.removeAttribute(attr);
+  if (directory !== null) {
+    for (const element of $$('img[src], video[src], video[poster], audio[src], source[src], image[href], image[xlink\\:href]', root)) {
+      for (const attr of ['src', 'poster', 'href', 'xlink:href']) {
+        const raw = element.getAttribute(attr);
+        if (!raw || /^data:(image|audio|video)\//i.test(raw)) continue;
+        const p = localHref(raw, directory);
+        if (p) element.setAttribute(attr, 'mdr://local/' + encodeURIComponent(p));
+        else element.removeAttribute(attr);
+      }
     }
   }
+}
+function sanitizeHtml(html, directory) {
+  const template = document.createElement('template');
+  template.innerHTML = html;
+  sanitizeSubtree(template.content, directory);
   return template.content;
 }
 
@@ -328,6 +371,7 @@ async function renderMermaidAll() {
   const divs = $$('.md-mermaid', writeEl);
   if (!divs.length) return; // 没有图就不加载 mermaid（约 1.5MB）
   const mermaid = await getMermaid();
+  if (seq !== renderSeq || !divs[0]?.isConnected) return;
   const theme = isDark() ? 'dark' : 'default';
   if (mermaidTheme !== theme) {
     try {
@@ -426,15 +470,24 @@ function applyCallouts() {
     const m = (p.textContent || '').match(/^\[!(NOTE|TIP|IMPORTANT|WARNING|CAUTION|DANGER|INFO|SUCCESS)\]\s*/i);
     if (!m) return;
     const type = CALLOUT_TYPES[m[1].toLowerCase()] || CALLOUT_TYPES.note;
-    // 去掉标记文本（可能横跨节点，逐节点清理）
+    // 去掉标记文本（可能横跨节点，逐文本节点清理，保留后续 HTML 结构）
     let left = m[0].length;
-    for (const node of [...p.childNodes]) {
-      if (left <= 0) break;
-      const text = node.textContent;
-      if (text.length <= left) { left -= text.length; node.remove(); }
-      else { node.textContent = text.slice(left); left = 0; }
+    const walker = document.createTreeWalker(p, NodeFilter.SHOW_TEXT);
+    const toRemove = [];
+    while (left > 0) {
+      const tn = walker.nextNode();
+      if (!tn) break;
+      if (tn.data.length <= left) { left -= tn.data.length; toRemove.push(tn); }
+      else { tn.data = tn.data.slice(left); left = 0; }
     }
-    if (!p.textContent.trim()) p.remove();
+    toRemove.forEach((tn) => tn.remove());
+    // breaks:true 下 > [!NOTE]\n> body 去掉标记后会残留前导 <br> 或空包裹节点
+    while (p.firstChild && (p.firstChild.nodeName === 'BR'
+      || (p.firstChild.nodeType === Node.TEXT_NODE && !p.firstChild.data.trim())
+      || (p.firstChild.nodeType === Node.ELEMENT_NODE && !p.firstChild.textContent.trim() && !p.firstChild.querySelector('img')))) {
+      p.firstChild.remove();
+    }
+    if (!p.textContent.trim() && !p.querySelector('img')) p.remove();
     bq.classList.add('callout', `callout-${m[1].toLowerCase()}`);
     bq.style.setProperty('--callout-color', type.color);
     const title = document.createElement('div');
@@ -447,19 +500,34 @@ function applyCallouts() {
 // ---------- markmap 思维导图（```markmap 围栏） ----------
 // 注意：svg 必须有显式像素宽高——markmap 的 fit 会读取 SVGLength.value，
 // 百分比长度会抛 NotSupportedError 并在每帧循环报错拖垮渲染进程
-async function createMarkmapIn(div) {
+async function createMarkmapIn(div, seq = renderSeq) {
+  if (!div.isConnected || seq !== renderSeq) return;
   try {
     const code = div.dataset.src || div.textContent || '';
     div.dataset.src = code;
     const { transformer, Markmap } = await getMarkmap();
+    if (!div.isConnected || seq !== renderSeq) return;
     const { root } = transformer.transform(code);
+    // 清洗 markmap 节点内容（markmap-lib 内部使用 html:true 的 markdown-it）
+    const sanitizeNode = (node) => {
+      if (typeof node.content === 'string' && node.content) {
+        const frag = sanitizeHtml(node.content, currentDir);
+        const box = document.createElement('div');
+        box.appendChild(frag);
+        node.content = box.innerHTML;
+      }
+      if (Array.isArray(node.children)) node.children.forEach(sanitizeNode);
+    };
+    sanitizeNode(root);
+    if (div._mm) { try { div._mm.destroy(); } catch {} div._mm = null; }
     div.textContent = '';
     const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
     svg.setAttribute('width', String(Math.max(300, Math.round(div.clientWidth) || 800)));
     svg.setAttribute('height', '380');
     div.appendChild(svg);
     const mm = Markmap.create(svg, { autoFit: false, duration: 0 }, root);
-    requestAnimationFrame(() => { try { mm.fit(); } catch {} });
+    div._mm = mm;
+    requestAnimationFrame(() => { if (div.isConnected && div._mm === mm) { try { mm.fit(); } catch {} } });
     div.classList.remove('md-markmap-error');
   } catch (e) {
     div.classList.add('md-markmap-error');
@@ -467,16 +535,18 @@ async function createMarkmapIn(div) {
   }
 }
 function renderMarkmaps() {
+  const seq = renderSeq;
   $$('.md-markmap-src', writeEl).forEach((pre) => {
     const div = document.createElement('div');
     div.className = 'md-markmap';
     div.dataset.src = pre.querySelector('code')?.textContent || '';
     pre.replaceWith(div);
-    requestAnimationFrame(() => createMarkmapIn(div));
+    requestAnimationFrame(() => createMarkmapIn(div, seq));
   });
 }
 function rebuildMarkmaps() {
-  $$('.md-markmap', writeEl).forEach(createMarkmapIn);
+  const seq = renderSeq;
+  $$('.md-markmap', writeEl).forEach((div) => createMarkmapIn(div, seq));
 }
 
 // ---------- 正文标题折叠（仿 typora_plugin collapse_section） ----------
@@ -517,7 +587,23 @@ function sectionSiblings(h) {
   return out;
 }
 function foldSection(h, fold) {
-  for (const el of sectionSiblings(h)) el.style.display = fold ? 'none' : '';
+  if (fold) {
+    for (const el of sectionSiblings(h)) el.style.display = 'none';
+    return;
+  }
+  // 展开时尊重内部仍处于折叠状态的子标题
+  const folded = getFoldSet();
+  let skipUntilLevel = null;
+  for (const el of sectionSiblings(h)) {
+    const isH = /^H[1-6]$/.test(el.tagName);
+    const lvl = isH ? +el.tagName[1] : 7;
+    if (skipUntilLevel !== null) {
+      if (isH && lvl <= skipUntilLevel) skipUntilLevel = null;
+      else continue;
+    }
+    el.style.display = '';
+    if (isH && el.id && folded.has(el.id)) skipUntilLevel = lvl;
+  }
 }
 function toggleSectionFold(id) {
   const set = getFoldSet();
@@ -581,6 +667,11 @@ function enhanceTables() {
   $$('table', writeEl).forEach((table) => {
     if (table.dataset.enhanced) return;
     table.dataset.enhanced = '1';
+    for (const row of table.rows) {
+      for (const cell of row.cells) {
+        cell.classList.toggle('md-table-long-cell', cell.textContent.trim().length >= 8);
+      }
+    }
     const ths = $$('thead th', table);
     ths.forEach((th, i) => {
       th.addEventListener('click', (e) => {
@@ -620,9 +711,11 @@ function startColResize(e, table, ths, th) {
   e.preventDefault();
   e.stopPropagation();
   const startX = e.clientX;
+  const tableWidth = table.getBoundingClientRect().width;
   const widths = ths.map((t) => t.getBoundingClientRect().width);
+  table.classList.add('md-table-resized');
   table.style.tableLayout = 'fixed';
-  table.style.width = table.getBoundingClientRect().width + 'px';
+  table.style.width = tableWidth + 'px';
   ths.forEach((t, i) => { t.style.width = widths[i] + 'px'; });
   const idx = ths.indexOf(th);
   const w0 = widths[idx];
@@ -632,110 +725,18 @@ function startColResize(e, table, ths, th) {
   window.addEventListener('mouseup', up);
 }
 
-// ---------- 演示模式（F10）：按 h1/h2 分页放映 ----------
-let presentMode = false;
-let presentSlides = [];
-let presentIdx = 0;
-let presentScrollTop = 0;
-let blackoutOn = false;
-let outlineOverlayOn = false;
-let presentBarEl = null;
-let presentOutlineEl = null;
-let blackoutEl = null;
-
-function ensurePresentDom() {
-  if (!presentBarEl) {
-    presentBarEl = document.createElement('div');
-    presentBarEl.id = 'present-bar';
-    document.body.appendChild(presentBarEl);
-  }
-  if (!blackoutEl) {
-    blackoutEl = document.createElement('div');
-    blackoutEl.id = 'blackout';
-    blackoutEl.hidden = true;
-    blackoutEl.addEventListener('click', toggleBlackout);
-    document.body.appendChild(blackoutEl);
-  }
-  if (!presentOutlineEl) {
-    presentOutlineEl = document.createElement('div');
-    presentOutlineEl.id = 'present-outline';
-    document.body.appendChild(presentOutlineEl);
-  }
-}
-function enterPresent() {
-  if (writeEl.hidden || presentMode) return;
-  ensurePresentDom();
-  presentScrollTop = contentWrap.scrollTop;
-  presentMode = true;
-  document.body.classList.add('present-mode');
-  presentSlides = outlineItems.filter((i) => i.level <= 2);
-  if (!presentSlides.length) presentSlides = outlineItems.slice(0, 1);
-  if (!presentSlides.length) { exitPresent(); return; }
-  // 从当前滚动位置就近开始
-  const st = contentWrap.scrollTop;
-  presentIdx = 0;
-  presentSlides.forEach((s, i) => {
-    const top = s.el.getBoundingClientRect().top + contentWrap.scrollTop
-      - contentWrap.getBoundingClientRect().top;
-    if (top <= st + 60) presentIdx = i;
-  });
-  document.documentElement.requestFullscreen().catch(() => {});
-  goToSlide(presentIdx);
-  showToast('演示模式：→/空格 下一页 · ← 上一页 · O 大纲 · B 黑屏 · Esc 退出', 4000);
-}
-function exitPresent() {
-  presentMode = false;
-  blackoutOn = false;
-  outlineOverlayOn = false;
-  document.body.classList.remove('present-mode', 'blackout');
-  if (presentBarEl) presentBarEl.hidden = true;
-  if (blackoutEl) blackoutEl.hidden = true;
-  if (presentOutlineEl) presentOutlineEl.hidden = true;
-  if (document.fullscreenElement) document.exitFullscreen().catch(() => {});
-  contentWrap.scrollTop = presentScrollTop;
-}
-document.addEventListener('fullscreenchange', () => {
-  if (presentMode && !document.fullscreenElement) exitPresent();
+// ---------- 演示模式（F10）：已拆分至 src/present-mode.js ----------
+const present = createPresentMode({
+  writeEl,
+  contentWrap,
+  getOutlineItems: () => outlineItems,
+  showToast,
 });
-
-function goToSlide(i) {
-  if (!presentSlides.length) return;
-  presentIdx = Math.max(0, Math.min(presentSlides.length - 1, i));
-  const el = presentSlides[presentIdx].el;
-  if (el) {
-    const y = el.getBoundingClientRect().top - contentWrap.getBoundingClientRect().top
-      + contentWrap.scrollTop;
-    contentWrap.scrollTo({ top: Math.max(0, y), behavior: 'auto' });
-  }
-  updatePresentBar();
-  updatePresentOutline();
-}
-function presentStep(dir) { goToSlide(presentIdx + dir); }
-function updatePresentBar() {
-  if (!presentBarEl) return;
-  presentBarEl.hidden = false;
-  presentBarEl.textContent = `${presentIdx + 1} / ${presentSlides.length} · ${presentSlides[presentIdx].text}`;
-}
-function updatePresentOutline() {
-  if (!presentOutlineEl) return;
-  presentOutlineEl.hidden = !outlineOverlayOn;
-  presentOutlineEl.innerHTML = '';
-  for (let i = 0; i < presentSlides.length; i++) {
-    const row = document.createElement('div');
-    row.className = 'po-row' + (i === presentIdx ? ' active' : '');
-    row.textContent = `${i + 1}. ${presentSlides[i].text}`;
-    row.addEventListener('click', () => goToSlide(i));
-    presentOutlineEl.appendChild(row);
-  }
-}
-function toggleBlackout() {
-  blackoutOn = !blackoutOn;
-  if (blackoutEl) blackoutEl.hidden = !blackoutOn;
-}
-function togglePresentOutline() {
-  outlineOverlayOn = !outlineOverlayOn;
-  updatePresentOutline();
-}
+const enterPresent = () => present.enter();
+const exitPresent = () => present.exit();
+const presentStep = (dir) => present.step(dir);
+const toggleBlackout = () => present.toggleBlackout();
+const togglePresentOutline = () => present.toggleOutline();
 
 // ---------- 偏好设置面板（⌘,）：字号 / 行距 / 内容宽度 ----------
 function applyPrefs() {
@@ -831,8 +832,8 @@ miniBox?.addEventListener('click', (e) => {
   const max = contentWrap.scrollHeight - contentWrap.clientHeight;
   contentWrap.scrollTo({ top: frac * max, behavior: 'auto' });
 });
-// 正文尺寸一变（图片/图表加载完、折叠、调字号、窗口缩放）就重算密度条和字数
-new ResizeObserver(() => { scheduleMiniMap(); updateOutlineActive(); updateFooter(); }).observe(writeEl);
+// 正文尺寸一变（图片/图表加载完、折叠、调字号、窗口缩放）就重算密度条与阅读进度（不重复做全量字数统计）
+new ResizeObserver(() => { scheduleMiniMap(); updateOutlineActive(); updateFooterProgress(); }).observe(writeEl);
 
 // ---------- 大纲 / [TOC] ----------
 let outlineQuery = '';
@@ -1094,7 +1095,6 @@ function scrollToHeading(id, smooth) {
 
 let spyTick = false;
 contentWrap.addEventListener('scroll', () => {
-  if (currentFile) scrollMemory.set(currentFile, contentWrap.scrollTop);
   updateMiniMarker();
   if (spyTick) return;
   spyTick = true;
@@ -1220,6 +1220,7 @@ async function renderFile(p, anchor = null, searchHit = null) {
     return;
   }
 
+  if (present.isActive()) exitPresent();
   mdr.activateTab(p);
   hidePdfSurface();
   activeKind = 'md';
@@ -1228,6 +1229,7 @@ async function renderFile(p, anchor = null, searchHit = null) {
   const cached = docCache.get(p);
   if (cached && cached.container && cached.revision === res.revision) {
     parkCurrentDoc();
+    tableSortState = null;
     userInteracted = false;
     currentFile = p;
     currentDir = nrmPath(res.dir);
@@ -1247,6 +1249,11 @@ async function renderFile(p, anchor = null, searchHit = null) {
     buildOutline();
     collectFocusBlocks();
     updateFooter();
+    if (cached.dark !== isDark()) {
+      cached.dark = isDark();
+      if (!writeEl.hidden) { renderMermaidAll(); rebuildMarkmaps(); }
+      else diagramsDirty = true;
+    }
     requestAnimationFrame(updateOutlineActive); // 此时正文刚显示，要等布局完成再算当前章节
     applyScrollTarget();
     if (searchHit) showCrossSearchHit(searchHit);
@@ -1260,14 +1267,17 @@ async function renderFile(p, anchor = null, searchHit = null) {
   }
 
   // ---------- 常规渲染 ----------
+  // 含公式的文档先确保 KaTeX 就绪再切换 DOM/状态，避免异步中断导致界面留白与状态不一致
+  if (res.content.includes('$') || res.content.includes('\\(') || res.content.includes('\\[')) {
+    await getKatex();
+    if (seq !== renderSeq) return;
+  }
   parkCurrentDoc();
+  tableSortState = null;
   userInteracted = false;
   currentFile = p;
   currentDir = nrmPath(res.dir);
   rawContent = res.content;
-  // 含公式的文档在 md 渲染前确保 KaTeX 就绪（math_inline/!mathblock 渲染回调同步引用它）
-  if (rawContent.includes('$')) await getKatex();
-  if (seq !== renderSeq) return;
   resetSlugs();
   clearSearch();
 
@@ -1351,8 +1361,8 @@ async function renderFile(p, anchor = null, searchHit = null) {
   updateLinksPanel();
 
   // 登记缓存条目（container 在切走时由 parkCurrentDoc 填充）
-  docCache.delete(p);
-  docCache.set(p, { container: null, revision: res.revision });
+  deleteDocCache(p);
+  docCache.set(p, { container: null, revision: res.revision, dark: isDark() });
   evictDocCache();
 }
 
@@ -1388,9 +1398,13 @@ async function renderPdf(p, anchor = null) {
     if (openTabs.includes(p)) closeTab(p);
     return;
   }
+  if (present.isActive()) exitPresent();
   mdr.activateTab(p);
   // 从 md 切过来：先把正文停进缓存，再切换内容区（切回时零重绘）
   if (activeKind !== 'pdf') parkCurrentDoc();
+  tableSortState = null;
+  focusBlocks = [];
+  outlineItems = [];
   activeKind = 'pdf';
   userInteracted = false;
   currentFile = p;
@@ -1577,23 +1591,32 @@ function cycleTab(dir) {
   switchTab(next);
 }
 
-function closeTab(p) {
-  const idx = openTabs.indexOf(p);
-  if (idx === -1) return;
-  openTabs.splice(idx, 1);
-  if (p === requestedFile) { renderSeq++; requestedFile = null; }
-  mdr.closeTab(p);
-  closedTabs.push(p);
-  if (closedTabs.length > 12) closedTabs.shift();
-  docCache.delete(p); // 释放缓存
-  if (pdfView) pdfView.invalidate(p); // PDF 文档对象与 worker 线程一并释放
-  if (p === currentFile) {
-    const next = openTabs[Math.min(idx, openTabs.length - 1)];
+function closeTabs(paths) {
+  const targets = new Set(paths.filter((p) => openTabs.includes(p)));
+  if (!targets.size) return;
+  let closedCurrent = false;
+  let fallbackIdx = -1;
+  for (const p of targets) {
+    const idx = openTabs.indexOf(p);
+    if (idx === -1) continue;
+    if (p === currentFile) { closedCurrent = true; fallbackIdx = idx; }
+    openTabs.splice(idx, 1);
+    if (p === requestedFile) { renderSeq++; requestedFile = null; }
+    mdr.closeTab(p);
+    closedTabs.push(p);
+    if (closedTabs.length > 12) closedTabs.shift();
+    deleteDocCache(p);
+    if (pdfView) pdfView.invalidate(p); // PDF 文档对象与 worker 线程一并释放
+  }
+  if (closedCurrent) {
+    const next = openTabs[Math.min(fallbackIdx, openTabs.length - 1)];
     if (next) { switchTab(next); return; }
     // 所有标签都关闭 → 回到欢迎页
     hidePdfSurface();
     activeKind = null;
-    writeEl.replaceChildren(); // 直接清空（缓存条目已删，勿再 park）
+    disposeDocContainer(writeEl); // 直接清空（缓存条目已删，勿再 park）
+    tableSortState = null;
+    focusBlocks = [];
     currentFile = null;
     currentDir = null;
     rawContent = null;
@@ -1612,12 +1635,14 @@ function closeTab(p) {
   }
   updateTabBar();
 }
+function closeTab(p) {
+  closeTabs([p]);
+}
 
 function reopenClosedTab() {
   const p = closedTabs.pop();
   if (!p) { showToast('没有可恢复的标签页'); return; }
   openMarkdown(p, null, true);
-  setTimeout(() => { if (currentFile !== p) showToast('无法恢复：文件可能已被删除'); }, 900);
 }
 
 // ---------- 后退 / 前进（阅读导航历史） ----------
@@ -1787,19 +1812,24 @@ function setTreeRoot(root) {
   renderTree();
 }
 
+function isUnderDir(p, root) {
+  if (!p || !root) return false;
+  return p === root || p.startsWith(root.endsWith('/') ? root : root + '/');
+}
+
 // 打开文件时让它在树里可见：必要时切换根目录并展开祖先
 function ensureVisibleInTree(file) {
-  const under = treeRoot && (file === treeRoot || file.startsWith(treeRoot.endsWith('/') ? treeRoot : treeRoot + '/'));
+  const under = isUnderDir(file, treeRoot);
   if (!under) {
     treeRoot = dirOf(file);
-    expandedDirs = new Set([...expandedDirs].filter((d) => d.startsWith(treeRoot)));
+    expandedDirs = new Set([...expandedDirs].filter((d) => isUnderDir(d, treeRoot)));
     dirCache.clear();
     mdIndexCache.clear();
     applyTreeWatch();
   }
   let d = dirOf(file);
   let changed = false;
-  while (d && d.startsWith(treeRoot) && d !== treeRoot) {
+  while (d && isUnderDir(d, treeRoot) && d !== treeRoot) {
     if (!expandedDirs.has(d)) { expandedDirs.add(d); changed = true; }
     d = dirOf(d);
   }
@@ -1844,6 +1874,7 @@ function detectUserThemeDark() {
   }
   return /dark|night|nord|dracula|mono|dim|black|ocean/i.test((cfg && cfg.userTheme) || '');
 }
+let diagramsDirty = false;
 function syncDarkFlag() {
   const dark = isDark();
   const userTheme = !!(cfg && cfg.userTheme);
@@ -1857,13 +1888,19 @@ function syncDarkFlag() {
   const want = dark ? 'dark' : 'default';
   if (mermaidTheme && mermaidTheme !== want) {
     mermaidTheme = null;
-    if (!writeEl.hidden) renderMermaidAll();
+    if (!writeEl.hidden) {
+      diagramsDirty = false;
+      renderMermaidAll();
+      if (currentFile && docCache.has(currentFile)) docCache.get(currentFile).dark = dark;
+    } else {
+      diagramsDirty = true;
+    }
   }
   mdr.setWindowBackground?.(dark ? '363B40' : 'ffffff'); // 窗口底色跟上一致，启动和切换时不闪白
 }
 function applyTheme() {
   const userTheme = cfg && cfg.userTheme;
-  let link = $('#user-theme-link');
+  let link = document.head.querySelector('#user-theme-link');
   if (userTheme) {
     // 第三方主题：去掉内置的 data-theme（内置深色样式不再介入），配色交给主题 CSS
     document.documentElement.removeAttribute('data-theme');
@@ -1872,6 +1909,8 @@ function applyTheme() {
     // 样式表刚报"加载完成"时，规则未必已经套到页面上（实测这一刻量到的背景色还是旧的），
     // 所以紧接着、隔两帧、再晚一点各判一次。
     const onLoaded = () => {
+      link.onload = null;
+      link.onerror = null;
       settle();
       requestAnimationFrame(() => requestAnimationFrame(settle));
       setTimeout(settle, 400);
@@ -1882,14 +1921,14 @@ function applyTheme() {
         link.id = 'user-theme-link';
         link.rel = 'stylesheet';
         link.dataset.name = userTheme;
-        link.addEventListener('load', onLoaded, { once: true });
-        link.addEventListener('error', onLoaded, { once: true });
+        link.onload = onLoaded;
+        link.onerror = onLoaded;
         link.href = url;
         document.head.appendChild(link);
       } else {
         link.dataset.name = userTheme;
-        link.addEventListener('load', onLoaded, { once: true });
-        link.addEventListener('error', onLoaded, { once: true });
+        link.onload = onLoaded;
+        link.onerror = onLoaded;
         link.href = url;
       }
       userThemeDark = cfg.userThemeDark === true; // 加载完成前先用上次的结果
@@ -1901,7 +1940,8 @@ function applyTheme() {
     document.documentElement.dataset.theme = resolvedTheme();
     link?.remove();
   }
-  rebuildMarkmaps();
+  if (!writeEl.hidden) rebuildMarkmaps();
+  else diagramsDirty = true;
   syncDarkFlag();
 }
 mdr.on('sys:theme-changed', (dark) => {
@@ -2044,7 +2084,7 @@ $('#find-next').addEventListener('click', searchNext);
 $('#find-close').addEventListener('click', () => toggleFindBar(false));
 
 document.addEventListener('keydown', (e) => {
-  if (presentMode) {
+  if (present.isActive()) {
     if (e.key === 'Escape') { exitPresent(); e.preventDefault(); return; }
     if (e.key === 'ArrowRight' || e.key === ' ' || e.key === 'PageDown') { presentStep(1); e.preventDefault(); return; }
     if (e.key === 'ArrowLeft' || e.key === 'PageUp') { presentStep(-1); e.preventDefault(); return; }
@@ -2053,19 +2093,19 @@ document.addEventListener('keydown', (e) => {
     return;
   }
   if (e.key === 'Escape') {
-    if (graphOpen) closeGraph();
-    else if (!lightboxEl.hidden) closeLightbox();
+    if (isGraphOpen()) closeGraph();
+    else if (lightbox.isOpen()) closeLightbox();
     else if (!settingsEl.hidden) toggleSettings(false);
     else if (!qoEl.hidden) toggleQuickOpen(false);
     else if (!findBarEl.hidden) toggleFindBar(false);
   }
   // 空格翻页（阅读器核心键位：空格下翻一屏，⇧空格上翻）。
   // 输入框/大纲键盘导航/任何浮层打开时不接管；演示模式在上方分支已处理。
-  if (e.key === ' ' && !e.ctrlKey && !e.metaKey && !e.altKey && !presentMode) {
+  if (e.key === ' ' && !e.ctrlKey && !e.metaKey && !e.altKey && !present.isActive()) {
     const t = e.target;
     const inField = !!(t && (t.closest('input, textarea, select, [contenteditable="true"], #outline')
       || t.isContentEditable));
-    const modalOpen = !lightboxEl.hidden || graphOpen || !settingsEl.hidden || !qoEl.hidden;
+    const modalOpen = lightbox.isOpen() || isGraphOpen() || !settingsEl.hidden || !qoEl.hidden;
     const scroller = activeScroller();
     const docVisible = activeKind === 'pdf' ? !pdfBoxEl.hidden : !writeEl.hidden;
     if (!inField && !modalOpen && currentFile && docVisible) {
@@ -2077,7 +2117,7 @@ document.addEventListener('keydown', (e) => {
     }
   }
   // 灯箱打开时 ←/→ 切换图片
-  if (!lightboxEl.hidden && !lightboxEl.matches('[hidden]')) {
+  if (lightbox.isOpen()) {
     if (e.key === 'ArrowLeft') { lbStep(-1); e.preventDefault(); }
     else if (e.key === 'ArrowRight') { lbStep(1); e.preventDefault(); }
   }
@@ -2091,7 +2131,7 @@ window.addEventListener('mouseup', (e) => {
 
 // 演示模式点击翻页（链接/按钮/媒体除外——点图开灯箱，不翻页）
 writeEl.addEventListener('click', (e) => {
-  if (!presentMode) return;
+  if (!present.isActive()) return;
   if (e.target.closest('a, button, img, .md-mermaid, .col-resizer, .heading-anchor, .section-caret')) return;
   presentStep(1);
 });
@@ -2261,166 +2301,13 @@ function addCodeCopyButtons() {
   });
 }
 
-// ---------- 图片灯箱（点击放大，Esc/点击关闭） ----------
-// ---------- 灯箱（图片 / Mermaid 图：滚轮缩放、拖动平移、←→ 切换、右键复制或用预览打开） ----------
-const lightboxEl = $('#lightbox');
-const lightboxImg = $('#lightbox-img');
-const lbPrev = $('#lb-prev');
-const lbNext = $('#lb-next');
-const lbCount = $('#lb-count');
-const lbCaption = $('#lb-caption');
-
-// mdr://local/<enc> → 本地路径（供主进程校验后复制/预览）；data: 等其他来源返回 null
-function decodeLocalPath(src) {
-  if (src && src.startsWith('mdr://local/')) {
-    try { return decodeURIComponent(src.slice('mdr://local/'.length)); } catch { return null; }
-  }
-  return null;
-}
-
-let lbItems = []; // { src, caption, fsPath }
-let lbIdx = 0;
-let lbScale = 1;
-let lbX = 0;
-let lbY = 0;
-let lbDrag = null; // { px, py, x, y, moved }
-
-function lbApply() {
-  lightboxImg.style.transform = `translate(${lbX}px, ${lbY}px) scale(${lbScale})`;
-  lightboxEl.classList.toggle('zoomed', lbScale > 1.001);
-}
-
-function lbReset() {
-  lbScale = 1;
-  lbX = 0;
-  lbY = 0;
-  lbApply();
-}
-
-function lbShow() {
-  const it = lbItems[lbIdx];
-  if (!it) return;
-  lightboxImg.src = it.src;
-  lbCount.textContent = lbItems.length > 1 ? `${lbIdx + 1} / ${lbItems.length}` : '';
-  lbCaption.textContent = it.caption || '';
-  lbPrev.hidden = lbIdx <= 0;
-  lbNext.hidden = lbIdx >= lbItems.length - 1;
-  lbReset();
-}
-
-function openLightbox(items, idx) {
-  if (!items.length) return;
-  lbItems = items;
-  lbIdx = Math.max(0, Math.min(idx, items.length - 1));
-  lbShow();
-  lightboxEl.hidden = false;
-}
-
-function closeLightbox() {
-  lightboxEl.hidden = true;
-  lightboxImg.src = '';
-  lbItems = [];
-}
-
-function lbStep(dir) {
-  if (!lbItems.length) return;
-  const next = lbIdx + dir;
-  if (next < 0 || next >= lbItems.length) return;
-  lbIdx = next;
-  lbShow();
-}
-
-// 正文里的图片集合（跳过链接图片和无来源的占位图）
-function collectDocImages() {
-  return $$('img', writeEl)
-    .filter((img) => !img.closest('a') && img.getAttribute('src'))
-    .map((img) => ({
-      src: img.currentSrc || img.src,
-      caption: img.alt || img.title || '',
-      fsPath: decodeLocalPath(img.getAttribute('src') || ''),
-    }));
-}
-
-function openMermaidLightbox(svg) {
-  const clone = svg.cloneNode(true);
-  clone.setAttribute('xmlns', 'http://www.w3.org/2000/svg');
-  const vb = (clone.getAttribute('viewBox') || '').split(/\s+/).map(Number);
-  if (vb.length === 4 && vb[2] > 0 && vb[3] > 0) {
-    if (!clone.getAttribute('width')) clone.setAttribute('width', Math.round(vb[2]));
-    if (!clone.getAttribute('height')) clone.setAttribute('height', Math.round(vb[3]));
-  }
-  const src = 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(clone.outerHTML);
-  openLightbox([{ src, caption: 'Mermaid 图（滚轮缩放，Esc 关闭）', fsPath: null }], 0);
-}
-
-writeEl.addEventListener('click', (e) => {
-  // Mermaid 图点击放大
-  const mmSvg = e.target.closest('.md-mermaid svg');
-  if (mmSvg) {
-    e.preventDefault();
-    openMermaidLightbox(mmSvg);
-    return;
-  }
-  const img = e.target.closest('img');
-  // 没有可显示来源的图（比如被拦下的远程图占位）不打开灯箱
-  if (!img || img.closest('a') || !img.getAttribute('src')) return;
-  const imgs = collectDocImages();
-  const idx = Math.max(0, imgs.findIndex((it) => (img.currentSrc || img.src) === it.src));
-  openLightbox(imgs, idx);
+// ---------- 灯箱（已拆分至 src/lightbox.js） ----------
+const lightbox = createLightbox({
+  writeEl,
+  showContentMenu: (x, y, info) => mdr.showContentMenu(x, y, info),
 });
-
-// 缩放：以光标为中心
-lightboxEl.addEventListener('wheel', (e) => {
-  e.preventDefault();
-  const factor = e.deltaY < 0 ? 1.15 : 1 / 1.15;
-  const next = Math.min(12, Math.max(1, lbScale * factor));
-  if (next === lbScale) return;
-  const rect = lightboxImg.getBoundingClientRect();
-  const cx = e.clientX - (rect.left + rect.width / 2);
-  const cy = e.clientY - (rect.top + rect.height / 2);
-  const k = next / lbScale;
-  lbX = cx - (cx - lbX) * k;
-  lbY = cy - (cy - lbY) * k;
-  lbScale = next;
-  if (lbScale === 1) { lbX = 0; lbY = 0; }
-  lbApply();
-}, { passive: false });
-
-// 拖动平移；点按（几乎没移动）时关闭
-lightboxEl.addEventListener('pointerdown', (e) => {
-  if (e.button !== 0) return;
-  lbDrag = { px: e.clientX, py: e.clientY, x: lbX, y: lbY, moved: false };
-  lightboxImg.classList.add('panning');
-});
-window.addEventListener('pointermove', (e) => {
-  if (!lbDrag) return;
-  const dx = e.clientX - lbDrag.px;
-  const dy = e.clientY - lbDrag.py;
-  if (Math.abs(dx) + Math.abs(dy) > 4) lbDrag.moved = true;
-  if (lbScale > 1) { lbX = lbDrag.x + dx; lbY = lbDrag.y + dy; lbApply(); }
-});
-window.addEventListener('pointerup', (e) => {
-  if (!lbDrag) return;
-  const moved = lbDrag.moved;
-  lbDrag = null;
-  lightboxImg.classList.remove('panning');
-  if (!moved && lbScale === 1 && !e.target.closest('#lb-prev, #lb-next')) closeLightbox();
-});
-lightboxEl.addEventListener('dblclick', (e) => {
-  if (e.target.closest('#lb-prev, #lb-next')) return;
-  if (lbScale > 1) { lbReset(); return; }
-  lbScale = 2.5;
-  lbX = 0;
-  lbY = 0;
-  lbApply();
-});
-lbPrev.addEventListener('click', () => lbStep(-1));
-lbNext.addEventListener('click', () => lbStep(1));
-lightboxEl.addEventListener('contextmenu', (e) => {
-  e.preventDefault();
-  const it = lbItems[lbIdx];
-  if (it?.fsPath) mdr.showContentMenu(e.screenX, e.screenY, { image: it.fsPath });
-});
+const closeLightbox = () => lightbox.close();
+const lbStep = (dir) => lightbox.step(dir);
 
 // ---------- 标题 ¶ 锚点（Typora 交互；¶ 用样式画，不占标题文字） ----------
 function addHeadingAnchors() {
@@ -2492,7 +2379,15 @@ function setSourceMode(on, refreshFind = true) {
   contentWrap.scrollTop = Math.max(0, Math.round(frac * maxAfter));
   if (refreshFind && !findBarEl.hidden) doSearch(findInput.value);
   updateFooter();
-  if (!on) updateOutlineActive();
+  if (!on) {
+    if (diagramsDirty) {
+      diagramsDirty = false;
+      renderMermaidAll();
+      rebuildMarkmaps();
+      if (currentFile && docCache.has(currentFile)) docCache.get(currentFile).dark = isDark();
+    }
+    updateOutlineActive();
+  }
 }
 
 // ---------- 专注模式（F8，仿 Typora：非当前块变暗） ----------
@@ -2580,8 +2475,10 @@ function renderQo(list) {
   });
 }
 
+let qoSeq = 0;
 async function toggleQuickOpen(force) {
   const show = force !== undefined ? force : qoEl.hidden;
+  const seq = ++qoSeq;
   if (show) {
     qoEl.hidden = false;
     qoInput.value = '';
@@ -2590,13 +2487,16 @@ async function toggleQuickOpen(force) {
       qoEntries = [];
       renderQo([]);
       qoResults.innerHTML = '<div class="qo-hint">先打开一个文件夹（⌥⌘O）再使用快速打开</div>';
+      qoInput.focus();
     } else {
       qoResults.innerHTML = '<div class="qo-hint">加载中…</div>';
+      qoInput.focus();
       const r = await mdr.listAllMd(root, { includePdf: true }); // 快速打开也列 PDF
+      if (seq !== qoSeq || qoEl.hidden) return;
       qoEntries = r.ok ? r.entries.slice(0, 3000) : [];
-      renderQo(baseQoEntries());
+      if (qoInput.value.trim()) doQoFilter();
+      else renderQo(baseQoEntries());
     }
-    qoInput.focus();
   } else {
     qoEl.hidden = true;
   }
@@ -2752,13 +2652,18 @@ async function getLinkIndex() {
   const root = treeRoot || currentDir;
   if (!root) return null;
   if (linkState.rootKey !== root || !linkState.promise) {
-    linkState.rootKey = root;
+    const reqRoot = root;
+    linkState.rootKey = reqRoot;
     linkState.edges = null;
     linkState.files = null;
-    linkState.promise = mdr.linkIndex(root).then((r) => {
-      linkState.edges = r.ok ? r.edges : [];
-      linkState.files = r.ok ? r.files : [];
-      return linkState;
+    linkState.promise = mdr.linkIndex(reqRoot).then((r) => {
+      const edges = r.ok ? r.edges : [];
+      const files = r.ok ? r.files : [];
+      if (linkState.rootKey === reqRoot) {
+        linkState.edges = edges;
+        linkState.files = files;
+      }
+      return { edges, files };
     }).catch(() => ({ edges: [], files: [] }));
   }
   return linkState.promise;
@@ -2772,7 +2677,7 @@ function invalidateLinkIndex() {
     linkState.promise = null;
     linkState.edges = null;
     updateLinksPanel();
-    if (graphOpen) rebuildGraph();
+    if (isGraphOpen()) graphView?.rebuild();
   }, 800);
 }
 
@@ -2846,294 +2751,31 @@ async function updateLinksPanel() {
   }
 }
 
-// ---------- 关系图谱（力导向图浮层） ----------
-const graphOverlay = $('#graph-overlay');
-const graphCanvas = $('#graph-canvas');
-const graphTip = $('#graph-tip');
-const graphCtx = graphCanvas.getContext('2d');
-let graphOpen = false;
-let graphSim = null; // { alpha, raf }
-let graphView = { scale: 1, panX: 0, panY: 0 };
-let graphData = null; // { nodes: Map(path->{x,y,vx,vy,deg}), edges, adj, cur, root, total }
-let graphLayoutCache = new Map(); // root -> Map(path -> {x, y})（关闭时保存，重开延续布局）
-let graphDrag = null;
-let graphHover = null;
-let graphResizeHandler = null;
-
-function openGraph() {
-  if (graphOpen) return;
-  graphOpen = true;
-  graphOverlay.hidden = false;
-  graphResizeHandler = () => sizeGraphCanvas();
-  window.addEventListener('resize', graphResizeHandler);
-  rebuildGraph();
+// ---------- 关系图谱（已拆分至 src/graph-view.js，首次打开时按需加载） ----------
+let graphView = null;
+let graphViewPromise = null;
+function getGraphView() {
+  graphViewPromise ||= import('./graph-view.js').then(({ createGraphView }) => {
+    graphView = createGraphView({
+      getLinkIndex,
+      getTreeRoot: () => treeRoot,
+      getCurrentDir: () => currentDir,
+      getCurrentFile: () => currentFile,
+      fileName,
+      openMarkdown,
+    });
+    return graphView;
+  }).catch((err) => { graphViewPromise = null; throw err; });
+  return graphViewPromise;
+}
+function isGraphOpen() { return !!graphView?.isOpen(); }
+async function openGraph() {
+  const gv = await getGraphView();
+  gv.open();
 }
 function closeGraph() {
-  if (!graphOpen) return;
-  graphOpen = false;
-  graphOverlay.hidden = true;
-  if (graphSim?.raf) cancelAnimationFrame(graphSim.raf);
-  if (graphData) {
-    while (graphLayoutCache.size >= 8) graphLayoutCache.delete(graphLayoutCache.keys().next().value);
-    graphLayoutCache.set(graphData.root, new Map(
-      [...graphData.nodes].map(([p, n]) => [p, { x: n.x, y: n.y }])));
-  }
-  graphSim = null;
-  graphDrag = null;
-  graphHover = null;
-  graphTip.hidden = true;
-  if (graphResizeHandler) { window.removeEventListener('resize', graphResizeHandler); graphResizeHandler = null; }
+  graphView?.close();
 }
-$('#graph-close').addEventListener('click', closeGraph);
-
-function sizeGraphCanvas() {
-  const dpr = window.devicePixelRatio || 1;
-  graphCanvas.width = Math.max(1, Math.round(graphCanvas.clientWidth * dpr));
-  graphCanvas.height = Math.max(1, Math.round(graphCanvas.clientHeight * dpr));
-}
-
-async function rebuildGraph() {
-  sizeGraphCanvas();
-  const st = await getLinkIndex();
-  if (!graphOpen) return;
-  const root = treeRoot || currentDir || '';
-  const edgesAll = (st?.edges || []).filter((e) => e.from !== e.to);
-  const deg = new Map();
-  for (const e of edgesAll) for (const k of [e.from, e.to]) deg.set(k, (deg.get(k) || 0) + 1);
-  let keep = [...new Set([...deg.keys(), ...(currentFile ? [currentFile] : [])])];
-  if (keep.length > 500) {
-    keep.sort((a, b) => (deg.get(b) || 0) - (deg.get(a) || 0));
-    keep = keep.slice(0, 500);
-  }
-  const keepSet = new Set(keep);
-  const edges = edgesAll.filter((e) => keepSet.has(e.from) && keepSet.has(e.to));
-  const nodes = new Map();
-  const cached = graphLayoutCache.get(root) || new Map();
-  const sorted = [...keep].sort((a, b) => (deg.get(b) || 0) - (deg.get(a) || 0));
-  sorted.forEach((p, i) => {
-    const c = cached.get(p);
-    if (c) { nodes.set(p, { x: c.x, y: c.y, vx: 0, vy: 0, deg: deg.get(p) || 0 }); return; }
-    const r = 50 + Math.sqrt(i) * 36;
-    const ang = i * 2.399963; // 黄金角螺旋初始布局
-    nodes.set(p, { x: Math.cos(ang) * r, y: Math.sin(ang) * r, vx: 0, vy: 0, deg: deg.get(p) || 0 });
-  });
-  const adj = new Map();
-  for (const e of edges) {
-    if (!adj.has(e.from)) adj.set(e.from, new Set());
-    if (!adj.has(e.to)) adj.set(e.to, new Set());
-    adj.get(e.from).add(e.to);
-    adj.get(e.to).add(e.from);
-  }
-  graphData = { nodes, edges, adj, cur: currentFile, root, total: (st?.files || []).length };
-  graphView = { scale: 1, panX: 0, panY: 0 };
-  if (graphSim?.raf) cancelAnimationFrame(graphSim.raf);
-  graphSim = { alpha: 1, raf: requestAnimationFrame(graphTick) };
-}
-
-function ensureGraphRaf() {
-  if (graphOpen && graphSim && !graphSim.raf) graphSim.raf = requestAnimationFrame(graphTick);
-}
-
-function graphTick() {
-  if (!graphSim) return;
-  graphSim.raf = null;
-  if (!graphOpen || !graphData) return;
-  const { nodes, edges } = graphData;
-  const a = Math.max(0.02, graphSim.alpha);
-  const arr = [...nodes.values()];
-  // 斥力（O(n²)，n ≤ 500）
-  for (let i = 0; i < arr.length; i++) {
-    const n1 = arr[i];
-    for (let j = i + 1; j < arr.length; j++) {
-      const n2 = arr[j];
-      let dx = n2.x - n1.x;
-      let dy = n2.y - n1.y;
-      let d2 = dx * dx + dy * dy;
-      if (d2 < 1) { dx = Math.random() - 0.5; dy = Math.random() - 0.5; d2 = 1; }
-      const d = Math.sqrt(d2);
-      const f = 1600 * a / d2;
-      const fx = (dx / d) * f;
-      const fy = (dy / d) * f;
-      n1.vx -= fx; n1.vy -= fy;
-      n2.vx += fx; n2.vy += fy;
-    }
-  }
-  // 连线的弹簧力
-  for (const e of edges) {
-    const n1 = nodes.get(e.from);
-    const n2 = nodes.get(e.to);
-    if (!n1 || !n2) continue;
-    const dx = n2.x - n1.x;
-    const dy = n2.y - n1.y;
-    const d = Math.hypot(dx, dy) || 1;
-    const f = (d - 110) * 0.04 * a;
-    const fx = (dx / d) * f;
-    const fy = (dy / d) * f;
-    n1.vx += fx; n1.vy += fy;
-    n2.vx -= fx; n2.vy -= fy;
-  }
-  // 向心 + 阻尼 + 积分
-  for (const n of arr) {
-    if (graphDrag?.type === 'node' && graphData.nodes.get(graphDrag.path) === n) { n.vx = 0; n.vy = 0; continue; }
-    n.vx += -n.x * 0.008 * a;
-    n.vy += -n.y * 0.008 * a;
-    n.vx *= 0.85;
-    n.vy *= 0.85;
-    n.x = Math.max(-3000, Math.min(3000, n.x + Math.max(-28, Math.min(28, n.vx))));
-    n.y = Math.max(-3000, Math.min(3000, n.y + Math.max(-28, Math.min(28, n.vy))));
-  }
-  graphSim.alpha *= 0.982;
-  drawGraph();
-  if (graphSim.alpha > 0.02) graphSim.raf = requestAnimationFrame(graphTick);
-}
-
-function graphNodeRadius(n) {
-  return Math.min(16, 4 + Math.sqrt(n.deg) * 2.2);
-}
-
-function drawGraph() {
-  if (!graphData) return;
-  const ctx = graphCtx;
-  const dpr = window.devicePixelRatio || 1;
-  const dark = document.documentElement.classList.contains('is-dark');
-  ctx.setTransform(1, 0, 0, 1, 0, 0);
-  ctx.clearRect(0, 0, graphCanvas.width, graphCanvas.height);
-  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-  const cw = graphCanvas.clientWidth;
-  const ch = graphCanvas.clientHeight;
-  const toS = (n) => [cw / 2 + n.x * graphView.scale + graphView.panX, ch / 2 + n.y * graphView.scale + graphView.panY];
-  const { nodes, edges, adj, cur } = graphData;
-  for (const e of edges) {
-    const a = nodes.get(e.from);
-    const b = nodes.get(e.to);
-    if (!a || !b) continue;
-    const related = cur && (e.from === cur || e.to === cur);
-    ctx.strokeStyle = related
-      ? (dark ? 'rgba(110,160,220,0.55)' : 'rgba(65,131,196,0.45)')
-      : (dark ? 'rgba(255,255,255,0.10)' : 'rgba(0,0,0,0.10)');
-    const [x1, y1] = toS(a);
-    const [x2, y2] = toS(b);
-    ctx.beginPath();
-    ctx.moveTo(x1, y1);
-    ctx.lineTo(x2, y2);
-    ctx.stroke();
-  }
-  for (const [p, n] of nodes) {
-    const [x, y] = toS(n);
-    const r = graphNodeRadius(n) * Math.max(0.7, graphView.scale);
-    const isCur = p === cur;
-    const isNb = !isCur && cur && adj.get(cur)?.has(p);
-    ctx.beginPath();
-    ctx.arc(x, y, r, 0, Math.PI * 2);
-    ctx.fillStyle = isCur ? '#4183C4'
-      : isNb ? (dark ? '#8FB4DC' : '#6d9cc7')
-        : (dark ? 'rgba(200,210,220,0.55)' : 'rgba(90,100,110,0.5)');
-    ctx.fill();
-    if (graphHover === p) {
-      ctx.strokeStyle = '#e0704a';
-      ctx.lineWidth = 2;
-      ctx.stroke();
-    }
-    if (graphView.scale >= 0.45 || isCur || isNb) {
-      ctx.font = `${isCur ? '600 ' : ''}11px -apple-system, "PingFang SC", sans-serif`;
-      ctx.textAlign = 'center';
-      ctx.fillStyle = isCur ? (dark ? '#fff' : '#2c5d9e') : (dark ? 'rgba(220,228,235,0.85)' : 'rgba(70,80,90,0.85)');
-      const label = fileName(p).replace(/\.(md|markdown|mdown|mkd|mdx)$/i, '');
-      ctx.fillText(label.length > 18 ? label.slice(0, 17) + '…' : label, x, y + r + 12);
-    }
-  }
-}
-
-function graphToWorld(e) {
-  const rect = graphCanvas.getBoundingClientRect();
-  return [
-    (e.clientX - rect.left - rect.width / 2 - graphView.panX) / graphView.scale,
-    (e.clientY - rect.top - rect.height / 2 - graphView.panY) / graphView.scale,
-  ];
-}
-function graphNodeAt(e) {
-  if (!graphData) return null;
-  const [wx, wy] = graphToWorld(e);
-  let best = null;
-  let bestD = Infinity;
-  for (const [p, n] of graphData.nodes) {
-    const d = Math.hypot(n.x - wx, n.y - wy);
-    if (d <= graphNodeRadius(n) + 6 / graphView.scale && d < bestD) { best = p; bestD = d; }
-  }
-  return best;
-}
-graphCanvas.addEventListener('pointerdown', (e) => {
-  if (e.button !== 0 || !graphData) return;
-  const hit = graphNodeAt(e);
-  graphDrag = hit
-    ? { type: 'node', path: hit, moved: false, px: e.clientX, py: e.clientY }
-    : { type: 'pan', moved: false, px: e.clientX, py: e.clientY, panX: graphView.panX, panY: graphView.panY };
-  try { graphCanvas.setPointerCapture(e.pointerId); } catch {}
-});
-graphCanvas.addEventListener('pointermove', (e) => {
-  if (!graphData) return;
-  if (graphDrag) {
-    const dx = e.clientX - graphDrag.px;
-    const dy = e.clientY - graphDrag.py;
-    if (Math.abs(dx) + Math.abs(dy) > 4) graphDrag.moved = true;
-    if (graphDrag.type === 'node') {
-      const n = graphData.nodes.get(graphDrag.path);
-      if (n) {
-        const [wx, wy] = graphToWorld(e);
-        n.x = wx;
-        n.y = wy;
-        n.vx = 0;
-        n.vy = 0;
-        if (graphSim.alpha < 0.25) graphSim.alpha = 0.25;
-        ensureGraphRaf();
-      }
-    } else {
-      graphView.panX = graphDrag.panX + dx;
-      graphView.panY = graphDrag.panY + dy;
-      drawGraph();
-    }
-    return;
-  }
-  const hit = graphNodeAt(e);
-  if (hit !== graphHover) {
-    graphHover = hit;
-    graphCanvas.style.cursor = hit ? 'pointer' : 'grab';
-    if (hit) {
-      graphTip.textContent = hit;
-      graphTip.hidden = false;
-      graphTip.style.left = Math.min(window.innerWidth - 30, e.clientX + 12) + 'px';
-      graphTip.style.top = (e.clientY + 14) + 'px';
-    } else {
-      graphTip.hidden = true;
-    }
-    drawGraph();
-  }
-});
-window.addEventListener('pointerup', (e) => {
-  if (!graphDrag) return;
-  const d = graphDrag;
-  graphDrag = null;
-  if (!d.moved && d.type === 'node' && graphData?.nodes.has(d.path)) {
-    const target = d.path;
-    closeGraph();
-    openMarkdown(target);
-  }
-});
-graphCanvas.addEventListener('wheel', (e) => {
-  e.preventDefault();
-  if (!graphData) return;
-  const f = e.deltaY < 0 ? 1.12 : 1 / 1.12;
-  const next = Math.min(4, Math.max(0.15, graphView.scale * f));
-  if (next === graphView.scale) return;
-  const rect = graphCanvas.getBoundingClientRect();
-  const cx = e.clientX - rect.left - rect.width / 2;
-  const cy = e.clientY - rect.top - rect.height / 2;
-  const k = next / graphView.scale;
-  graphView.panX = cx - (cx - graphView.panX) * k;
-  graphView.panY = cy - (cy - graphView.panY) * k;
-  graphView.scale = next;
-  drawGraph();
-}, { passive: false });
 $('#btn-open-graph').addEventListener('click', openGraph);
 
 // ---------- 侧栏交互 ----------
@@ -3397,11 +3039,11 @@ function renderRecentChips() {
 
 // ---------- 主进程事件 ----------
 mdr.on('open:path', (p, anchor, request) => {
+  if (request != null && request !== renderSeq) return;
   if (!openTabs.includes(p)) {
     openTabs.push(p);
     updateTabBar();
   }
-  if (request != null && request !== renderSeq) return;
   if (currentFile && p !== currentFile && !navLock) {
     recordNav({ file: currentFile, scroll: activeScroller().scrollTop });
   }
@@ -3419,8 +3061,8 @@ mdr.on('session:restore', ({ tabs }) => {
 // 标签右键菜单 / 全部标签列表的动作
 mdr.on('tab:action', (action, p) => {
   if (action === 'close' && p) closeTab(p);
-  else if (action === 'closeOthers') { for (const t of [...openTabs]) if (t !== p) closeTab(t); }
-  else if (action === 'closeRight') { const i = openTabs.indexOf(p); if (i !== -1) for (const t of [...openTabs].slice(i + 1)) closeTab(t); }
+  else if (action === 'closeOthers') closeTabs(openTabs.filter((t) => t !== p));
+  else if (action === 'closeRight') { const i = openTabs.indexOf(p); if (i !== -1) closeTabs(openTabs.slice(i + 1)); }
   else if (action === 'reopen') reopenClosedTab();
   else if (action === 'activate' && p) switchTab(p);
 });
@@ -3452,13 +3094,13 @@ function setNumbering(on) {
 }
 function setCjkSpacing(on) {
   if (cfg) cfg.cjkSpacing = on;
-  docCache.clear();
+  clearDocCache();
   if (currentFile && !requestedFile) renderFile(currentFile);
 }
 mdr.on('menu:toggle-numbering', (on) => setNumbering(on));
 mdr.on('menu:toggle-cjk-spacing', (on) => setCjkSpacing(on));
 mdr.on('file:changed', (p, removed) => {
-  docCache.delete(p);
+  deleteDocCache(p);
   if (pdfView) pdfView.invalidate(p); // 已解析的 PDF 文档作废，重新打开时重新 fetch
   invalidateLinkIndex(); // 内容变了，链接关系可能变
   if (removed) { closeTab(p); return; }
@@ -3524,105 +3166,17 @@ function exitImageCapture() {
   imageCapture = null;
 }
 
-async function inlineAsset(u) {
-  const r = await fetch(u);
-  if (!r.ok) throw new Error('无法读取导出资源：' + u);
-  const blob = await r.blob();
-  return new Promise((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onload = () => resolve(reader.result);
-    reader.onerror = () => reject(reader.error);
-    reader.readAsDataURL(blob);
-  });
-}
-
-async function inlineStylesheet(relative) {
-  const u = new URL(relative, location.href);
-  const response = await fetch(u);
-  if (!response.ok) throw new Error('无法读取样式：' + relative);
-  let css = await response.text();
-  const matches = [...css.matchAll(/url\(\s*(['"]?)([^)'"]+)\1\s*\)/g)];
-  const replacements = new Map();
-  for (const [token, , value] of matches) {
-    const asset = new URL(value.trim(), u);
-    if (!/\.(woff2?|ttf|otf)$/i.test(asset.pathname)) continue;
-    if (!replacements.has(token)) replacements.set(token, inlineAsset(asset).catch(() => null));
-  }
-  for (const [token, result] of replacements) {
-    const data = await result;
-    if (data) css = css.replaceAll(token, 'url(' + data + ')');
-  }
-  return css;
-}
-
-// 导出单文件 HTML（主进程经 executeJavaScript 调用）
+// 导出单文件 HTML（已拆分至 src/export.js，导出时按需动态加载）
 async function buildExportHtml() {
   if (!currentFile || writeEl.hidden) return null;
-  const title = fileName(currentFile);
-  const theme = document.documentElement.dataset.theme || '';
-  const darkClass = document.documentElement.classList.contains('is-dark') ? ' is-dark' : '';
-  const userTheme = $('#user-theme-link')?.getAttribute('href');
-  const bodyClass = [
-    document.body.classList.contains('show-numbering') ? 'show-numbering' : '',
-    document.body.classList.contains('user-theme') ? 'user-theme' : '',
-  ].filter(Boolean).join(' ');
-  const clone = writeEl.cloneNode(true);
-  clone.querySelectorAll('.code-copy-btn, .heading-anchor, .section-caret, .col-resizer').forEach((el) => el.remove());
-  clone.querySelectorAll('.md-img-error').forEach((el) => el.classList.remove('md-img-error'));
-  for (const id of getFoldSet()) {
-    const heading = clone.querySelector('[id="' + CSS.escape(id) + '"]');
-    if (heading) foldSection(heading, false);
-  }
-
-  const sheets = ['./css/base.css', './css/github.css', './css/night.css', './dist/katex.min.css'];
-  if (userTheme) sheets.push(userTheme);
-  const css = (await Promise.all(sheets.map(inlineStylesheet))).join('\n').replace(/<\/style/gi, '<\\/style');
-  const resources = clone.querySelectorAll('img[src], video[poster]');
-  for (const el of resources) {
-    for (const attr of ['src', 'poster']) {
-      const value = el.getAttribute(attr);
-      if (!value || /^data:/i.test(value)) continue;
-      el.removeAttribute(attr);
-      if (!value.startsWith('mdr://local/')) continue;
-      try { el.setAttribute(attr, await inlineAsset(value)); } catch {}
-    }
-  }
-  // 视频/音频的 src 同样内联（导出页 CSP 只放行 data:）；超过 30MB 移除 src 并加注说明
-  for (const el of clone.querySelectorAll('video[src], audio[src]')) {
-    const value = el.getAttribute('src');
-    if (!value || /^data:/i.test(value)) continue;
-    el.removeAttribute('src');
-    if (!value.startsWith('mdr://local/')) continue;
-    try {
-      const blob = await (await fetch(value)).blob();
-      if (blob.size > 30 * 1024 * 1024) { el.setAttribute('data-export-note', '媒体文件过大，未内联进导出 HTML'); continue; }
-      el.setAttribute('src', await inlineAsset(value));
-    } catch {}
-  }
-
-  const esc = (s) => s.replace(/[&<>]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;' }[c]));
-  // 末尾这几条覆盖规则必须排在主题样式之后并带 !important：
-  // base.css 里的 html,body{height:100%;overflow:hidden} 是给应用窗口用的，导出的网页要能正常滚动。
-  return `<!DOCTYPE html>
-<html lang="zh-CN" data-theme="${theme}" class="${darkClass.trim()}">
-<head>
-<meta charset="UTF-8">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; img-src data:; font-src data:; media-src data:; object-src 'none'; base-uri 'none'; form-action 'none'">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>${esc(title)}</title>
-<style>
-${css}
-
-/* ---- 导出网页的布局覆盖 ---- */
-html,body{margin:0;padding:0;height:auto !important;overflow:auto !important;}
-#app,#app-body,#content-col,#content-wrap{display:block !important;height:auto !important;overflow:visible !important;background:transparent !important;}
-#write{display:block !important;}
-</style>
-</head>
-<body class="${bodyClass}">
-<div id="app"><div id="app-body"><div id="content-col"><div id="content-wrap">${clone.outerHTML}</div></div></div></div>
-</body>
-</html>`;
+  const { buildExportHtml: run } = await import('./export.js');
+  return run({
+    getCurrentFile: () => currentFile,
+    fileName,
+    writeEl,
+    getFoldSet,
+    foldSection,
+  });
 }
 
 // 主进程的导出菜单在当前窗口调用这些方法。
@@ -3689,17 +3243,17 @@ window.__mdrDebug = {
     footerVisible: !footerEl.hidden,
     footerText: footerWordsEl.textContent,
     openTabs,
-    presentMode,
+    presentMode: present.isActive(),
     titlebar: titlebarTitleEl.textContent,
     treeSort: (cfg && cfg.treeSort) || 'name',
     singleTab: document.body.classList.contains('single-tab'),
     navBack: navBack.length,
     navFwd: navFwd.length,
-    lightboxVisible: !lightboxEl.hidden,
-    lbIndex: lbIdx,
-    lbTotal: lbItems.length,
-    lbScale: lbScale,
-    graphOpen,
+    lightboxVisible: lightbox.debugState().visible,
+    lbIndex: lightbox.debugState().index,
+    lbTotal: lightbox.debugState().total,
+    lbScale: lightbox.debugState().scale,
+    graphOpen: isGraphOpen(),
     linkEdges: linkState.edges ? linkState.edges.length : null,
     linkBacks: (linkState.edges && currentFile) ? linkState.edges.filter((e) => e.to === currentFile).length : null,
     linkOuts: (linkState.edges && currentFile) ? linkState.edges.filter((e) => e.from === currentFile).length : null,

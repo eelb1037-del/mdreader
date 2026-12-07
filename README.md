@@ -28,7 +28,8 @@ npm run package   # Apple Silicon 打包，生成 .app 和版本化 ZIP
 
 - **直接使用打包版**：`dist-out/MDReader-darwin-arm64/MDReader.app`（已注册 Launch Services，可在 Finder「右键 → 打开方式」中选择）
 - **开发模式**：`npm start`（改代码后自动重建并启动）
-- **打包新版**：`./scripts/package-manual.sh`（完全离线，输出到 `dist-out/`，打包后需重新复制到 /Applications 并重跑 `scripts/set-default-handler.swift`）
+- **打包新版**：`npm run package` 会更新 `dist-out/MDReader-darwin-arm64/MDReader.app`。可将程序坞固定到该路径。
+- **同机保留安装版和开发版**：将开发版的应用标识（例如 `com.local.mdreader.tools`）写入 `dist-out/MDReader-darwin-arm64/bundle-id` 后重新打包，生成 `dist-out/MDReader-tools-darwin-arm64/MDReader-Tools.app`。在访达选中一个 `.md` 文件，打开「显示简介 → 打开方式」，选中开发版并点「全部更改」。后续打包会继续读取该标识。
 - **换回原默认应用**：Finder 右键 .md → 显示简介 → 打开方式 → 选回原应用 → 全部更改
 
 ## 功能

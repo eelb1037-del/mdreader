@@ -32,8 +32,13 @@ const profile = path.join(temporary, 'profile');
 const docs = path.join(temporary, 'notes');
 await Promise.all([mkdir(profile), mkdir(docs)]);
 const fixture = path.join(docs, 'test.md');
+const description = '这段中文用于检查表格里的长说明能按阅读字号自然换行。'.repeat(3);
+const identifier = 'LongUnbrokenIdentifier'.repeat(14);
+const wideRow = (value) => '| ' + Array(10).fill(value).join(' | ') + ' |\n';
 const text = '# Smoke test\n\n**Bold** and $x^2$\n\n| A | B |\n| - | - |\n| a | b |\n\n'
-  + '![Preview](preview.png)\n\n## Next section\n\n[[new-note]]\n\n[Open the PDF at page 2](sample.pdf#page=2)\n\n';
+  + '![Preview](preview.png)\n\n## Next section\n\n[[new-note]]\n\n[Open the PDF at page 2](sample.pdf#page=2)\n\n'
+  + '| 项 | 说明 | 编号 |\n| --- | --- | --- |\n| A | ' + description + ' | `' + identifier + '` |\n\n'
+  + wideRow('列') + wideRow('---') + wideRow(description) + '\n';
 await writeFile(fixture, text + 'Initial text');
 await writeFile(path.join(docs, 'preview.png'), Buffer.from(
   'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+bB6sAAAAASUVORK5CYII=', 'base64'));
@@ -105,6 +110,42 @@ try {
   await waitFor(() => evaluate("document.querySelector('#write img')?.naturalWidth > 0"), 'scoped image');
   assert.ok(await evaluate("document.querySelector('#tab-outline').getAttribute('aria-selected') === 'true' && getComputedStyle(document.querySelector('#panel-outline')).display !== 'none' && getComputedStyle(document.querySelector('#panel-files')).display === 'none'"), 'outline on startup');
   assert.ok(await evaluate("!!document.querySelector('#write .katex') && !!document.querySelector('#write table')"));
+  const tableSizes = await evaluate(`(() => {
+    const root = document.documentElement;
+    const write = document.querySelector('#write');
+    const scroller = document.querySelector('#content-wrap');
+    const [, mixed, wide] = write.querySelectorAll('table');
+    const theme = root.dataset.theme;
+    const measure = () => {
+      const [short, long, code] = mixed.tBodies[0].rows[0].cells;
+      return {
+        width: mixed.offsetWidth,
+        short: short.offsetWidth,
+        long: long.offsetWidth,
+        codeWraps: code.scrollWidth <= code.clientWidth,
+        wideColumn: wide.tBodies[0].rows[0].cells[0].offsetWidth,
+        font: parseFloat(getComputedStyle(long).fontSize),
+        horizontallyScrollable: scroller.scrollWidth > scroller.clientWidth,
+      };
+    };
+    write.style.maxWidth = '430px';
+    root.dataset.theme = 'light';
+    const light = measure();
+    root.dataset.theme = 'dark';
+    const dark = measure();
+    root.style.setProperty('--pref-fs', '24px');
+    const large = measure();
+    root.style.removeProperty('--pref-fs');
+    root.dataset.theme = theme;
+    write.style.removeProperty('max-width');
+    return { light, dark, large };
+  })()`);
+  for (const size of [tableSizes.light, tableSizes.dark]) {
+    assert.ok(size.width <= 371 && size.codeWraps, 'long identifier wraps within the table');
+    assert.ok(size.short < 4 * size.font && size.long >= 7 * size.font, 'short and long columns use different widths');
+    assert.ok(size.wideColumn >= 7 * size.font && size.horizontallyScrollable, 'wide tables can scroll without crushing text');
+  }
+  assert.ok(tableSizes.large.wideColumn > tableSizes.dark.wideColumn, 'column minimum scales with reading font size');
   assert.ok(await evaluate("window.__mdrDebug.enterPresent(); !!document.querySelector('#present-bar')?.textContent"));
   await evaluate('window.__mdrDebug.exitPresent()');
   await evaluate("const slider = document.querySelector('#set-fs'); slider.value = '21'; slider.dispatchEvent(new Event('input'))");

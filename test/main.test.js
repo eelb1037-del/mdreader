@@ -24,9 +24,15 @@ async function loadMain(t, dir, argv = [], platform = process.platform) {
   let menu;
   let focused;
   let save;
+  let lastPopup = null;
+  let mdrProtocolHandler = null;
   const handlers = new Map();
   const events = new Map();
-  const protocol = { handle() {}, unhandle() {}, registerSchemesAsPrivileged() {} };
+  const protocol = {
+    handle(scheme, fn) { if (scheme === 'mdr') mdrProtocolHandler = fn; },
+    unhandle() {},
+    registerSchemesAsPrivileged() {},
+  };
   class BrowserWindow extends EventEmitter {
     constructor(options) {
       super();
@@ -59,7 +65,10 @@ async function loadMain(t, dir, argv = [], platform = process.platform) {
   }
   const electron = {
     app, BrowserWindow, protocol, nativeTheme: new EventEmitter(),
-    Menu: { buildFromTemplate: (items) => items, setApplicationMenu: (items) => { menu = items; } },
+    Menu: {
+      buildFromTemplate: (items) => Object.assign(items, { popup() { lastPopup = items; } }),
+      setApplicationMenu: (items) => { menu = items; },
+    },
     ipcMain: { handle: (ch, fn) => handlers.set(ch, fn), on: (ch, fn) => events.set(ch, fn) },
     session: { fromPartition: () => ({
       protocol, webRequest: { onBeforeRequest() {} }, setPermissionRequestHandler() {}, setPermissionCheckHandler() {},
@@ -71,6 +80,7 @@ async function loadMain(t, dir, argv = [], platform = process.platform) {
   vm.runInNewContext(await fs.readFile(mainPath, 'utf8'), {
     __dirname: path.dirname(mainPath), require: (name) => name === 'electron' ? electron : mainRequire(name),
     process: { argv, env: {}, platform }, console, Buffer, setTimeout, clearTimeout,
+    URL, Headers, Response,
   }, { filename: mainPath });
   await new Promise((r) => setImmediate(r));
   t.after(() => {
@@ -85,9 +95,12 @@ async function loadMain(t, dir, argv = [], platform = process.platform) {
   return {
     app, windows,
     invoke: (win, channel, ...args) => handlers.get(channel)(event(win), ...args),
+    emit: (win, channel, ...args) => events.get(channel)(event(win), ...args),
     ready: (win) => events.get('renderer:ready')(event(win)),
     pickSavePath: (fn) => { save = fn; },
     click: (label) => menu.flatMap((item) => item.submenu || []).find((item) => item.label === label).click(),
+    lastPopup: () => lastPopup,
+    mdrRequest: (url, headers = {}) => mdrProtocolHandler({ url, headers: new Headers(headers) }),
     async config() { return JSON.parse(await fs.readFile(path.join(profile, 'config.json'), 'utf8')); },
   };
 }
@@ -219,4 +232,37 @@ test('窗口在首次绘制前收到 Finder 打开请求，绘制后前置并打
   await main.ready(win);
   assert.deepEqual(win.actions, ['show', 'focus']);
   assert.equal(win.messages.at(-1)[1], doc);
+});
+
+test('mdr://local 正确处理后缀 Range 请求（bytes=-N）并拒绝 bytes=-0', async (t) => {
+  const { dir, paths: [doc] } = await fixtures(t);
+  const mp4 = path.join(dir, 'clip.mp4');
+  await fs.writeFile(mp4, '0123456789');
+  const main = await loadMain(t, dir, [doc]);
+  const [win] = main.windows;
+  await main.ready(win);
+
+  const res = await main.mdrRequest(`mdr://local/${encodeURIComponent(mp4)}`, { range: 'bytes=-4' });
+  assert.equal(res.status, 206);
+  assert.equal(res.headers.get('content-range'), 'bytes 6-9/10');
+  assert.equal(await res.text(), '6789');
+
+  const bad = await main.mdrRequest(`mdr://local/${encodeURIComponent(mp4)}`, { range: 'bytes=-0' });
+  assert.equal(bad.status, 416);
+});
+
+test('正文图片右键菜单对 PNG 提供「预览」打开，对 SVG 禁止系统打开', async (t) => {
+  const { dir, paths: [doc] } = await fixtures(t);
+  const png = path.join(dir, 'pic.png');
+  const svg = path.join(dir, 'vec.svg');
+  await Promise.all([fs.writeFile(png, 'png'), fs.writeFile(svg, '<svg/>')]);
+  const main = await loadMain(t, dir, [doc]);
+  const [win] = main.windows;
+  await main.ready(win);
+
+  await main.emit(win, 'ctx:content', 0, 0, { file: doc, image: png });
+  assert.ok(main.lastPopup().some((i) => i.label === '用「预览」打开'));
+
+  await main.emit(win, 'ctx:content', 0, 0, { file: doc, image: svg });
+  assert.ok(!main.lastPopup().some((i) => i.label === '用「预览」打开'));
 });

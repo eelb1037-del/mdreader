@@ -171,6 +171,12 @@ table td {
 table th:first-child, table td:first-child { margin-top: 0; }
 table th:last-child, table td:last-child { margin-bottom: 0; }
 table tbody tr:hover { background-color: rgba(65, 131, 196, 0.06); }
+#write table :is(th, td) { overflow-wrap: anywhere; }
+@media screen {
+  /* 正文仍由内容决定列宽。说明列保留换行空间，超宽表格可在正文区横向滚动。 */
+  body:not(.capture-mode) #write table:not(.md-table-resized) :is(th, td) { max-width: 28em; }
+  body:not(.capture-mode) #write table:not(.md-table-resized) .md-table-long-cell { min-width: 7em; }
+}
 
 /* ---------- 代码 ---------- */
 pre, code, tt, kbd {

@@ -227,8 +227,13 @@ function retire(entry) {
   entry.pdf.destroy().catch(() => {});
 }
 function flushRetired() {
-  for (const e of retired) if (viewer?.pdfDocument !== e.pdf) e.pdf.destroy().catch(() => {});
-  retired.length = 0;
+  for (let i = retired.length - 1; i >= 0; i--) {
+    const e = retired[i];
+    if (viewer?.pdfDocument !== e.pdf) {
+      e.pdf.destroy().catch(() => {});
+      retired.splice(i, 1);
+    }
+  }
 }
 export function invalidate(path) {
   const entry = docCache.get(path);
