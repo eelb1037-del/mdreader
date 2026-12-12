@@ -1764,7 +1764,9 @@ async function loadAndApplyHighlights(file, seq) {
     const list = await mdr.getAnnotations(file);
     if (seq !== renderSeq || currentFile !== file || activeKind !== 'md') return;
     currentHighlights = Array.isArray(list) ? list : [];
+    // 从标签缓存恢复的 DOM 可能带着上次加载的高亮（如另一窗口已移除、或存档被外部清空）：存档为空时也要清掉
     if (currentHighlights.length) applyHighlights(writeEl, currentHighlights);
+    else clearHighlightMarks(writeEl);
   } catch {}
 }
 async function addSelectionHighlight() {
