@@ -12,6 +12,19 @@
   --accent: #4183C4;
 }
 
+/* 暖纸护眼主题的界面配色 */
+html[data-theme="sepia"] {
+  color-scheme: light;
+  --side-bg: #EFE8DA;
+  --side-border: #DFD4C0;
+  --side-text: #3C342B;
+  --side-text-dim: #847462;
+  --side-hover: #E5DBC8;
+  --side-active: #E4D4BE;
+  --side-active-text: #6E3B1E;
+  --accent: #8C5E3C;
+}
+
 /* is-dark：当前外观为深色（内置深色主题，或被判定为深色的第三方主题）——只管界面配色 */
 html[data-theme="dark"],
 html.is-dark {
@@ -43,7 +56,7 @@ html, body {
 /* ---------- 标题栏（交通灯区，macOS 沉浸式） ---------- */
 #titlebar {
   flex: none;
-  height: 34px;
+  height: 32px;
   display: flex;
   align-items: center;
   justify-content: center;
@@ -68,7 +81,7 @@ body.win32 #titlebar { display: none; }
 /* 标题栏两端的小按钮：左侧侧栏开关（标签栏 ≤1 个时收起，入口保留在这里）、右侧偏好设置 */
 .tb-btn {
   position: absolute;
-  top: 5px;
+  top: 4px;
   width: 24px;
   height: 24px;
   border: none;
@@ -454,11 +467,11 @@ body.user-theme #tabbar { background: transparent; }
 /* ---------- 标签页栏（兼作窗口拖拽区） ---------- */
 #tabbar {
   flex: none;
-  height: 32px;
+  height: 30px;
   display: flex;
   align-items: stretch;
   background: var(--md-bg, #fff);
-  border-bottom: 1px solid var(--side-border);
+  border-bottom: 1px solid color-mix(in srgb, var(--side-border) 75%, transparent);
   overflow-x: auto;
   scrollbar-width: none;
   -webkit-app-region: drag; /* 空白处可拖动窗口 */
@@ -634,6 +647,15 @@ body.user-theme .tabbar-list { background: transparent; }
 }
 #link-preview[hidden] { display: none; }
 
+@keyframes mdr-pop {
+  from { opacity: 0; transform: translateY(-4px) scale(0.985); }
+  to { opacity: 1; transform: translateY(0) scale(1); }
+}
+@keyframes mdr-pop-center {
+  from { opacity: 0; transform: translate(-50%, -6px) scale(0.985); }
+  to { opacity: 1; transform: translate(-50%, 0) scale(1); }
+}
+
 /* ---------- 页内搜索条 ---------- */
 #find-bar {
   position: fixed;
@@ -642,13 +664,16 @@ body.user-theme .tabbar-list { background: transparent; }
   display: flex;
   align-items: center;
   gap: 6px;
-  padding: 7px 10px;
-  border-radius: 8px;
-  background: var(--side-bg);
-  border: 1px solid var(--side-border);
-  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.18);
+  padding: 6px 10px;
+  border-radius: 10px;
+  background: color-mix(in srgb, var(--side-bg) 84%, transparent);
+  backdrop-filter: blur(20px) saturate(165%);
+  -webkit-backdrop-filter: blur(20px) saturate(165%);
+  border: 1px solid color-mix(in srgb, var(--side-border) 85%, transparent);
+  box-shadow: 0 8px 28px rgba(0, 0, 0, 0.16), 0 1px 3px rgba(0, 0, 0, 0.08);
   z-index: 100;
   font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif;
+  animation: mdr-pop 0.13s ease-out;
 }
 #find-bar[hidden] { display: none; }
 #find-input {
@@ -696,43 +721,63 @@ body.user-theme .tabbar-list { background: transparent; }
 }
 #toast[hidden] { display: none; }
 
-/* ---------- 底部状态栏（字数/进度，仿 Typora footer） ---------- */
+/* ---------- 底部状态栏（字数/进度，磨砂圆角胶囊：深浅底与白纸 PDF 上皆清晰） ---------- */
 #footer {
   position: fixed;
-  bottom: 0;
-  right: 0;
-  height: 26px;
-  padding: 0 14px;
+  bottom: 12px;
+  right: 16px;
+  height: 24px;
+  padding: 0 11px;
+  border-radius: 999px;
   display: flex;
   align-items: center;
-  gap: 14px;
+  gap: 10px;
   font-size: 11px;
+  font-variant-numeric: tabular-nums;
   color: var(--side-text-dim);
-  background: transparent;
+  background: color-mix(in srgb, var(--side-bg) 82%, transparent);
+  backdrop-filter: blur(14px) saturate(150%);
+  -webkit-backdrop-filter: blur(14px) saturate(150%);
+  border: 1px solid color-mix(in srgb, var(--side-border) 70%, transparent);
+  box-shadow: 0 2px 10px rgba(0, 0, 0, 0.08);
   z-index: 50;
-  transition: opacity 0.45s ease;
+  transition: opacity 0.4s ease;
   user-select: none;
   pointer-events: auto;
   font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif;
 }
+html.is-dark #footer {
+  background: rgba(42, 46, 51, 0.8);
+  border-color: rgba(255, 255, 255, 0.09);
+  box-shadow: 0 2px 12px rgba(0, 0, 0, 0.35);
+}
 #footer.faded { opacity: 0; pointer-events: none; }
 #footer[hidden] { display: none; }
 
-/* ---------- 快速打开（⌘P，仿 Typora Quick Open） ---------- */
+/* ---------- 快速打开 / 命令面板（⇧⌘O） ---------- */
 #quick-open {
   position: fixed;
   top: 12%;
   left: 50%;
   transform: translateX(-50%);
   width: 560px;
-  max-width: 80vw;
-  background: var(--side-bg);
-  border: 1px solid var(--side-border);
-  border-radius: 10px;
-  box-shadow: 0 12px 40px rgba(0, 0, 0, 0.3);
+  max-width: 82vw;
+  background: color-mix(in srgb, var(--side-bg) 86%, transparent);
+  backdrop-filter: blur(22px) saturate(170%);
+  -webkit-backdrop-filter: blur(22px) saturate(170%);
+  border: 1px solid color-mix(in srgb, var(--side-border) 85%, transparent);
+  border-radius: 12px;
+  box-shadow: 0 18px 50px rgba(0, 0, 0, 0.28), 0 2px 6px rgba(0, 0, 0, 0.1);
   z-index: 300;
   overflow: hidden;
   font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif;
+  animation: mdr-pop-center 0.13s ease-out;
+}
+html.is-dark #quick-open,
+html.is-dark #find-bar,
+html.is-dark #settings {
+  background: rgba(42, 46, 51, 0.86);
+  border-color: rgba(255, 255, 255, 0.11);
 }
 #quick-open[hidden] { display: none; }
 #qo-input {
@@ -760,6 +805,28 @@ body.user-theme .tabbar-list { background: transparent; }
   color: var(--side-text);
 }
 .qo-row .qo-name { flex: none; }
+.qo-row .qo-tag {
+  flex: none;
+  margin-right: 8px;
+  padding: 1px 5px;
+  border-radius: 4px;
+  font-size: 10.5px;
+  color: var(--side-text-dim);
+  background: color-mix(in srgb, var(--side-border) 45%, transparent);
+}
+.qo-row.active .qo-tag {
+  color: var(--side-active-text);
+  background: color-mix(in srgb, var(--accent) 22%, transparent);
+}
+.qo-row .qo-kbd {
+  flex: none;
+  margin-left: auto;
+  padding-left: 12px;
+  font-size: 11px;
+  color: var(--side-text-dim);
+  font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", sans-serif;
+}
+.qo-row.active .qo-kbd { color: var(--side-active-text); opacity: 0.8; }
 .qo-row .qo-dir {
   flex: 1;
   margin-left: 10px;
@@ -1156,16 +1223,19 @@ body.present-mode #write h1:first-child { margin-top: 0; }
 /* ---------- 偏好设置面板 ---------- */
 #settings {
   position: fixed;
-  top: 56px;
-  right: 18px;
+  top: 44px;
+  right: 16px;
   width: 300px;
   padding: 14px 16px;
-  border-radius: 10px;
-  background: var(--side-bg);
-  border: 1px solid var(--side-border);
-  box-shadow: 0 8px 30px rgba(0, 0, 0, 0.25);
+  border-radius: 12px;
+  background: color-mix(in srgb, var(--side-bg) 86%, transparent);
+  backdrop-filter: blur(22px) saturate(170%);
+  -webkit-backdrop-filter: blur(22px) saturate(170%);
+  border: 1px solid color-mix(in srgb, var(--side-border) 85%, transparent);
+  box-shadow: 0 14px 40px rgba(0, 0, 0, 0.22), 0 2px 6px rgba(0, 0, 0, 0.08);
   z-index: 150;
   font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif;
+  animation: mdr-pop 0.13s ease-out;
 }
 #settings[hidden] { display: none; }
 #settings .set-head {

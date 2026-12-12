@@ -617,6 +617,7 @@ function popupTabsListMenu(win, x, y, paths, current) {
 // ---------- 窗口 ----------
 function windowBackgroundColor() {
   if (cfg.userTheme) return cfg.userThemeDark ? '#363B40' : '#ffffff';
+  if (cfg.theme === 'sepia') return '#F6F1E7';
   return cfg.theme === 'dark' || (cfg.theme !== 'light' && nativeTheme.shouldUseDarkColors)
     ? '#363B40' : '#ffffff';
 }
@@ -891,6 +892,7 @@ function buildMenu() {
       label: '主题',
       submenu: [
         themeItem('浅色', 'light'),
+        themeItem('暖纸护眼', 'sepia'),
         themeItem('深色', 'dark'),
         themeItem('跟随系统', 'auto'),
         ...(userThemes.length ? [{ type: 'separator' }, ...userThemeItems] : [{ type: 'separator' }, { label: '（主题文件夹为空）', enabled: false }]),
@@ -1258,7 +1260,7 @@ function registerIpc() {
     const userThemes = listUserThemes();
     if (typeof userFile === 'string' && userFile && userThemes.some((t) => t.file === userFile)) {
       cfg.userTheme = userFile;
-    } else if (['light', 'dark', 'auto'].includes(mode)) {
+    } else if (['light', 'sepia', 'dark', 'auto'].includes(mode)) {
       cfg.theme = mode;
       cfg.userTheme = null;
     } else return false;

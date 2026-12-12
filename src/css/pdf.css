@@ -3,64 +3,85 @@
 
 #content-col { position: relative; }
 
-/* ---------- 工具栏 ---------- */
+/* ---------- 底部悬浮磨砂胶囊工具栏（不占用顶部阅读空间） ---------- */
 #pdf-toolbar {
-  flex: none;
-  height: 34px;
+  position: absolute;
+  bottom: 18px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 60;
+  height: 36px;
   display: flex;
   align-items: center;
-  gap: 4px;
+  gap: 3px;
   padding: 0 10px;
-  background: var(--md-bg, #fff);
-  border-bottom: 1px solid var(--side-border);
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--side-bg) 82%, transparent);
+  backdrop-filter: blur(18px) saturate(160%);
+  -webkit-backdrop-filter: blur(18px) saturate(160%);
+  border: 1px solid color-mix(in srgb, var(--side-border) 85%, transparent);
+  box-shadow: 0 4px 20px rgba(0, 0, 0, 0.14), 0 1px 3px rgba(0, 0, 0, 0.08);
   color: var(--side-text);
   font-size: 12px;
-  -webkit-app-region: drag; /* 空白处可拖动窗口 */
+  opacity: 0.9;
+  transition: opacity 0.2s ease, box-shadow 0.2s ease;
+  font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif;
 }
-/* 只有一个标签时标签栏收起，工具栏顶到窗口上沿：左侧让出红绿灯（仅 macOS 自绘标题栏） */
-body.single-tab:not(.win32) #pdf-toolbar { padding-left: 84px; }
-#pdf-toolbar button, #pdf-toolbar input, #pdf-toolbar select { -webkit-app-region: no-drag; }
+#pdf-toolbar:hover,
+#pdf-toolbar:focus-within {
+  opacity: 1;
+  box-shadow: 0 6px 26px rgba(0, 0, 0, 0.2), 0 1px 4px rgba(0, 0, 0, 0.1);
+}
+html.is-dark #pdf-toolbar {
+  background: rgba(42, 46, 51, 0.82);
+  border-color: rgba(255, 255, 255, 0.11);
+  box-shadow: 0 8px 28px rgba(0, 0, 0, 0.45);
+}
 #pdf-toolbar[hidden] { display: none; }
 .ptb-btn {
   min-width: 26px;
-  height: 24px;
+  height: 26px;
   padding: 0 7px;
   border: 0;
-  border-radius: 5px;
+  border-radius: 999px;
   background: transparent;
   color: inherit;
   font: inherit;
   font-size: 14px;
   line-height: 1;
   cursor: pointer;
+  transition: background 0.12s ease;
 }
 .ptb-btn:hover { background: var(--side-hover); }
 .ptb-btn.on { background: var(--side-active); color: var(--side-active-text); }
-.ptb-sep { width: 1px; height: 16px; margin: 0 4px; background: var(--side-border); }
+.ptb-sep { width: 1px; height: 14px; margin: 0 4px; background: var(--side-border); opacity: 0.8; }
 #pdf-page {
-  width: 44px;
-  height: 22px;
+  width: 40px;
+  height: 24px;
   padding: 0 4px;
   border: 1px solid transparent;
-  border-radius: 5px;
+  border-radius: 6px;
   background: transparent;
   color: inherit;
   font: inherit;
   text-align: center;
   outline: none;
+  font-variant-numeric: tabular-nums;
 }
 #pdf-page:hover, #pdf-page:focus { border-color: var(--side-border); background: var(--side-bg); }
-#pdf-pages { color: var(--side-text-dim); min-width: 34px; }
+#pdf-pages { color: var(--side-text-dim); min-width: 30px; font-variant-numeric: tabular-nums; }
 #pdf-zoom-label { min-width: 42px; text-align: center; color: var(--side-text-dim); font-variant-numeric: tabular-nums; }
 #pdf-fit {
-  height: 22px;
-  margin-left: 4px;
-  border: 1px solid var(--side-border);
-  border-radius: 5px;
-  background: var(--md-bg, #fff);
+  height: 24px;
+  margin-left: 2px;
+  padding: 0 4px;
+  border: 1px solid color-mix(in srgb, var(--side-border) 80%, transparent);
+  border-radius: 6px;
+  background: transparent;
   color: inherit;
   font: inherit;
   outline: none;
+  cursor: pointer;
 }
 
 /* ---------- 滚动容器（PDFViewer 的 container） ---------- */
@@ -80,7 +101,7 @@ body.single-tab:not(.win32) #pdf-toolbar { padding-left: 84px; }
   overscroll-behavior: contain;
 }
 /* pdf_viewer.css 把页面底色留给宿主应用（--page-bg-color: unset），这里补上：页面永远是白纸 */
-.pdfViewer { --page-bg-color: #fff; }
+.pdfViewer { --page-bg-color: #fff; padding-bottom: 68px; }
 /* 深色下页面仍是白纸（和预览.app 一致），用阴影把页和底分开 */
 .pdfViewer .page {
   margin: 16px auto;
@@ -99,7 +120,7 @@ html.is-dark .pdfViewer .page { box-shadow: 0 2px 6px rgba(0, 0, 0, 0.6), 0 10px
 /* ---------- 加载 / 错误提示 ---------- */
 #pdf-status {
   position: absolute;
-  inset: 34px 0 0 0;
+  inset: 0;
   display: flex;
   align-items: center;
   justify-content: center;

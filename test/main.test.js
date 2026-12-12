@@ -266,3 +266,18 @@ test('正文图片右键菜单对 PNG 提供「预览」打开，对 SVG 禁止�
   await main.emit(win, 'ctx:content', 0, 0, { file: doc, image: svg });
   assert.ok(!main.lastPopup().some((i) => i.label === '用「预览」打开'));
 });
+
+test('内置暖纸护眼主题（sepia）可切换并持久化，重启窗口底色匹配', async (t) => {
+  const { dir, paths: [doc] } = await fixtures(t);
+  const main = await loadMain(t, dir, [doc]);
+  const [win] = main.windows;
+  await main.ready(win);
+
+  const ok = await main.invoke(win, 'app:setTheme', 'sepia', null);
+  assert.equal(ok, true);
+  assert.deepEqual(win.messages.at(-1), ['menu:theme', 'sepia', null]);
+  assert.equal((await main.config()).theme, 'sepia');
+
+  const restarted = await loadMain(t, dir);
+  assert.equal(restarted.windows[0].options.backgroundColor, '#F6F1E7');
+});

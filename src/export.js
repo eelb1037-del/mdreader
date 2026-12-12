@@ -56,7 +56,7 @@ export async function buildExportHtml(host) {
     if (heading) host.foldSection(heading, false);
   }
 
-  const sheets = ['./css/base.css', './css/github.css', './css/night.css', './dist/katex.min.css'];
+  const sheets = ['./css/base.css', './css/github.css', './css/sepia.css', './css/night.css', './dist/katex.min.css'];
   if (userTheme) sheets.push(userTheme);
   const css = (await Promise.all(sheets.map(inlineStylesheet))).join('\n').replace(/<\/style/gi, '<\\/style');
   const resources = clone.querySelectorAll('img[src], video[poster]');

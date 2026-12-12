@@ -95,7 +95,7 @@ async function getPdfView() {
 const activeScroller = () => (activeKind === 'pdf' ? pdfScrollEl : contentWrap);
 
 // ---------- 状态 ----------
-let cfg = null;
+let cfg = {};
 let currentFile = null;
 let currentDir = null;
 let treeRoot = null;
@@ -110,6 +110,9 @@ let toastTimer = null;
 let renderSeq = 0;
 let requestedFile = null;
 const scrollMemory = new Map();
+function capMap(map, max = 120) {
+  while (map.size > max) map.delete(map.keys().next().value);
+}
 let sourceMode = false;
 let focusMode = false;
 let rawContent = null;
@@ -553,7 +556,10 @@ function rebuildMarkmaps() {
 const sectionFoldByFile = new Map(); // path -> Set(折叠的 heading id)
 function getFoldSet() {
   if (!currentFile) return new Set();
-  if (!sectionFoldByFile.has(currentFile)) sectionFoldByFile.set(currentFile, new Set());
+  if (!sectionFoldByFile.has(currentFile)) {
+    sectionFoldByFile.set(currentFile, new Set());
+    capMap(sectionFoldByFile);
+  }
   return sectionFoldByFile.get(currentFile);
 }
 // 箭头用 ::before 画（元素本身不带文字），这样标题的文本内容不会混进 ▾▸，
@@ -720,9 +726,14 @@ function startColResize(e, table, ths, th) {
   const idx = ths.indexOf(th);
   const w0 = widths[idx];
   const move = (ev) => { th.style.width = Math.max(40, w0 + ev.clientX - startX) + 'px'; };
-  const up = () => { window.removeEventListener('mousemove', move); window.removeEventListener('mouseup', up); };
+  const up = () => {
+    window.removeEventListener('mousemove', move);
+    window.removeEventListener('mouseup', up);
+    window.removeEventListener('blur', up);
+  };
   window.addEventListener('mousemove', move);
   window.addEventListener('mouseup', up);
+  window.addEventListener('blur', up);
 }
 
 // ---------- 演示模式（F10）：已拆分至 src/present-mode.js ----------
@@ -844,7 +855,10 @@ const crumbEl = $('#outline-crumb');
 
 function getCollapsedSet() {
   if (!currentFile) return new Set();
-  if (!outlineCollapsedByFile.has(currentFile)) outlineCollapsedByFile.set(currentFile, new Set());
+  if (!outlineCollapsedByFile.has(currentFile)) {
+    outlineCollapsedByFile.set(currentFile, new Set());
+    capMap(outlineCollapsedByFile);
+  }
   return outlineCollapsedByFile.get(currentFile);
 }
 
@@ -1896,7 +1910,8 @@ function syncDarkFlag() {
       diagramsDirty = true;
     }
   }
-  mdr.setWindowBackground?.(dark ? '363B40' : 'ffffff'); // 窗口底色跟上一致，启动和切换时不闪白
+  const bgHex = dark ? '363B40' : (!userTheme && resolvedTheme() === 'sepia' ? 'F6F1E7' : 'ffffff');
+  mdr.setWindowBackground?.(bgHex); // 窗口底色跟上一致，启动和切换时不闪白
 }
 function applyTheme() {
   const userTheme = cfg && cfg.userTheme;
@@ -2152,6 +2167,7 @@ function saveReadPositions(flush = false) {
 function recordReadPosition(file, top) {
   if (scrollMemory.get(file) === top) return;
   scrollMemory.set(file, top);
+  capMap(scrollMemory);
   dirtyPositions.delete(file);
   dirtyPositions.set(file, top);
   clearTimeout(posSaveTimer);
@@ -2451,42 +2467,102 @@ function fuzzyScore(query, str) {
   return score;
 }
 
-function renderQo(list) {
+function paletteCommands() {
+  const cmds = [
+    { name: '主题：浅色 (GitHub)', kw: 'theme light github 浅色', kbd: '', run: () => mdr.setTheme('light', null) },
+    { name: '主题：暖纸护眼 (Sepia)', kw: 'theme sepia warm 暖纸 护眼', kbd: '', run: () => mdr.setTheme('sepia', null) },
+    { name: '主题：深色 (Night)', kw: 'theme dark night 深色 夜间', kbd: '', run: () => mdr.setTheme('dark', null) },
+    { name: '主题：跟随系统', kw: 'theme auto system 跟随系统', kbd: '', run: () => mdr.setTheme('auto', null) },
+    { name: '显示 / 隐藏侧栏', kw: 'sidebar toggle 侧栏', kbd: '⌘B', run: () => setSidebarVisible(sidebarEl.classList.contains('collapsed')) },
+    { name: '外观与阅读偏好', kw: 'settings preferences font 偏好 设置 字体 字号', kbd: '⌘,', run: () => toggleSettings(true) },
+    { name: '源代码模式', kw: 'source markdown 源码', kbd: '⌘/', run: () => setSourceMode(!sourceMode) },
+    { name: '专注模式', kw: 'focus 专注', kbd: 'F8', run: () => setFocusMode(!focusMode) },
+    { name: '演示模式', kw: 'present slide 演示 放映', kbd: 'F10', run: () => enterPresent() },
+    { name: '打开关系图谱', kw: 'graph links 图谱 反链', kbd: '', run: () => openGraph() },
+    { name: '页内搜索', kw: 'find search 查找 搜索', kbd: '⌘F', run: () => toggleFindBar(true) },
+    { name: '跨文件全局搜索', kw: 'cross search folder 全局搜索', kbd: '⇧⌘F', run: () => { switchPanel('search'); $('#cross-search-input').focus(); } },
+    { name: '切换标题自动编号', kw: 'numbering heading 编号', kbd: '', run: () => { const on = !cfg.showNumbering; setNumbering(on); mdr.setCfg({ showNumbering: on }); } },
+    { name: '切换中英文自动加空格', kw: 'cjk spacing 空格 排版', kbd: '', run: () => { const on = !cfg.cjkSpacing; setCjkSpacing(on); mdr.setCfg({ cjkSpacing: on }); } },
+    { name: '朗读 / 停止朗读正文', kw: 'speech tts 朗读 语音', kbd: '⌥⌘S', run: () => toggleSpeech() },
+    { name: '打开文件…', kw: 'open file 打开文件', kbd: '⌘O', run: () => mdr.openFileDlg() },
+    { name: '打开文件夹…', kw: 'open folder 打开文件夹', kbd: '⌥⌘O', run: () => mdr.openFolderDlg() },
+    { name: '新窗口', kw: 'new window 新窗口', kbd: '⇧⌘N', run: () => mdr.newWindow() },
+    { name: '重新打开已关闭的标签页', kw: 'reopen tab 恢复 标签', kbd: '⇧⌘T', run: () => reopenClosedTab() },
+  ];
+  if (activeKind === 'pdf' && pdfView) {
+    cmds.unshift({ name: 'PDF：切换夜间反色', kw: 'pdf invert dark 反色', kbd: '', run: () => pdfView.setInvert(!cfg.pdfInvert) });
+  }
+  return cmds;
+}
+
+function executeQoItem(it) {
+  if (!it) return;
+  toggleQuickOpen(false);
+  if (it.kind === 'cmd') { it.run(); return; }
+  if (it.kind === 'heading') {
+    if (it.pdf && pdfView) {
+      pdfOutlinePinned = it.id;
+      pdfView.scrollToOutlineItem(it.id);
+    } else if (it.id) {
+      scrollToHeading(it.id);
+    }
+    return;
+  }
+  openMarkdown(it.path);
+}
+
+function renderQo(list, emptyMsg = '无匹配结果') {
   qoFiltered = list;
   qoActive = 0;
   qoResults.innerHTML = '';
   if (!list.length) {
-    qoResults.innerHTML = '<div class="qo-hint">无匹配文件</div>';
+    qoResults.innerHTML = `<div class="qo-hint">${emptyMsg}</div>`;
     return;
   }
   list.forEach((e, i) => {
     const row = document.createElement('div');
     row.className = 'qo-row' + (i === 0 ? ' active' : '');
+    if (e.tag) {
+      const tag = document.createElement('span');
+      tag.className = 'qo-tag';
+      tag.textContent = e.tag;
+      row.appendChild(tag);
+    }
     const name = document.createElement('span');
     name.className = 'qo-name';
     name.textContent = e.name;
-    const dir = document.createElement('span');
-    dir.className = 'qo-dir';
-    dir.textContent = e.dir;
     row.appendChild(name);
-    row.appendChild(dir);
-    row.addEventListener('click', () => { toggleQuickOpen(false); openMarkdown(e.path); });
+    if (e.dir) {
+      const dir = document.createElement('span');
+      dir.className = 'qo-dir';
+      dir.textContent = e.dir;
+      row.appendChild(dir);
+    }
+    if (e.kbd) {
+      const kbd = document.createElement('span');
+      kbd.className = 'qo-kbd';
+      kbd.textContent = e.kbd;
+      row.appendChild(kbd);
+    }
+    row.addEventListener('click', () => executeQoItem(e));
     qoResults.appendChild(row);
   });
 }
 
 let qoSeq = 0;
-async function toggleQuickOpen(force) {
+async function toggleQuickOpen(force, initialPrefix = '') {
   const show = force !== undefined ? force : qoEl.hidden;
   const seq = ++qoSeq;
   if (show) {
     qoEl.hidden = false;
-    qoInput.value = '';
+    qoInput.value = initialPrefix;
     const root = treeRoot || currentDir;
-    if (!root) {
+    if (initialPrefix) {
+      qoInput.focus();
+      doQoFilter();
+    } else if (!root) {
       qoEntries = [];
-      renderQo([]);
-      qoResults.innerHTML = '<div class="qo-hint">先打开一个文件夹（⌥⌘O）再使用快速打开</div>';
+      renderQo([], '先打开一个文件夹（⌥⌘O），或输入 > 执行命令、# 跳转标题');
       qoInput.focus();
     } else {
       qoResults.innerHTML = '<div class="qo-hint">加载中…</div>';
@@ -2495,7 +2571,7 @@ async function toggleQuickOpen(force) {
       if (seq !== qoSeq || qoEl.hidden) return;
       qoEntries = r.ok ? r.entries.slice(0, 3000) : [];
       if (qoInput.value.trim()) doQoFilter();
-      else renderQo(baseQoEntries());
+      else renderQo(baseQoEntries(), '当前文件夹暂无文档');
     }
   } else {
     qoEl.hidden = true;
@@ -2503,19 +2579,59 @@ async function toggleQuickOpen(force) {
 }
 
 function doQoFilter() {
-  const q = qoInput.value.trim();
-  if (!q) { renderQo(baseQoEntries()); return; }
+  const raw = qoInput.value.trim();
+  // 命令模式（>）
+  if (raw.startsWith('>')) {
+    const q = raw.slice(1).trim();
+    const all = paletteCommands().map((c) => ({ ...c, kind: 'cmd', tag: '命令' }));
+    if (!q) { renderQo(all, '无可用命令'); return; }
+    const scored = [];
+    for (const c of all) {
+      const m = fuzzyScore(q, c.name) ?? fuzzyScore(q, c.kw);
+      if (m !== null) scored.push({ e: c, score: m });
+    }
+    scored.sort((a, b) => b.score - a.score);
+    renderQo(scored.slice(0, 30).map((x) => x.e), '无匹配命令');
+    return;
+  }
+  // 标题 / 书签跳转模式（#）
+  if (raw.startsWith('#')) {
+    const q = raw.slice(1).trim();
+    const all = outlineItems.map((it) => ({
+      kind: 'heading',
+      id: it.id,
+      pdf: !!it.pdf,
+      tag: it.pdf ? (it.page ? `P.${it.page}` : '书签') : `H${it.level}`,
+      name: it.text,
+      dir: '',
+    }));
+    if (!all.length) { renderQo([], '当前文档没有标题或书签'); return; }
+    if (!q) { renderQo(all.slice(0, 50)); return; }
+    const scored = [];
+    for (const it of all) {
+      const m = fuzzyScore(q, it.name);
+      if (m !== null) scored.push({ e: it, score: m });
+    }
+    scored.sort((a, b) => b.score - a.score);
+    renderQo(scored.slice(0, 40).map((x) => x.e), '无匹配标题');
+    return;
+  }
+  // 文件快速打开模式（默认）
+  if (!raw) {
+    renderQo(baseQoEntries(), treeRoot || currentDir ? '当前文件夹暂无文档' : '先打开一个文件夹（⌥⌘O），或输入 > 执行命令、# 跳转标题');
+    return;
+  }
   const scored = [];
   for (const e of qoEntries) {
-    const m = fuzzyScore(q, e.name);
+    const m = fuzzyScore(raw, e.name);
     if (m) scored.push({ e, score: m });
     else {
-      const m2 = fuzzyScore(q, e.path);
+      const m2 = fuzzyScore(raw, e.path);
       if (m2) scored.push({ e, score: m2 * 0.4 });
     }
   }
   scored.sort((a, b) => b.score - a.score);
-  renderQo(scored.slice(0, 30).map((x) => x.e));
+  renderQo(scored.slice(0, 30).map((x) => x.e), '无匹配文件');
 }
 
 function qoMove(dir) {
@@ -2532,8 +2648,7 @@ qoInput.addEventListener('keydown', (e) => {
   else if (e.key === 'ArrowUp') { e.preventDefault(); qoMove(-1); }
   else if (e.key === 'Enter') {
     e.preventDefault();
-    const t = qoFiltered[qoActive];
-    if (t) { toggleQuickOpen(false); openMarkdown(t.path); }
+    executeQoItem(qoFiltered[qoActive]);
   } else if (e.key === 'Escape') {
     toggleQuickOpen(false);
   }
@@ -2551,10 +2666,6 @@ function showCrossSearchHit(hit) {
   if (!doSearch(hit.query, hit)) showToast('该行的搜索结果已变化，请重新搜索');
 }
 let crossSearchSeq = 0;
-
-function escapeHtml(s) {
-  return s.replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
-}
 
 async function runCrossSearch() {
   const root = treeRoot || currentDir;
@@ -2827,12 +2938,14 @@ window.addEventListener('mousemove', (e) => {
   if (!resizing) return;
   sidebarEl.style.width = `${Math.min(520, Math.max(200, e.clientX))}px`;
 });
-window.addEventListener('mouseup', () => {
+const stopSidebarResize = () => {
   if (!resizing) return;
   resizing = false;
   resizerEl.classList.remove('dragging');
   mdr.setCfg({ sidebarWidth: parseInt(sidebarEl.style.width, 10) || 280 });
-});
+};
+window.addEventListener('mouseup', stopSidebarResize);
+window.addEventListener('blur', stopSidebarResize);
 
 // ---------- Toast ----------
 function showToast(msg, ms = 2600) {
@@ -2873,8 +2986,9 @@ async function syncThemeSelect() {
     group.appendChild(o);
   };
   add('auto', '跟随系统');
-  add('light', '浅色');
-  add('dark', '深色');
+  add('light', '浅色 (GitHub)');
+  add('sepia', '暖纸护眼 (Sepia)');
+  add('dark', '深色 (Night)');
   if (userThemes.length) {
     const g = document.createElement('optgroup');
     g.label = '第三方主题';
@@ -3131,7 +3245,7 @@ async function init() {
   if (/Windows/i.test(navigator.userAgent)) document.body.classList.add('win32');
   cfg = await mdr.getCfg();
   if (cfg && cfg._corrupt) showToast('配置文件已损坏，本次使用默认设置启动（原文件保留为 config.json.corrupt-*）');
-  themeMode = ['light', 'dark'].includes(cfg.theme) ? cfg.theme : 'auto';
+  themeMode = ['light', 'sepia', 'dark'].includes(cfg.theme) ? cfg.theme : 'auto';
   sysDark = mdr.systemDark ? await mdr.systemDark() : window.matchMedia('(prefers-color-scheme: dark)').matches;
   applyTheme();
   sidebarEl.classList.toggle('collapsed', cfg.sidebar === false);
