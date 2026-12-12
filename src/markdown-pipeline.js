@@ -1,0 +1,524 @@
+// markdown-pipeline.js — Markdown 解析、HTML 安全清洗、公式/Mermaid/Markmap/Callouts/表格增强管线
+import MarkdownIt from 'markdown-it';
+import anchorPlugin from 'markdown-it-anchor';
+import footnotePlugin from 'markdown-it-footnote';
+import taskListsPlugin from 'markdown-it-task-lists';
+import deflistPlugin from 'markdown-it-deflist';
+import hljs from 'highlight.js/lib/common';
+import hljsDockerfile from 'highlight.js/lib/languages/dockerfile';
+import hljsPowershell from 'highlight.js/lib/languages/powershell';
+import hljsNginx from 'highlight.js/lib/languages/nginx';
+import { inlineMathEnd, localHref, slugBase, uniqueSlug } from './lib/shared.cjs';
+
+hljs.registerLanguage('dockerfile', hljsDockerfile);
+hljs.registerLanguage('powershell', hljsPowershell);
+hljs.registerLanguage('nginx', hljsNginx);
+
+const $$ = (sel, root = document) => Array.from(root.querySelectorAll(sel));
+
+// ---------- 重型依赖按需加载（启动只解析真正立刻要用的代码） ----------
+let katex = null;
+let renderMathInElement = null;
+let katexPromise = null;
+function getKatex() {
+  katexPromise ||= (async () => {
+    katex = (await import('katex')).default;
+    renderMathInElement = (await import('katex/contrib/auto-render')).default;
+    await import('katex/dist/contrib/mhchem.mjs'); // \ce 化学公式支持（副作用注册）
+  })().catch((err) => { katexPromise = null; throw err; });
+  return katexPromise;
+}
+
+let mermaidPromise = null;
+function getMermaid() {
+  mermaidPromise ||= import('mermaid').then((m) => m.default).catch((err) => { mermaidPromise = null; throw err; });
+  return mermaidPromise;
+}
+
+let markmapPromise = null;
+function getMarkmap() {
+  markmapPromise ||= Promise.all([import('markmap-lib'), import('markmap-view')]).then(([lib, view]) => ({
+    transformer: new lib.Transformer(),
+    Markmap: view.Markmap,
+  })).catch((err) => { markmapPromise = null; throw err; });
+  return markmapPromise;
+}
+
+// ---------- HTML 安全清洗 ----------
+const DANGEROUS_TAGS = 'script, iframe, frame, frameset, object, embed, link, meta, base, form, style, template, foreignobject, input[type=hidden]';
+const URL_ATTRS = new Set(['src', 'href', 'xlink:href', 'poster', 'formaction', 'action', 'data']);
+
+function isUnsafeUrl(val) {
+  const cleaned = String(val || '').replace(/[\x00-\x20]+/g, '');
+  return /^(?:javascript|vbscript):/i.test(cleaned) || /^data:text\/html/i.test(cleaned);
+}
+
+function sanitizeSubtree(root, directory) {
+  $$(DANGEROUS_TAGS, root).forEach((el) => el.remove());
+  $$('*', root).forEach((el) => {
+    const tag = el.tagName.toLowerCase();
+    for (const attr of [...el.attributes]) {
+      const name = attr.name.toLowerCase();
+      if (name.startsWith('on') || name === 'srcset' || name === 'ping' || name === 'name'
+        || (URL_ATTRS.has(name) && isUnsafeUrl(attr.value))) {
+        el.removeAttribute(attr.name);
+        continue;
+      }
+      if (name === 'style') {
+        // 仅保留 Markdown 表格对齐产生的 text-align，防止 position:fixed 等 UI 遮蔽攻击
+        const align = (tag === 'td' || tag === 'th') && /^\s*text-align\s*:\s*(left|center|right)\s*;?\s*$/i.exec(attr.value);
+        if (align) el.setAttribute('style', `text-align:${align[1].toLowerCase()}`);
+        else el.removeAttribute(attr.name);
+        continue;
+      }
+      if (name === 'id') {
+        // 防止正文 HTML 伪造应用 UI 的 id（如 #user-theme-link、#settings）导致 DOM Clobbering；
+        // 仅允许标题锚点和脚注保留不与应用元素冲突的 id
+        const isHeading = /^h[1-6]$/.test(tag);
+        const isFootnote = /^fn(?:ref)?\d*$/i.test(attr.value);
+        if ((!isHeading && !isFootnote) || attr.value === 'user-theme-link' || document.getElementById(attr.value)) {
+          el.removeAttribute(attr.name);
+        }
+      }
+    }
+  });
+
+  if (directory !== null) {
+    for (const element of $$('img[src], video[src], video[poster], audio[src], source[src], image[href], image[xlink\\:href]', root)) {
+      for (const attr of ['src', 'poster', 'href', 'xlink:href']) {
+        const raw = element.getAttribute(attr);
+        if (!raw || /^data:(image|audio|video)\//i.test(raw)) continue;
+        const p = localHref(raw, directory);
+        if (p) element.setAttribute(attr, 'mdr://local/' + encodeURIComponent(p));
+        else element.removeAttribute(attr);
+      }
+    }
+  }
+}
+
+export function sanitizeHtml(html, directory) {
+  const template = document.createElement('template');
+  template.innerHTML = html;
+  sanitizeSubtree(template.content, directory);
+  return template.content;
+}
+
+// ---------- Callouts / CJK 空格 / 图片尺寸 / 表格增强 ----------
+const CALLOUT_TYPES = {
+  note: { label: 'Note', color: '#4183C4' },
+  info: { label: 'Info', color: '#4183C4' },
+  tip: { label: 'Tip', color: '#2e9e5b' },
+  success: { label: 'Success', color: '#2e9e5b' },
+  important: { label: 'Important', color: '#8e5bc4' },
+  warning: { label: 'Warning', color: '#d9902b' },
+  caution: { label: 'Caution', color: '#d9534f' },
+  danger: { label: 'Danger', color: '#d9534f' },
+};
+
+const CJK_SRC = '\\u3400-\\u4dbf\\u4e00-\\u9fff\\u3040-\\u30ff';
+const CJK_BEFORE = new RegExp(`(?<=[${CJK_SRC}])(?=[A-Za-z0-9])`, 'g');
+const CJK_AFTER = new RegExp(`(?<=[A-Za-z0-9%])(?=[${CJK_SRC}])`, 'g');
+const SPACING_SKIP = 'pre, code, .katex, math, .md-mermaid, .md-markmap, script, style, .md-meta-block, a, sup, .callout-title';
+
+export function createMarkdownPipeline(host) {
+  let slugUsed = new Map();
+  let mermaidTheme = null;
+  let tableSortState = null;
+
+  function resetSlugs() { slugUsed = new Map(); }
+  function slugify(s) { return uniqueSlug(slugBase(s), slugUsed); }
+
+  const md = new MarkdownIt({
+    html: true,
+    linkify: true,
+    breaks: true,
+    typographer: false,
+    highlight(code, lang) {
+      const langName = (lang || '').trim().split(/\s+/)[0];
+      if (langName === '!mathblock') {
+        try {
+          return katex.renderToString(code, { displayMode: true, throwOnError: false });
+        } catch {}
+      }
+      if (langName === 'mermaid') {
+        return `<pre class="md-mermaid-src"><code>${md.utils.escapeHtml(code)}</code></pre>`;
+      }
+      if (langName === 'markmap') {
+        return `<pre class="md-markmap-src"><code>${md.utils.escapeHtml(code)}</code></pre>`;
+      }
+      const attr = ` class="md-fences"${langName ? ` data-lang="${md.utils.escapeHtml(langName)}"` : ''}`;
+      if (langName && hljs.getLanguage(langName)) {
+        try {
+          return `<pre${attr}><code class="hljs language-${md.utils.escapeHtml(langName)}">`
+            + hljs.highlight(code, { language: langName, ignoreIllegals: true }).value
+            + '</code></pre>';
+        } catch {}
+      }
+      return `<pre${attr}><code class="hljs">${md.utils.escapeHtml(code)}</code></pre>`;
+    },
+  });
+
+  md.use(anchorPlugin, { slugify, permalink: false, level: [1, 2, 3, 4, 5, 6] });
+  md.use(footnotePlugin);
+  md.use(taskListsPlugin);
+  md.use(deflistPlugin);
+
+  function mathInlineRule(state, silent) {
+    const src = state.src;
+    const start = state.pos;
+    if (src.charCodeAt(start) !== 0x24 || src.charCodeAt(start + 1) === 0x24) return false;
+    const prev = start > 0 ? src[start - 1] : '';
+    const next = src[start + 1];
+    if (!next || /\s/.test(next) || /[A-Za-z0-9_]/.test(prev)) return false;
+    const end = inlineMathEnd(src, start, state.posMax);
+    if (end === -1) return false;
+    if (!silent) {
+      const token = state.push('math_inline', 'math', 0);
+      token.content = src.slice(start + 1, end);
+      token.markup = '$';
+    }
+    state.pos = end + 1;
+    return true;
+  }
+  md.inline.ruler.before('escape', 'math_inline', mathInlineRule);
+  md.renderer.rules.math_inline = (tokens, idx) =>
+    katex.renderToString(tokens[idx].content, { throwOnError: false });
+
+  // ==高亮== → <mark>
+  md.inline.ruler.after('emphasis', 'md_mark', (state, silent) => {
+    const src = state.src;
+    const pos = state.pos;
+    if (src.charCodeAt(pos) !== 0x3d || src.charCodeAt(pos + 1) !== 0x3d) return false;
+    const end = src.indexOf('==', pos + 2);
+    if (end === -1 || end === pos + 2) return false;
+    if (src.charCodeAt(pos + 2) === 0x20 || src.charCodeAt(end - 1) === 0x20) return false;
+    if (!silent) {
+      const open = state.push('mark_open', 'mark', 1);
+      open.markup = '==';
+      const text = state.push('text', '', 0);
+      text.content = src.slice(pos + 2, end);
+      const close = state.push('mark_close', 'mark', -1);
+      close.markup = '==';
+    }
+    state.pos = end + 2;
+    return true;
+  });
+
+  // [[wiki 链接]]
+  md.inline.ruler.before('link', 'wiki_link', (state, silent) => {
+    const src = state.src;
+    const pos = state.pos;
+    if (src.charCodeAt(pos) !== 0x5b || src.charCodeAt(pos + 1) !== 0x5b) return false;
+    const end = src.indexOf(']]', pos + 2);
+    if (end === -1) return false;
+    const inner = src.slice(pos + 2, end);
+    if (!inner.trim() || inner.includes('\n') || inner.includes('[')) return false;
+    const parts = inner.split('|');
+    const target = (parts[0] || '').trim();
+    const label = (parts[1] || target).trim();
+    if (!target || !label) return false;
+    if (!silent) {
+      const t = state.push('wiki_link', '', 0);
+      t.markup = '[[]]';
+      t.content = label;
+      t.meta = { target };
+    }
+    state.pos = end + 2;
+    return true;
+  });
+  md.renderer.rules.wiki_link = (tokens, idx) => {
+    const t = tokens[idx];
+    return `<a class="wiki-link" data-wiki="${md.utils.escapeHtml(t.meta.target)}" href="#">${md.utils.escapeHtml(t.content)}</a>`;
+  };
+
+  async function ensureKatex(content) {
+    if (content && (content.includes('$') || content.includes('\\(') || content.includes('\\['))) {
+      await getKatex();
+    }
+  }
+
+  function unwrapSpecialBlocks(root) {
+    $$('pre > code', root).forEach((code) => {
+      const inner = code.firstElementChild;
+      if (inner && (inner.classList.contains('md-mermaid-src')
+        || inner.classList.contains('md-markmap-src')
+        || inner.classList.contains('katex-display'))) {
+        const pre = code.parentElement;
+        const frag = document.createDocumentFragment();
+        while (code.firstChild) frag.appendChild(code.firstChild);
+        pre.replaceWith(frag);
+      }
+    });
+  }
+
+  function renderMath(root) {
+    try {
+      if (!renderMathInElement) return;
+      renderMathInElement(root, {
+        delimiters: [
+          { left: '$$', right: '$$', display: true },
+          { left: '\\[', right: '\\]', display: true },
+          { left: '\\(', right: '\\)', display: false },
+        ],
+        ignoredTags: ['script', 'noscript', 'style', 'textarea', 'pre', 'code', 'option'],
+        ignoredClasses: ['md-mermaid', 'hljs', 'md-toc', 'katex'],
+        throwOnError: false,
+      });
+    } catch (e) {
+      console.warn('katex:', e);
+    }
+  }
+
+  async function renderMermaidAll(root) {
+    const seq = host.getRenderSeq();
+    $$('.md-mermaid-src', root).forEach((pre) => {
+      const div = document.createElement('div');
+      div.className = 'md-mermaid';
+      div.textContent = (pre.querySelector('code') || {}).textContent || '';
+      pre.replaceWith(div);
+    });
+    const divs = $$('.md-mermaid', root);
+    if (!divs.length) return;
+    const mermaid = await getMermaid();
+    if (seq !== host.getRenderSeq() || !divs[0]?.isConnected) return;
+    const theme = host.isDark() ? 'dark' : 'default';
+    if (mermaidTheme !== theme) {
+      try {
+        mermaid.initialize({
+          startOnLoad: false,
+          theme,
+          securityLevel: 'strict',
+          fontFamily: 'Helvetica Neue, PingFang SC, sans-serif',
+        });
+        mermaidTheme = theme;
+      } catch (e) {
+        console.warn('mermaid init:', e);
+        return;
+      }
+    }
+    divs.forEach((d) => {
+      if (!d.dataset.src) d.dataset.src = d.textContent;
+      else d.textContent = d.dataset.src;
+      d.removeAttribute('data-processed');
+    });
+    try {
+      await mermaid.run({ nodes: divs, suppressErrors: true });
+    } catch (e) {
+      console.warn('mermaid:', e);
+    }
+    if (seq === host.getRenderSeq()) host.onLayoutShift?.();
+  }
+
+  function applyImageSizes(root) {
+    $$('img', root).forEach((img) => {
+      const altM = (img.getAttribute('alt') || '').match(/\|\s*(\d+)(?:x(\d+))?\s*$/);
+      const titM = (img.getAttribute('title') || '').match(/^=(\d+)(?:x(\d+))?$/);
+      if (altM) {
+        img.width = +altM[1];
+        if (altM[2]) img.height = +altM[2];
+        img.setAttribute('alt', (img.getAttribute('alt') || '').replace(/\|\s*\d+(?:x\d+)?\s*$/, '').trim());
+      } else if (titM) {
+        img.width = +titM[1];
+        if (titM[2]) img.height = +titM[2];
+        img.removeAttribute('title');
+      }
+    });
+  }
+
+  function applyCallouts(root) {
+    $$('blockquote', root).forEach((bq) => {
+      if (bq.dataset.calloutDone) return;
+      bq.dataset.calloutDone = '1';
+      const p = bq.querySelector(':scope > p');
+      if (!p) return;
+      const m = (p.textContent || '').match(/^\[!(NOTE|TIP|IMPORTANT|WARNING|CAUTION|DANGER|INFO|SUCCESS)\]\s*/i);
+      if (!m) return;
+      const type = CALLOUT_TYPES[m[1].toLowerCase()] || CALLOUT_TYPES.note;
+      let left = m[0].length;
+      const walker = document.createTreeWalker(p, NodeFilter.SHOW_TEXT);
+      const toRemove = [];
+      while (left > 0) {
+        const tn = walker.nextNode();
+        if (!tn) break;
+        if (tn.data.length <= left) { left -= tn.data.length; toRemove.push(tn); }
+        else { tn.data = tn.data.slice(left); left = 0; }
+      }
+      toRemove.forEach((tn) => tn.remove());
+      while (p.firstChild && (p.firstChild.nodeName === 'BR'
+        || (p.firstChild.nodeType === Node.TEXT_NODE && !p.firstChild.data.trim())
+        || (p.firstChild.nodeType === Node.ELEMENT_NODE && !p.firstChild.textContent.trim() && !p.firstChild.querySelector('img')))) {
+        p.firstChild.remove();
+      }
+      if (!p.textContent.trim() && !p.querySelector('img')) p.remove();
+      bq.classList.add('callout', `callout-${m[1].toLowerCase()}`);
+      bq.style.setProperty('--callout-color', type.color);
+      const title = document.createElement('div');
+      title.className = 'callout-title';
+      title.textContent = type.label;
+      bq.insertBefore(title, bq.firstChild);
+    });
+  }
+
+  async function createMarkmapIn(div, seq = host.getRenderSeq()) {
+    if (!div.isConnected || seq !== host.getRenderSeq()) return;
+    try {
+      const code = div.dataset.src || div.textContent || '';
+      div.dataset.src = code;
+      const { transformer, Markmap } = await getMarkmap();
+      if (!div.isConnected || seq !== host.getRenderSeq()) return;
+      const { root } = transformer.transform(code);
+      const dir = host.getCurrentDir();
+      const sanitizeNode = (node) => {
+        if (typeof node.content === 'string' && node.content) {
+          const frag = sanitizeHtml(node.content, dir);
+          const box = document.createElement('div');
+          box.appendChild(frag);
+          node.content = box.innerHTML;
+        }
+        if (Array.isArray(node.children)) node.children.forEach(sanitizeNode);
+      };
+      sanitizeNode(root);
+      if (div._mm) { try { div._mm.destroy(); } catch {} div._mm = null; }
+      div.textContent = '';
+      const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+      svg.setAttribute('width', String(Math.max(300, Math.round(div.clientWidth) || 800)));
+      svg.setAttribute('height', '380');
+      div.appendChild(svg);
+      const mm = Markmap.create(svg, { autoFit: false, duration: 0 }, root);
+      div._mm = mm;
+      requestAnimationFrame(() => { if (div.isConnected && div._mm === mm) { try { mm.fit(); } catch {} } });
+      div.classList.remove('md-markmap-error');
+    } catch (e) {
+      div.classList.add('md-markmap-error');
+      div.textContent = 'markmap 渲染失败：' + (e?.message || e);
+    }
+  }
+
+  function renderMarkmaps(root) {
+    const seq = host.getRenderSeq();
+    $$('.md-markmap-src', root).forEach((pre) => {
+      const div = document.createElement('div');
+      div.className = 'md-markmap';
+      div.dataset.src = pre.querySelector('code')?.textContent || '';
+      pre.replaceWith(div);
+      requestAnimationFrame(() => createMarkmapIn(div, seq));
+    });
+  }
+
+  function rebuildMarkmaps(root) {
+    const seq = host.getRenderSeq();
+    $$('.md-markmap', root).forEach((div) => createMarkmapIn(div, seq));
+  }
+
+  function applyCjkSpacing(root, enabled) {
+    if (!enabled) return false;
+    const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT, {
+      acceptNode(n) {
+        const p = n.parentElement;
+        if (p && p.closest(SPACING_SKIP)) return NodeFilter.FILTER_REJECT;
+        return n.nodeValue ? NodeFilter.FILTER_ACCEPT : NodeFilter.FILTER_REJECT;
+      },
+    });
+    let n;
+    let changed = false;
+    while ((n = walker.nextNode())) {
+      const v = n.nodeValue;
+      const nv = v.replace(CJK_BEFORE, ' ').replace(CJK_AFTER, ' ');
+      if (nv !== v) { n.nodeValue = nv; changed = true; }
+    }
+    return changed;
+  }
+
+  function sortTableByCol(table, idx, th) {
+    const tbody = table.querySelector('tbody') || table;
+    const rows = [...tbody.querySelectorAll('tr')];
+    if (!rows.length) return;
+    const prev = (tableSortState && tableSortState.table === table && tableSortState.idx === idx)
+      ? tableSortState.dir : 'none';
+    const dir = prev === 'asc' ? 'desc' : 'asc';
+    const val = (tr) => (tr.children[idx]?.textContent || '').trim();
+    const numeric = rows.every((tr) => val(tr) !== '' && /^[-+]?[\d.,]+%?$/.test(val(tr)));
+    rows.sort((a, b) => {
+      const va = val(a), vb = val(b);
+      const cmp = numeric
+        ? (parseFloat(va.replace(/,/g, '')) || 0) - (parseFloat(vb.replace(/,/g, '')) || 0)
+        : va.localeCompare(vb, 'zh-Hans-CN', { numeric: true });
+      return dir === 'asc' ? cmp : -cmp;
+    });
+    rows.forEach((tr) => tbody.appendChild(tr));
+    $$('thead th', table).forEach((x) => x.classList.remove('sort-asc', 'sort-desc'));
+    th.classList.add(dir === 'asc' ? 'sort-asc' : 'sort-desc');
+    tableSortState = { table, idx, dir };
+  }
+
+  function startColResize(e, table, ths, th) {
+    e.preventDefault();
+    e.stopPropagation();
+    const startX = e.clientX;
+    const tableWidth = table.getBoundingClientRect().width;
+    const widths = ths.map((t) => t.getBoundingClientRect().width);
+    table.classList.add('md-table-resized');
+    table.style.tableLayout = 'fixed';
+    table.style.width = tableWidth + 'px';
+    ths.forEach((t, i) => { t.style.width = widths[i] + 'px'; });
+    const idx = ths.indexOf(th);
+    const w0 = widths[idx];
+    const move = (ev) => { th.style.width = Math.max(40, w0 + ev.clientX - startX) + 'px'; };
+    const up = () => {
+      window.removeEventListener('mousemove', move);
+      window.removeEventListener('mouseup', up);
+      window.removeEventListener('blur', up);
+    };
+    window.addEventListener('mousemove', move);
+    window.addEventListener('mouseup', up);
+    window.addEventListener('blur', up);
+  }
+
+  function enhanceTables(root) {
+    $$('table', root).forEach((table) => {
+      if (table.dataset.enhanced) return;
+      table.dataset.enhanced = '1';
+      for (const row of table.rows) {
+        for (const cell of row.cells) {
+          cell.classList.toggle('md-table-long-cell', cell.textContent.trim().length >= 8);
+        }
+      }
+      const ths = $$('thead th', table);
+      ths.forEach((th, i) => {
+        th.addEventListener('click', (e) => {
+          if (e.target.closest('.col-resizer, a, button')) return;
+          sortTableByCol(table, i, th);
+        });
+        const rz = document.createElement('span');
+        rz.className = 'col-resizer';
+        rz.title = '拖拽调整列宽';
+        rz.addEventListener('mousedown', (e) => startColResize(e, table, ths, th));
+        th.appendChild(rz);
+      });
+    });
+  }
+
+  function highlightMarkdownSource(src) {
+    return hljs.highlight(src, { language: 'markdown', ignoreIllegals: true }).value;
+  }
+
+  return {
+    md,
+    resetSlugs,
+    ensureKatex,
+    sanitizeHtml,
+    unwrapSpecialBlocks,
+    renderMath,
+    renderMermaidAll,
+    getMermaidTheme: () => mermaidTheme,
+    resetMermaidTheme: () => { mermaidTheme = null; },
+    applyImageSizes,
+    applyCallouts,
+    renderMarkmaps,
+    rebuildMarkmaps,
+    applyCjkSpacing,
+    enhanceTables,
+    resetTableSort: () => { tableSortState = null; },
+    highlightMarkdownSource,
+  };
+}

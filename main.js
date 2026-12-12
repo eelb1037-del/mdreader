@@ -1099,6 +1099,44 @@ function registerIpc() {
     return { ok: true, entries: out };
   });
 
+  // ---------- 大目录搜索与反链增量缓存（按 mtimeMs:size 签名复用，修改即自动失效） ----------
+  const LINK_CACHE_MAX = 4000;
+  const linkFileCache = new Map(); // actualPath -> { sig, rawLinks }
+  const SEARCH_CACHE_MAX_BYTES = 32 * 1024 * 1024;
+  const SEARCH_FILE_CACHE_LIMIT = 512 * 1024;
+  const searchTextCache = new Map(); // actualPath -> { sig, size, lines }
+  let searchCacheBytes = 0;
+
+  function cacheSearchLines(actual, sig, size, lines) {
+    const prev = searchTextCache.get(actual);
+    if (prev) { searchCacheBytes -= prev.size; searchTextCache.delete(actual); }
+    while (searchCacheBytes + size > SEARCH_CACHE_MAX_BYTES && searchTextCache.size > 0) {
+      const oldestKey = searchTextCache.keys().next().value;
+      searchCacheBytes -= searchTextCache.get(oldestKey).size;
+      searchTextCache.delete(oldestKey);
+    }
+    searchTextCache.set(actual, { sig, size, lines });
+    searchCacheBytes += size;
+  }
+
+  function extractRawLinks(content) {
+    const rawLinks = [];
+    const lines = content.split('\n');
+    let inFence = false;
+    for (let i = 0; i < lines.length; i++) {
+      const line = lines[i];
+      if (/^\s*(`{3,}|~{3,})/.test(line)) inFence = !inFence;
+      if (inFence) continue; // 代码围栏里的链接不计数
+      for (const m of line.matchAll(/\[\[([^\]\n|]+)(?:\|[^\]\n]*)?\]\]/g)) {
+        rawLinks.push({ target: m[1], line: i + 1, text: line.trim().slice(0, 200), wiki: true });
+      }
+      for (const m of line.matchAll(/\[[^\]\n]*\]\(([^)\s]+)\)/g)) {
+        rawLinks.push({ target: m[1], line: i + 1, text: line.trim().slice(0, 200), wiki: false });
+      }
+    }
+    return rawLinks;
+  }
+
   handle('fs:searchFolder', async (win, rawRoot, query, opts) => {
     if (!await resolve(win, rawRoot)) return denied;
     const root = nrm(path.resolve(rawRoot));
@@ -1108,7 +1146,7 @@ function registerIpc() {
     const needle = String(query || '').trim();
     if (!needle) return { ok: true, results: [] };
     const re = buildNeedleRegex(needle, { caseSensitive, wholeWord });
-    const fileLimit = 400;
+    const fileLimit = 1500;
     const resultLimit = 120;
     const files = [];
     let truncated = false;
@@ -1132,11 +1170,41 @@ function registerIpc() {
     }
     await walk(root, 0);
     const results = [];
+    const pushHit = (p, line, text, hit) => {
+      const column = hit.index;
+      const start = Math.max(0, column - 60);
+      results.push({ path: p, name: path.basename(p), line, column,
+        text: text.slice(start, column + Math.min(hit[0].length, 140) + 60),
+        matchOffset: column - start, matchLength: Math.min(hit[0].length, 140) });
+    };
     for (const p of files) {
       if (results.length === resultLimit) { truncated = true; break; }
       try {
         const actual = await resolve(win, p);
-        if (!actual || !(await fsp.stat(actual)).isFile()) continue;
+        if (!actual) continue;
+        const st = await fsp.stat(actual);
+        if (!st.isFile()) continue;
+        const sig = `${st.mtimeMs}:${st.size}`;
+        // 常规文件（≤512 KiB）走增量内存行缓存；超大文件走流式逐行读取
+        if (st.size <= SEARCH_FILE_CACHE_LIMIT) {
+          let cached = searchTextCache.get(actual);
+          if (!cached || cached.sig !== sig) {
+            const raw = await fsp.readFile(actual, 'utf8');
+            const split = raw.split(/\r?\n/);
+            cacheSearchLines(actual, sig, st.size, split);
+            cached = searchTextCache.get(actual);
+          }
+          let perFile = 0;
+          for (let i = 0; i < cached.lines.length; i++) {
+            const text = cached.lines[i];
+            const hit = re.exec(text);
+            if (!hit) continue;
+            if (perFile === 5 || results.length === resultLimit) { truncated = true; break; }
+            pushHit(p, i + 1, text, hit);
+            perFile++;
+          }
+          continue;
+        }
         const input = fs.createReadStream(actual, { encoding: 'utf8' });
         const lines = createInterface({ input, crlfDelay: Infinity });
         let line = 0;
@@ -1147,11 +1215,7 @@ function registerIpc() {
             const hit = re.exec(text);
             if (!hit) continue;
             if (perFile === 5 || results.length === resultLimit) { truncated = true; break; }
-            const column = hit.index;
-            const start = Math.max(0, column - 60);
-            results.push({ path: p, name: path.basename(p), line, column,
-              text: text.slice(start, column + Math.min(hit[0].length, 140) + 60),
-              matchOffset: column - start, matchLength: Math.min(hit[0].length, 140) });
+            pushHit(p, line, text, hit);
             perFile++;
           }
         } finally {
@@ -1164,7 +1228,7 @@ function registerIpc() {
   });
 
   // ---------- 链接关系索引（反链面板 / 关系图谱） ----------
-  // 扫描根目录下全部 md 的 wiki 链接与相对 md 链接，返回节点与带行号的边
+  // 扫描根目录下全部 md 的 wiki 链接与相对 md 链接，按文件签名增量缓存原始链接提取结果
   handle('fs:linkIndex', async (win, rawRoot) => {
     if (!await resolve(win, rawRoot)) return denied;
     const root = nrm(path.resolve(rawRoot));
@@ -1188,29 +1252,32 @@ function registerIpc() {
     const edges = [];
     outer:
     for (const f of files) {
-      let content = '';
+      let rawLinks;
       try {
         const actual = await resolve(win, f);
         if (!actual) continue;
         const st = await fsp.stat(actual);
         if (!st.isFile() || st.size > 2 * 1024 * 1024) continue;
-        content = await fsp.readFile(actual, 'utf8');
+        const sig = `${st.mtimeMs}:${st.size}`;
+        const cached = linkFileCache.get(actual);
+        if (cached && cached.sig === sig) {
+          rawLinks = cached.rawLinks;
+        } else {
+          const content = await fsp.readFile(actual, 'utf8');
+          rawLinks = extractRawLinks(content);
+          linkFileCache.delete(actual);
+          linkFileCache.set(actual, { sig, rawLinks });
+          while (linkFileCache.size > LINK_CACHE_MAX) {
+            linkFileCache.delete(linkFileCache.keys().next().value);
+          }
+        }
       } catch { continue; }
-      const lines = content.split('\n');
-      let inFence = false;
-      for (let i = 0; i < lines.length; i++) {
-        const line = lines[i];
-        if (/^\s*(`{3,}|~{3,})/.test(line)) inFence = !inFence;
-        if (inFence) continue; // 代码围栏里的链接不计数
-        for (const m of line.matchAll(/\[\[([^\]\n|]+)(?:\|[^\]\n]*)?\]\]/g)) {
-          const to = resolveTarget(f, m[1]);
-          if (to && to !== f) edges.push({ from: f, to, line: i + 1, text: line.trim().slice(0, 200), wiki: true });
+      for (const item of rawLinks) {
+        const to = resolveTarget(f, item.target);
+        if (to && to !== f) {
+          edges.push({ from: f, to, line: item.line, text: item.text, wiki: item.wiki });
+          if (edges.length >= 20000) break outer;
         }
-        for (const m of line.matchAll(/\[[^\]\n]*\]\(([^)\s]+)\)/g)) {
-          const to = resolveTarget(f, m[1]);
-          if (to && to !== f) edges.push({ from: f, to, line: i + 1, text: line.trim().slice(0, 200), wiki: false });
-        }
-        if (edges.length >= 20000) break outer;
       }
     }
     return { ok: true, files, edges };

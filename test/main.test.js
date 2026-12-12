@@ -322,3 +322,33 @@ test('右键菜单提供分屏打开与高亮摘录入口', async (t) => {
   assert.ok(main.lastPopup().some((i) => i.label === '高亮摘录'));
   assert.ok(main.lastPopup().some((i) => i.label === '移除此高亮'));
 });
+
+test('反链索引与跨文件搜索增量缓存命中且文件修改后自动失效', async (t) => {
+  const { dir, paths: [a, b] } = await fixtures(t);
+  await fs.writeFile(a, '# A\n指向 [[b]] 的链接\n关键词 alpha');
+  await fs.writeFile(b, '# B\n正文内容');
+  const main = await loadMain(t, dir, [a]);
+  const [win] = main.windows;
+  await main.ready(win);
+
+  const idx1 = await main.invoke(win, 'fs:linkIndex', dir);
+  assert.equal(idx1.ok, true);
+  assert.equal(idx1.edges.length, 1);
+  assert.equal(idx1.edges[0].to, b);
+
+  // 再次查询命中缓存
+  const idx2 = await main.invoke(win, 'fs:linkIndex', dir);
+  assert.equal(idx2.edges.length, 1);
+
+  const s1 = await main.invoke(win, 'fs:searchFolder', dir, 'alpha');
+  assert.equal(s1.results.length, 1);
+
+  // 修改文件后签名变化，缓存自动刷新
+  await fs.writeFile(a, '# A\n移除链接\n关键词 beta 替换了旧词');
+  const idx3 = await main.invoke(win, 'fs:linkIndex', dir);
+  assert.equal(idx3.edges.length, 0);
+  const s2 = await main.invoke(win, 'fs:searchFolder', dir, 'beta');
+  assert.equal(s2.results.length, 1);
+  const s3 = await main.invoke(win, 'fs:searchFolder', dir, 'alpha');
+  assert.equal(s3.results.length, 0);
+});
