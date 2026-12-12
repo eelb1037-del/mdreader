@@ -16,6 +16,8 @@ import hljsPowershell from 'highlight.js/lib/languages/powershell';
 import hljsNginx from 'highlight.js/lib/languages/nginx';
 import { createLightbox, decodeLocalPath } from './lightbox.js';
 import { createPresentMode } from './present-mode.js';
+import { createSplitView } from './split-view.js';
+import { captureSelection, applyHighlights, clearHighlightMarks, scrollToHighlight } from './annotations.js';
 // mermaid / katex / markmap / graph-view / export 体积较大或低频使用，改为按需动态加载
 
 hljs.registerLanguage('dockerfile', hljsDockerfile);
@@ -1277,6 +1279,7 @@ async function renderFile(p, anchor = null, searchHit = null) {
     if (!openTabs.includes(p)) openTabs.push(p);
     updateTabBar();
     updateLinksPanel();
+    loadAndApplyHighlights(p, seq);
     return;
   }
 
@@ -1373,6 +1376,7 @@ async function renderFile(p, anchor = null, searchHit = null) {
   if (!openTabs.includes(p)) openTabs.push(p);
   updateTabBar();
   updateLinksPanel();
+  loadAndApplyHighlights(p, seq);
 
   // 登记缓存条目（container 在切走时由 parkCurrentDoc 填充）
   deleteDocCache(p);
@@ -2233,6 +2237,7 @@ writeEl.addEventListener('contextmenu', (e) => {
   // 右键公式：提取 TeX 源码
   const kat = e.target.closest('.katex');
   const mathTex = kat?.querySelector('annotation[encoding="application/x-tex"]')?.textContent || null;
+  const highlightId = e.target.closest('mark.md-hl')?.dataset.hlId || null;
   mdr.showContentMenu(e.screenX, e.screenY, {
     link: href,
     target: localHref(filePart, currentDir),
@@ -2241,8 +2246,100 @@ writeEl.addEventListener('contextmenu', (e) => {
     file: currentFile,
     image,
     mathTex,
+    highlightId,
   });
 });
+
+// ---------- 本地无侵入高亮摘录（独立存储在 annotations.json） ----------
+let currentHighlights = [];
+async function loadAndApplyHighlights(file, seq) {
+  currentHighlights = [];
+  if (!file || fileKind(file) !== 'md') return;
+  try {
+    const list = await mdr.getAnnotations(file);
+    if (seq !== renderSeq || currentFile !== file || activeKind !== 'md') return;
+    currentHighlights = Array.isArray(list) ? list : [];
+    if (currentHighlights.length) applyHighlights(writeEl, currentHighlights);
+  } catch {}
+}
+async function addSelectionHighlight() {
+  if (!currentFile || activeKind !== 'md' || writeEl.hidden) return;
+  const item = captureSelection(writeEl);
+  if (!item) { showToast('请先选中正文中的文字'); return; }
+  currentHighlights = [...currentHighlights, item];
+  applyHighlights(writeEl, currentHighlights);
+  try { window.getSelection()?.removeAllRanges(); } catch {}
+  await mdr.saveAnnotations(currentFile, currentHighlights);
+  showToast('已添加本地高亮摘录（不改动原文件）');
+}
+async function removeHighlightById(id) {
+  if (!currentFile || !id) return;
+  const next = currentHighlights.filter((it) => it.id !== id);
+  if (next.length === currentHighlights.length) return;
+  currentHighlights = next;
+  clearHighlightMarks(writeEl, id);
+  await mdr.saveAnnotations(currentFile, currentHighlights);
+  showToast('已移除高亮');
+}
+
+// ---------- 右侧分屏对照阅读（src/split-view.js） ----------
+async function renderMarkdownFragment(content, dir) {
+  if (content.includes('$') || content.includes('\\(') || content.includes('\\[')) await getKatex();
+  const { meta, body } = extractFrontMatter(content);
+  const tokens = md.parse(preprocessMath(body), {});
+  const frag = sanitizeHtml(md.renderer.render(tokens, md.options, {}), nrmPath(dir));
+  if (meta) {
+    const pre = document.createElement('pre');
+    pre.className = 'md-meta-block';
+    const code = document.createElement('code');
+    code.textContent = meta;
+    pre.append(code);
+    frag.prepend(pre);
+  }
+  return frag;
+}
+function enhanceSplitFragment(root) {
+  $$('pre > code', root).forEach((code) => {
+    const inner = code.firstElementChild;
+    if (inner && inner.classList.contains('katex-display')) {
+      const pre = code.parentElement;
+      const frag = document.createDocumentFragment();
+      while (code.firstChild) frag.appendChild(code.firstChild);
+      pre.replaceWith(frag);
+    }
+  });
+  if (renderMathInElement) {
+    try {
+      renderMathInElement(root, {
+        delimiters: [
+          { left: '$$', right: '$$', display: true },
+          { left: '\\[', right: '\\]', display: true },
+          { left: '\\(', right: '\\)', display: false },
+        ],
+        ignoredTags: ['script', 'noscript', 'style', 'textarea', 'pre', 'code', 'option'],
+        ignoredClasses: ['md-mermaid', 'hljs', 'md-toc', 'katex'],
+        throwOnError: false,
+      });
+    } catch {}
+  }
+}
+const splitView = createSplitView({
+  fileKind,
+  fileName,
+  readFile: (p) => mdr.readFile(p),
+  getCurrentFile: () => currentFile,
+  openMarkdown,
+  showToast,
+  renderMarkdownFragment,
+  enhanceFragment: enhanceSplitFragment,
+});
+function toggleSplitView() {
+  if (splitView.isOpen()) { splitView.close(); return; }
+  const otherMd = openTabs.find((t) => t !== currentFile && fileKind(t) === 'md');
+  const target = otherMd || (currentFile && fileKind(currentFile) === 'md' ? currentFile : null);
+  if (!target) { showToast('请先打开至少一篇 Markdown 文档再启用分屏'); return; }
+  splitView.open(target);
+}
 
 // ---------- 链接点击 ----------
 writeEl.addEventListener('click', (e) => {
@@ -2474,6 +2571,8 @@ function paletteCommands() {
     { name: '主题：深色 (Night)', kw: 'theme dark night 深色 夜间', kbd: '', run: () => mdr.setTheme('dark', null) },
     { name: '主题：跟随系统', kw: 'theme auto system 跟随系统', kbd: '', run: () => mdr.setTheme('auto', null) },
     { name: '显示 / 隐藏侧栏', kw: 'sidebar toggle 侧栏', kbd: '⌘B', run: () => setSidebarVisible(sidebarEl.classList.contains('collapsed')) },
+    { name: '分屏对照阅读（开启 / 关闭）', kw: 'split view compare 分屏 对照', kbd: '⌥⌘\\', run: () => toggleSplitView() },
+    { name: '查看本文档高亮摘录', kw: 'highlight annotation bookmark 高亮 摘录 书签', kbd: '@', run: () => toggleQuickOpen(true, '@') },
     { name: '外观与阅读偏好', kw: 'settings preferences font 偏好 设置 字体 字号', kbd: '⌘,', run: () => toggleSettings(true) },
     { name: '源代码模式', kw: 'source markdown 源码', kbd: '⌘/', run: () => setSourceMode(!sourceMode) },
     { name: '专注模式', kw: 'focus 专注', kbd: 'F8', run: () => setFocusMode(!focusMode) },
@@ -2499,6 +2598,10 @@ function executeQoItem(it) {
   if (!it) return;
   toggleQuickOpen(false);
   if (it.kind === 'cmd') { it.run(); return; }
+  if (it.kind === 'highlight') {
+    scrollToHighlight(writeEl, it.id);
+    return;
+  }
   if (it.kind === 'heading') {
     if (it.pdf && pdfView) {
       pdfOutlinePinned = it.id;
@@ -2592,6 +2695,27 @@ function doQoFilter() {
     }
     scored.sort((a, b) => b.score - a.score);
     renderQo(scored.slice(0, 30).map((x) => x.e), '无匹配命令');
+    return;
+  }
+  // 高亮摘录跳转模式（@）
+  if (raw.startsWith('@')) {
+    const q = raw.slice(1).trim();
+    const all = currentHighlights.map((it) => ({
+      kind: 'highlight',
+      id: it.id,
+      tag: '高亮',
+      name: it.quote.length > 60 ? it.quote.slice(0, 60) + '…' : it.quote,
+      dir: '',
+    }));
+    if (!all.length) { renderQo([], '当前文档暂无高亮摘录（选中文字右键可添加）'); return; }
+    if (!q) { renderQo(all); return; }
+    const scored = [];
+    for (const it of all) {
+      const m = fuzzyScore(q, it.name);
+      if (m !== null) scored.push({ e: it, score: m });
+    }
+    scored.sort((a, b) => b.score - a.score);
+    renderQo(scored.map((x) => x.e), '无匹配高亮');
     return;
   }
   // 标题 / 书签跳转模式（#）
@@ -3184,6 +3308,10 @@ mdr.on('menu:nav-back', () => navGo(true));
 mdr.on('menu:nav-forward', () => navGo(false));
 mdr.on('menu:speech', () => toggleSpeech());
 mdr.on('menu:reopen-tab', () => reopenClosedTab());
+mdr.on('menu:split-toggle', () => toggleSplitView());
+mdr.on('split:open', (p) => splitView.open(p));
+mdr.on('ann:highlight', () => addSelectionHighlight());
+mdr.on('ann:remove', (id) => removeHighlightById(id));
 mdr.on('open:folder', (p) => setTreeRoot(p));
 mdr.on('open:error', (msg) => showToast(msg));
 mdr.on('tree:refresh', () => {
@@ -3217,6 +3345,7 @@ mdr.on('file:changed', (p, removed) => {
   deleteDocCache(p);
   if (pdfView) pdfView.invalidate(p); // 已解析的 PDF 文档作废，重新打开时重新 fetch
   invalidateLinkIndex(); // 内容变了，链接关系可能变
+  splitView.reloadIfMatch(p, removed);
   if (removed) { closeTab(p); return; }
   if (p !== currentFile || (requestedFile && requestedFile !== p)) return;
   scrollMemory.set(p, activeScroller().scrollTop);

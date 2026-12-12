@@ -118,6 +118,17 @@
       </div>
       <div id="pdf-status" hidden></div>
     </div>
+    <div id="split-resizer" hidden title="拖拽调整分屏宽度"></div>
+    <section id="split-pane" hidden>
+      <div id="split-head">
+        <span id="split-title"></span>
+        <button id="split-swap" class="sp-btn" title="与主视图交换">⇄</button>
+        <button id="split-close" class="sp-btn" title="关闭分屏 (⌥⌘\)">✕</button>
+      </div>
+      <div id="split-wrap">
+        <div id="split-write" class="typora-body"></div>
+      </div>
+    </section>
     </div>
   </div>
 
@@ -129,7 +140,7 @@
   </div>
 
   <div id="quick-open" hidden>
-    <input id="qo-input" type="text" placeholder="搜索文件，或输入 # 跳标题、> 执行命令（↑↓ 选择，↩ 确认，Esc 关闭）" spellcheck="false">
+    <input id="qo-input" type="text" placeholder="搜索文件，或输入 # 跳标题、@ 查高亮、> 执行命令（↑↓ 选择，↩ 确认）" spellcheck="false">
     <div id="qo-results"></div>
   </div>
 

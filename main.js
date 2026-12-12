@@ -54,6 +54,46 @@ let cfg = {
   pdfInvert: false, // PDF 夜间反色（只反转页面位图，不动界面）
 };
 const configPath = () => path.join(app.getPath('userData'), 'config.json');
+const annotationsPath = () => path.join(app.getPath('userData'), 'annotations.json');
+let annotationsCache = null;
+
+function loadAnnotationsStore() {
+  if (annotationsCache) return annotationsCache;
+  try {
+    const parsed = JSON.parse(fs.readFileSync(annotationsPath(), 'utf8'));
+    annotationsCache = parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {};
+  } catch {
+    annotationsCache = {};
+  }
+  return annotationsCache;
+}
+function persistAnnotationsStore(store) {
+  try {
+    fs.mkdirSync(path.dirname(annotationsPath()), { recursive: true });
+    const tmp = `${annotationsPath()}.tmp`;
+    fs.writeFileSync(tmp, JSON.stringify(store, null, 2));
+    fs.renameSync(tmp, annotationsPath());
+  } catch {}
+}
+function sanitizeAnnotationsList(list) {
+  if (!Array.isArray(list)) return [];
+  const out = [];
+  for (const it of list) {
+    if (!it || typeof it !== 'object') continue;
+    const id = typeof it.id === 'string' && it.id.length <= 64 ? it.id : null;
+    const quote = typeof it.quote === 'string' ? it.quote.trim().slice(0, 2000) : '';
+    if (!id || !quote) continue;
+    out.push({
+      id,
+      quote,
+      prefix: typeof it.prefix === 'string' ? it.prefix.slice(0, 48) : '',
+      suffix: typeof it.suffix === 'string' ? it.suffix.slice(0, 48) : '',
+      createdAt: Number.isFinite(it.createdAt) ? it.createdAt : Date.now(),
+    });
+    if (out.length >= 200) break;
+  }
+  return out;
+}
 
 function saveReadPositions(positions) {
   if (!positions || typeof positions !== 'object' || Array.isArray(positions)) return false;
@@ -512,6 +552,9 @@ function popupTreeMenu(win, x, y, info) {
   const items = [];
   if (!info.isDir) {
     items.push({ label: '打开', click: () => openPath(info.path, win, { scoped: true }) });
+    if (isMd(info.path)) {
+      items.push({ label: '在右侧分屏打开', click: () => sendTo(win, 'split:open', nrm(info.path)) });
+    }
     items.push({ label: '在新窗口打开', click: () => openPath(info.path, createWindow()) });
     items.push({ label: '在访达中显示', click: () => shell.showItemInFolder(info.path) });
     items.push({ type: 'separator' });
@@ -569,8 +612,15 @@ function popupContentMenu(win, x, y, info) {
     items.push({ label: '复制链接地址', click: () => clipboard.writeText(info.link) });
     items.push({ type: 'separator' });
   }
-  if (info.hasSelection) items.push({ label: '复制', accelerator: 'CmdOrCtrl+C', role: 'copy' });
-  else items.push({ label: '全选', accelerator: 'CmdOrCtrl+A', role: 'selectAll' });
+  if (info.hasSelection) {
+    items.push({ label: '复制', accelerator: 'CmdOrCtrl+C', role: 'copy' });
+    if (info.file && isMd(info.file)) {
+      items.push({ label: '高亮摘录', click: () => sendTo(win, 'ann:highlight') });
+    }
+  } else items.push({ label: '全选', accelerator: 'CmdOrCtrl+A', role: 'selectAll' });
+  if (info.highlightId && info.file && isMd(info.file)) {
+    items.push({ label: '移除此高亮', click: () => sendTo(win, 'ann:remove', info.highlightId) });
+  }
   if (info.file) {
     items.push({ type: 'separator' });
     items.push({ label: '在访达中显示文件', click: () => shell.showItemInFolder(info.file) });
@@ -592,6 +642,7 @@ function popupTabMenu(win, x, y, info) {
   if (!win || win.isDestroyed() || !info?.path) return;
   Menu.buildFromTemplate([
     { label: '关闭标签页', click: () => sendTo(win, 'tab:action', 'close', info.path) },
+    ...(isMd(info.path) ? [{ label: '在右侧分屏打开', click: () => sendTo(win, 'split:open', nrm(info.path)) }] : []),
     { label: '关闭其他标签页', click: () => sendTo(win, 'tab:action', 'closeOthers', info.path) },
     { label: '关闭右侧标签页', click: () => sendTo(win, 'tab:action', 'closeRight', info.path) },
     { label: '重新打开已关闭的标签页', accelerator: 'Shift+CmdOrCtrl+T', click: () => sendTo(win, 'tab:action', 'reopen', null) },
@@ -845,6 +896,7 @@ function buildMenu() {
         { label: '前进', accelerator: 'CmdOrCtrl+]', click: () => sendFocused('menu:nav-forward') },
         { type: 'separator' },
         { label: '显示侧栏', type: 'checkbox', checked: cfg.sidebar !== false, accelerator: 'CmdOrCtrl+B', click: (mi) => { cfg.sidebar = mi.checked; saveCfg(); sendAll('menu:toggle-sidebar', mi.checked); } },
+        { label: '分屏对照阅读', accelerator: 'Alt+CmdOrCtrl+\\', click: () => sendFocused('menu:split-toggle') },
         { type: 'separator' },
         { label: '源代码模式', accelerator: 'CmdOrCtrl+/', click: () => sendFocused('menu:toggle-source') },
         { label: '专注模式', accelerator: 'F8', click: () => sendFocused('menu:focus-mode') },
@@ -1222,6 +1274,31 @@ function registerIpc() {
     const actual = await resolve(win, p);
     if (!actual || !localAttachment(actual, (ext) => MIME[ext])) return denied;
     return shell.openPath(actual).then((msg) => (msg ? { ok: false, err: msg } : { ok: true }));
+  });
+  handle('ann:get', async (win, raw) => {
+    if (!absolutePath(raw) || !isMd(raw)) return [];
+    const actual = await resolve(win, raw);
+    if (!actual) return [];
+    const store = loadAnnotationsStore();
+    return Array.isArray(store[nrm(raw)]) ? store[nrm(raw)] : [];
+  });
+  handle('ann:save', async (win, raw, list) => {
+    if (!absolutePath(raw) || !isMd(raw)) return false;
+    const actual = await resolve(win, raw);
+    if (!actual) return false;
+    const store = loadAnnotationsStore();
+    const key = nrm(raw);
+    const cleaned = sanitizeAnnotationsList(list);
+    if (cleaned.length) {
+      delete store[key];
+      store[key] = cleaned;
+      const keys = Object.keys(store);
+      while (keys.length > 500) { delete store[keys.shift()]; }
+    } else {
+      delete store[key];
+    }
+    persistAnnotationsStore(store);
+    return true;
   });
   handle('cfg:get', () => cfg);
   handle('cfg:set', (win, patch) => {

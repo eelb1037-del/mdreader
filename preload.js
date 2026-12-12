@@ -28,6 +28,10 @@ const SAFE_EVENTS = new Set([
   'menu:nav-forward',
   'menu:speech',
   'menu:reopen-tab',
+  'menu:split-toggle',
+  'split:open',
+  'ann:highlight',
+  'ann:remove',
   'sys:theme-changed',
 ]);
 
@@ -66,6 +70,9 @@ contextBridge.exposeInMainWorld('mdr', {
   showOutlineMenu: (x, y, info) => ipcRenderer.send('ctx:outline', x, y, info),
   showTabMenu: (x, y, info) => ipcRenderer.send('ctx:tab', x, y, info),
   showTabsMenu: (x, y, paths, current) => ipcRenderer.send('ctx:tabs', x, y, paths, current),
+  // 本地高亮摘录（独立存储，不改动原文档）
+  getAnnotations: (p) => ipcRenderer.invoke('ann:get', p),
+  saveAnnotations: (p, list) => ipcRenderer.invoke('ann:save', p, list),
   // 主题与外观
   listThemes: () => ipcRenderer.invoke('app:themeList'),
   setTheme: (mode, userFile) => ipcRenderer.invoke('app:setTheme', mode, userFile),

@@ -281,3 +281,44 @@ test('内置暖纸护眼主题（sepia）可切换并持久化，重启窗口底
   const restarted = await loadMain(t, dir);
   assert.equal(restarted.windows[0].options.backgroundColor, '#F6F1E7');
 });
+
+test('本地高亮摘录持久化到独立 annotations.json，且受窗口目录授权隔离', async (t) => {
+  const { dir, paths: [doc] } = await fixtures(t);
+  const outside = path.join(os.tmpdir(), 'outside-mdreader-test.md');
+  await fs.writeFile(outside, '# Outside');
+  t.after(() => fs.rm(outside, { force: true }));
+
+  const main = await loadMain(t, dir, [doc]);
+  const [win] = main.windows;
+  await main.ready(win);
+
+  const saved = await main.invoke(win, 'ann:save', doc, [
+    { id: 'hl-1', quote: '关键句子', prefix: '前文', suffix: '后文', createdAt: 1000 },
+    { id: '', quote: '无效项' },
+  ]);
+  assert.equal(saved, true);
+  assert.equal(await main.invoke(win, 'ann:save', outside, [{ id: 'hl-x', quote: '越权' }]), false);
+
+  const loaded = Array.from(await main.invoke(win, 'ann:get', doc));
+  assert.equal(loaded.length, 1);
+  assert.equal(loaded[0].quote, '关键句子');
+  assert.deepEqual(Array.from(await main.invoke(win, 'ann:get', outside)), []);
+
+  // 清空后移除条目
+  await main.invoke(win, 'ann:save', doc, []);
+  assert.deepEqual(Array.from(await main.invoke(win, 'ann:get', doc)), []);
+});
+
+test('右键菜单提供分屏打开与高亮摘录入口', async (t) => {
+  const { dir, paths: [doc] } = await fixtures(t);
+  const main = await loadMain(t, dir, [doc]);
+  const [win] = main.windows;
+  await main.ready(win);
+
+  await main.emit(win, 'ctx:tree', 0, 0, { path: doc, isDir: false });
+  assert.ok(main.lastPopup().some((i) => i.label === '在右侧分屏打开'));
+
+  await main.emit(win, 'ctx:content', 0, 0, { file: doc, hasSelection: true, highlightId: 'hl-1' });
+  assert.ok(main.lastPopup().some((i) => i.label === '高亮摘录'));
+  assert.ok(main.lastPopup().some((i) => i.label === '移除此高亮'));
+});
