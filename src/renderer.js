@@ -417,46 +417,79 @@ function getCollapsedSet() {
 // 否则技术文档里代码占比高，大纲字数会虚高到失真。
 const CJK_CHAR_RE = /[\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]/g;
 const LATIN_WORD_RE = /[A-Za-z0-9_'-]+/g;
-const WORD_SKIP_SEL = 'h1, h2, h3, h4, h5, h6, pre, .md-mermaid, .md-markmap, .katex, .md-toc, .md-meta-block';
-function countSectionWords() {
-  const N = outlineItems.length;
+// 不计字数的区域：遇到就整棵子树跳过。原先是对每个文本节点做一次 closest(选择器)，
+// 长文档有几万个文本节点，光这一步就要一两百毫秒
+const WORD_SKIP_TAG = /^H[1-6]$|^PRE$/;
+const WORD_SKIP_CLASS = ['md-mermaid', 'md-markmap', 'katex', 'md-toc', 'md-meta-block'];
+const isWordSkip = (el) => WORD_SKIP_TAG.test(el.tagName)
+  || WORD_SKIP_CLASS.some((c) => el.classList.contains(c));
+const NO_TEXT_STAT = { cjk: 0, words: 0, total: 0, chars: 0 };
+// 整段只有一个文字节点、内容就是 [toc]（不分大小写）——与 processTocPlaceholder 认的是同一个段落
+function isTocPlaceholder(el) {
+  if (el.tagName !== 'P' || el.childNodes.length !== 1 || el.firstChild.nodeType !== 3) return false;
+  const t = el.firstChild.nodeValue;
+  return t.length <= 11 && t.trim().toLowerCase() === '[toc]';
+}
+// 最近一次统计出的全文数字（状态栏用；口径与 countText 一致：中文按字、英文按词、chars 是非空白字符数）
+let docTextStat = NO_TEXT_STAT;
+
+// 一趟遍历同时算出各节字数和全文数字（原先章节字数、状态栏字数各走一遍，还各拼一遍 closest）。
+// 手写遍历而不用 TreeWalker：跳过子树、又能顺路认出标题，TreeWalker 的过滤回调做不到既有副作用又不被重复调用。
+// 各节字数之间、全文数字之间都是可加的，所以按文本节点分别数再相加，和把文字拼起来数的结果一样
+//（拼接时节点之间本来就要补空格，英文单词不会跨节点连在一起）。
+function collectTextStats(items = null) {
+  const N = items ? items.length : 0;
   const seg = new Array(N).fill(0);
-  const indexOf = new Map(outlineItems.map((it, i) => [it.el, i]));
-  const walker = document.createTreeWalker(writeEl, NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT);
-  let n;
+  const indexOf = new Map(items ? items.map((it, i) => [it.el, i]) : []);
   let cur = -1;
-  let total = 0;
-  while ((n = walker.nextNode())) {
-    if (n.nodeType === 1) {
-      const i = indexOf.get(n);
+  let cjk = 0;
+  let words = 0;
+  let chars = 0;
+  let tocWords = 0;
+  const stack = [];
+  for (let node = writeEl.firstChild; node;) {
+    if (node.nodeType === 3) {
+      const t = node.nodeValue;
+      const c = (t.match(CJK_CHAR_RE) || []).length;
+      const w = (t.match(LATIN_WORD_RE) || []).length;
+      cjk += c;
+      words += w;
+      chars += t.replace(/\s/g, '').length;
+      if (cur >= 0) seg[cur] += c + w;
+      node = node.nextSibling;
+    } else if (node.nodeType !== 1) {
+      node = node.nextSibling; // 注释之类
+    } else {
+      const i = indexOf.get(node);
       if (i !== undefined) cur = i;
-      continue;
+      if (isTocPlaceholder(node)) {
+        // 「[TOC]」占位段落：随后会被 processTocPlaceholder 换成目录（目录不计字数）。
+        // 大纲各节字数和面包屑上的「全文约 N 字」一直是在替换之前算的，照旧把它算进去；
+        // 状态栏的全文数字原先是在替换之后算的，所以不计
+        const t = node.firstChild.nodeValue;
+        const c = (t.match(CJK_CHAR_RE) || []).length + (t.match(LATIN_WORD_RE) || []).length;
+        if (cur >= 0) seg[cur] += c;
+        tocWords += c;
+        node = node.nextSibling;
+      } else if (isWordSkip(node)) {
+        node = node.nextSibling;
+      } else if (node.firstChild) {
+        // 进子树之前把右边的兄弟记下来，子树走完回到这里
+        if (node.nextSibling) stack.push(node.nextSibling);
+        node = node.firstChild;
+      } else {
+        node = node.nextSibling;
+      }
     }
-    const p = n.parentElement;
-    if (!p || p.closest(WORD_SKIP_SEL)) continue;
-    const s = n.nodeValue;
-    const c = (s.match(CJK_CHAR_RE) || []).length + (s.match(LATIN_WORD_RE) || []).length;
-    if (cur >= 0) seg[cur] += c;
-    total += c;
+    if (!node && stack.length) node = stack.pop();
   }
   // 节 i 的字数 = 区间 [i, end) 内所有直接内容的字数之和（含全部后代标题的内容）。
   // 用后缀和一次算完：words[i] = suf[i] - suf[end]。
   const suf = new Array(N + 1).fill(0);
   for (let i = N - 1; i >= 0; i--) suf[i] = seg[i] + suf[i + 1];
-  for (let i = 0; i < N; i++) outlineItems[i].words = suf[i] - suf[outlineItems[i].end];
-  outlineTotal = total;
-}
-// 与大纲同一口径的全文正文字数（状态栏用；拼接时补空格，防止跨节点英文单词被粘连）
-function bodyTextForCount() {
-  let t = '';
-  const walker = document.createTreeWalker(writeEl, NodeFilter.SHOW_TEXT);
-  let n;
-  while ((n = walker.nextNode())) {
-    const p = n.parentElement;
-    if (!p || p.closest(WORD_SKIP_SEL)) continue;
-    t += n.nodeValue + ' ';
-  }
-  return t;
+  for (let i = 0; i < N; i++) items[i].words = suf[i] - suf[items[i].end];
+  outlineTotal = cjk + words + tocWords;
+  return { cjk, words, total: cjk + words, chars };
 }
 
 function buildOutline() {
@@ -478,7 +511,7 @@ function buildOutline() {
     stack.push({ level, idx: i });
   }
   for (let i = 0; i < N; i++) outlineItems[i].hasChildren = outlineItems[i].end > i + 1;
-  countSectionWords();
+  docTextStat = collectTextStats(outlineItems);
   renderOutline();
 }
 let outlineTotal = 0;
@@ -909,7 +942,7 @@ async function renderFile(p, anchor = null, searchHit = null) {
   // 状态栏字数会记在条目上，切回这篇文档时直接沿用
   deleteDocCache(p);
   docCache.set(p, { container: null, revision: res.revision, dark: isDark(),
-    content: res.content, outline: outlineItems, outlineTotal });
+    content: res.content, outline: outlineItems, outlineTotal, count: docTextStat });
   evictDocCache();
 
   syncActiveMdUI();
@@ -1983,10 +2016,9 @@ function updateFooter() {
   let c;
   if (sourceMode) c = countText(sourceViewEl.textContent || '');
   else {
-    // 正文正文字数只随整篇重新渲染而变：结果记在文档缓存条目上，切回缓存里的文档时不必再遍历一遍全文
+    // 正文正文字数只在整篇渲染时统计一次（见 collectTextStats），结果跟着缓存条目走
     const entry = currentFile ? docCache.get(currentFile) : null;
-    c = entry?.count || countText(bodyTextForCount());
-    if (entry) entry.count = c;
+    c = entry?.count || docTextStat;
   }
   const minutes = Math.max(1, Math.round(c.total / 400));
   footerWordsEl.textContent = sourceMode ? `${c.chars} 字符` : `${c.total} 字 · ≈${minutes} 分钟`;

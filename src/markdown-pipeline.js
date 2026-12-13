@@ -149,6 +149,20 @@ const CJK_BEFORE = new RegExp(`(?<=[${CJK_SRC}])(?=[A-Za-z0-9])`, 'g');
 const CJK_AFTER = new RegExp(`(?<=[A-Za-z0-9%])(?=[${CJK_SRC}])`, 'g');
 const SPACING_SKIP = 'pre, code, .katex, math, .md-mermaid, .md-markmap, script, style, .md-meta-block, a, sup, .callout-title';
 
+const MATH_OPTIONS = {
+  delimiters: [
+    { left: '$$', right: '$$', display: true },
+    { left: '\\[', right: '\\]', display: true },
+    { left: '\\(', right: '\\)', display: false },
+  ],
+  ignoredTags: ['script', 'noscript', 'style', 'textarea', 'pre', 'code', 'option'],
+  ignoredClasses: ['md-mermaid', 'hljs', 'md-toc', 'katex'],
+  throwOnError: false,
+};
+function hasAutoMath(text) {
+  return text.includes('$$') || text.includes('\\(') || text.includes('\\[');
+}
+
 export function createMarkdownPipeline(host) {
   let slugUsed = new Map();
   let mermaidTheme = null;
@@ -282,19 +296,18 @@ export function createMarkdownPipeline(host) {
     });
   }
 
+  // 显示公式（$$…$$、\[…\]）和 \(…\) 由 auto-render 在渲染后的 DOM 上找。它会把整棵树的文本节点走一遍，
+  // 长文档上这一步要上百毫秒，而公式通常只占其中几个块。公式不会跨顶层块，所以先用 textContent
+  // 把含定界符的顶层块挑出来，只把这些交给它（代码块里的 $$ 仍由它的 ignoredTags / ignoredClasses 跳过）
   function renderMath(root) {
     try {
       if (!renderMathInElement) return;
-      renderMathInElement(root, {
-        delimiters: [
-          { left: '$$', right: '$$', display: true },
-          { left: '\\[', right: '\\]', display: true },
-          { left: '\\(', right: '\\)', display: false },
-        ],
-        ignoredTags: ['script', 'noscript', 'style', 'textarea', 'pre', 'code', 'option'],
-        ignoredClasses: ['md-mermaid', 'hljs', 'md-toc', 'katex'],
-        throwOnError: false,
-      });
+      const blocks = root.children;
+      if (!blocks || !blocks.length) { renderMathInElement(root, MATH_OPTIONS); return; }
+      for (const el of blocks) {
+        if (!hasAutoMath(el.textContent)) continue;
+        renderMathInElement(el, MATH_OPTIONS);
+      }
     } catch (e) {
       console.warn('katex:', e);
     }
