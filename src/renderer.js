@@ -83,18 +83,26 @@ let focusBlocks = [];
 let openTabs = [];
 // 已渲染文档 LRU 缓存：切换标签零重绘（含 Mermaid/KaTeX 产物）
 // content / outline / outlineTotal / count 跟着 DOM 一起缓存：切回来时不必重读文件、重新遍历全文
-const docCache = new Map(); // path -> { container: HTMLDivElement|null, revision, dark, content, outline, outlineTotal, count }
+const docCache = new Map(); // path -> { container: HTMLDivElement|null, revision, dark, content, outline, outlineTotal, count, nodes }
 const DOC_CACHE_MAX = 6;
+// 篇数之外再按 DOM 规模设上限：一篇 5 万行、或公式密集的文档就有 12 万多个元素（渲染进程几百 MB），
+// 只按篇数的话开过 6 篇这种文档会把内存顶到几个 GB。至少保留 1 篇——当前文档再大也不能被淘汰掉
+const DOC_CACHE_NODE_BUDGET = 200_000;
+let docCacheNodes = 0; // 已停放的各篇的元素数合计（停放时数一次，记在条目的 nodes 上）
 
-function parkCurrentDoc() {
+function parkCurrentDoc(keep = null) {
   if (!currentFile) return;
   const entry = docCache.get(currentFile);
   if (!entry) { writeEl.replaceChildren(); return; }
   if (!entry.container) entry.container = document.createElement('div');
   while (writeEl.firstChild) entry.container.appendChild(writeEl.firstChild);
+  // 切回来期间 DOM 可能变过（折叠、换主题重画图表），所以是替换而不是累加：上次的数还计在总数里
+  const nodes = entry.container.querySelectorAll('*').length;
+  docCacheNodes += nodes - (entry.nodes || 0);
+  entry.nodes = nodes;
   docCache.delete(currentFile); // LRU bump
   docCache.set(currentFile, entry);
-  evictDocCache();
+  evictDocCache(keep);
 }
 function disposeDocContainer(container) {
   if (!container) return;
@@ -105,17 +113,23 @@ function disposeDocContainer(container) {
 }
 function deleteDocCache(p) {
   const e = docCache.get(p);
-  if (e?.container) disposeDocContainer(e.container);
+  if (e?.container) { docCacheNodes -= e.nodes || 0; disposeDocContainer(e.container); }
   docCache.delete(p);
 }
 function clearDocCache() {
   for (const e of docCache.values()) if (e?.container) disposeDocContainer(e.container);
   docCache.clear();
+  docCacheNodes = 0;
 }
-function evictDocCache() {
-  while (docCache.size > DOC_CACHE_MAX) {
-    const oldest = docCache.keys().next().value;
-    deleteDocCache(oldest);
+function evictDocCache(keep = null) {
+  // Map 的开头是最久没用的。末尾那篇（刚停放或刚登记的，也就是当前文档）和 keep（这次要切回来的那篇）
+  // 一定保留：淘汰是从最旧的开始，真淘汰到它们跟前说明剩下的全是超大的文档，宁可超出上限也不把
+  // 正在看的那篇丢掉
+  const last = [...docCache.keys()].pop();
+  for (const p of docCache.keys()) {
+    if (docCache.size <= 1 || (docCache.size <= DOC_CACHE_MAX && docCacheNodes <= DOC_CACHE_NODE_BUDGET)) break;
+    if (p === keep || p === last) continue;
+    deleteDocCache(p);
   }
 }
 
@@ -808,7 +822,10 @@ async function renderFile(p, anchor = null, searchHit = null) {
 
   // ---------- 缓存命中：零重绘直接挂回 ----------
   if (cached && cached.container) {
-    parkCurrentDoc();
+    // 先把要切回来的这篇记为「最近用过」，再停放当前文档：停放会触发淘汰，不能把这篇自己淘汰掉
+    docCache.delete(p);
+    docCache.set(p, cached);
+    parkCurrentDoc(p);
     pipeline.resetTableSort();
     userInteracted = false;
     currentFile = p;
@@ -2691,7 +2708,9 @@ window.__mdrDebug = {
   exitPresent,
   toggleBlackout,
   togglePresentOutline,
-  cacheInfo: () => ({ size: docCache.size, keys: [...docCache.keys()].map(fileName) }),
+  cacheInfo: () => ({ size: docCache.size, keys: [...docCache.keys()].map(fileName),
+    // 各缓存文档停放时的元素数；total 是合计（上限见 DOC_CACHE_NODE_BUDGET），正在显示的那篇不在停放容器里、但元素数照计
+    nodes: [...docCache.values()].map((e) => e.nodes || 0), total: docCacheNodes }),
   nav: () => ({ back: navBack.length, fwd: navFwd.length }),
   navGo,
   reopenClosedTab,
