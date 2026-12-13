@@ -15,7 +15,8 @@
     "start": "node scripts/ensure-electron.js && npm run build && electron .",
     "debug": "node scripts/ensure-electron.js && npm run build && electron . --remote-debugging-port=9222",
     "package": "bash scripts/package-manual.sh",
-    "test": "node --test"
+    "test": "node --test",
+    "perf": "node scripts/perf/measure.mjs"
   },
   "dependencies": {
     "highlight.js": "^11.12.0",

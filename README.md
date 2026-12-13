@@ -21,6 +21,7 @@
 npm ci             # 之后启动或打包时会按需自动下载 Electron（网络慢可设 ELECTRON_MIRROR=https://npmmirror.com/mirrors/electron/）
 npm start          # 开发模式运行
 npm test           # 单元测试：纯函数、文件权限隔离、主进程逻辑
+npm run perf       # 性能基准：启动、打开、滚动、搜索、内存（见 scripts/perf/README.md）
 npm run package   # Apple Silicon 打包，生成 .app 和版本化 ZIP
 ```
 
@@ -118,6 +119,7 @@ md-reader/
 ├── samples/sample.md     # 覆盖全部渲染元素的验收样例
 ├── samples/sample.pdf    # 手写的 3 页 PDF（书签、页内/外部链接、可搜索文本），验收用
 ├── scripts/              # 构建/打包/CDP 验收脚本
+├── scripts/perf/         # 性能基准（改动前后对比用，说明见其中的 README.md）
 └── packaging/            # 图标源图与生成脚本（generate-icons.sh）、打包辅助
 ```
 
