@@ -9,6 +9,10 @@ import hljsDockerfile from 'highlight.js/lib/languages/dockerfile';
 import hljsPowershell from 'highlight.js/lib/languages/powershell';
 import hljsNginx from 'highlight.js/lib/languages/nginx';
 import { inlineMathEnd, contentHasMath, localHref, slugBase, uniqueSlug } from './lib/shared.cjs';
+import dedent from 'ts-dedent'; // mermaid.run 处理节点文字时用的就是它（下面照它的口径处理）
+
+// 量尺台里的临时格子也带 .md-mermaid 类（字体、宽度才和原位一致），挑「正文里的图」时要把它们排除
+const isDiagramDiv = (el) => !el.closest('.md-mermaid-stage');
 
 hljs.registerLanguage('dockerfile', hljsDockerfile);
 hljs.registerLanguage('powershell', hljsPowershell);
@@ -313,7 +317,23 @@ export function createMarkdownPipeline(host) {
     }
   }
 
-  async function renderMermaidAll(root) {
+  // Mermaid 画好的图自带一段 <style>。图每挂进文档一张，整篇文档就要重新算一遍样式——
+  // 图多、文档长的时候，光是这一项就是每张几十毫秒的卡顿。所以不在原位一张张画：
+  // 先在正文里搭一个不占位置、看不见的「量尺台」上把一批图画出来（拿到 SVG），
+  // 再把这一批一起挂回原位：整篇样式重算从「每张一次」变成「每批一次」。
+  // 量尺台放在正文里面、每张图的格子宽度取原位置的实际宽度，字体和可用宽度就跟原位画完全一样。
+  const MERMAID_BATCH = 8;
+  let mermaidSeq = 0;
+  let entityDecoder = null;
+  function mermaidSource(el) {
+    // 与 mermaid.run 取节点文字的口径一致：还原 HTML 实体，去掉各行的公共缩进，去掉首尾空白
+    entityDecoder ||= document.createElement('div');
+    entityDecoder.innerHTML = escape(el.innerHTML).replace(/%26/g, '&').replace(/%23/g, '#').replace(/%3B/g, ';');
+    return dedent(unescape(entityDecoder.textContent)).trim().replace(/<br\s*\/?>/gi, '<br/>');
+  }
+
+  // onlyPending：只画还没画过的（切回一篇上次没画完就切走的文档时用），画过的原样保留
+  async function renderMermaidAll(root, { onlyPending = false } = {}) {
     const seq = host.getRenderSeq();
     $$('.md-mermaid-src', root).forEach((pre) => {
       const div = document.createElement('div');
@@ -321,7 +341,8 @@ export function createMarkdownPipeline(host) {
       div.textContent = (pre.querySelector('code') || {}).textContent || '';
       pre.replaceWith(div);
     });
-    const divs = $$('.md-mermaid', root);
+    let divs = $$('.md-mermaid', root).filter(isDiagramDiv);
+    if (onlyPending) divs = divs.filter((d) => !d.hasAttribute('data-processed'));
     if (!divs.length) return;
     const mermaid = await getMermaid();
     if (seq !== host.getRenderSeq() || !divs[0]?.isConnected) return;
@@ -345,12 +366,46 @@ export function createMarkdownPipeline(host) {
       else d.textContent = d.dataset.src;
       d.removeAttribute('data-processed');
     });
+    const sources = divs.map(mermaidSource);
+    // 原位置此刻的宽度（正文刚排版过，读一次即可）。要在挂图之前读：挂了图宽度会跟着变
+    const widths = divs.map((d) => d.getBoundingClientRect().width);
+    const stage = document.createElement('div');
+    stage.className = 'md-mermaid-stage';
+    stage.setAttribute('aria-hidden', 'true');
+    root.appendChild(stage);
     try {
-      await mermaid.run({ nodes: divs, suppressErrors: true });
-    } catch (e) {
-      console.warn('mermaid:', e);
+      for (let i = 0; i < divs.length; i += MERMAID_BATCH) {
+        if (seq !== host.getRenderSeq()) return;
+        const batch = [];
+        for (let j = i; j < Math.min(i + MERMAID_BATCH, divs.length); j++) {
+          // 格子套上与真图相同的类名和宽度：图里的文字量宽、按容器宽度决定布局的图，量到的都和原位一样
+          const cell = document.createElement('div');
+          cell.className = 'md-mermaid';
+          cell.style.width = `${widths[j]}px`;
+          stage.appendChild(cell);
+          try {
+            const { svg, bindFunctions } = await mermaid.render(`mermaid-${mermaidSeq++}`, sources[j], cell);
+            batch.push([divs[j], svg, bindFunctions]);
+          } catch (e) {
+            // 画不出来（多半是语法错误）：mermaid 抛错之前已经把「语法错误」提示图画在格子里了。
+            // 原位画的时候这张图就留在原处，所以这里把格子里的内容原样带回原位，显示效果不变
+            console.warn('mermaid:', e);
+            batch.push([divs[j], cell.innerHTML, null]);
+          }
+          cell.remove();
+        }
+        if (seq !== host.getRenderSeq()) return;
+        for (const [d, svg, bindFunctions] of batch) {
+          if (!d.isConnected) continue;
+          if (svg) d.innerHTML = svg;
+          d.setAttribute('data-processed', 'true');
+          if (bindFunctions) bindFunctions(d);
+        }
+        host.onLayoutShift?.();
+      }
+    } finally {
+      stage.remove();
     }
-    if (seq === host.getRenderSeq()) host.onLayoutShift?.();
   }
 
   function applyImageSizes(root) {
@@ -430,6 +485,7 @@ export function createMarkdownPipeline(host) {
       div.appendChild(svg);
       const mm = Markmap.create(svg, { autoFit: false, duration: 0 }, root);
       div._mm = mm;
+      div.dataset.mmDone = '1'; // 画上了：renderPendingDiagrams 据此只补没画的
       requestAnimationFrame(() => { if (div.isConnected && div._mm === mm) { try { mm.fit(); } catch {} } });
       div.classList.remove('md-markmap-error');
     } catch (e) {
@@ -452,6 +508,14 @@ export function createMarkdownPipeline(host) {
   function rebuildMarkmaps(root) {
     const seq = host.getRenderSeq();
     $$('.md-markmap', root).forEach((div) => createMarkmapIn(div, seq));
+  }
+
+  // 接着画：文档上一次画图没画完就切走了（或切走时还没轮到），切回来时把没画的补上。
+  // Mermaid 看 data-processed，Markmap 看 data-mm-done；画过的都不动
+  function renderPendingDiagrams(root) {
+    const seq = host.getRenderSeq();
+    $$('.md-markmap:not([data-mm-done])', root).forEach((div) => createMarkmapIn(div, seq));
+    return renderMermaidAll(root, { onlyPending: true });
   }
 
   function applyCjkSpacing(root, enabled) {
@@ -554,6 +618,7 @@ export function createMarkdownPipeline(host) {
     unwrapSpecialBlocks,
     renderMath,
     renderMermaidAll,
+    renderPendingDiagrams,
     getMermaidTheme: () => mermaidTheme,
     resetMermaidTheme: () => { mermaidTheme = null; },
     applyImageSizes,

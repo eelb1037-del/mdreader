@@ -321,6 +321,9 @@ sup a, a.footnote-ref { text-decoration: none; }
   margin: 15px 0;
 }
 .md-mermaid svg { max-width: 100%; height: auto; }
+/* Mermaid 量尺台：图先在这里画出来（不占位置、不显示），画好一批再一起挂回原位。
+   见 markdown-pipeline.js 的 renderMermaidAll */
+.md-mermaid-stage { position: absolute; visibility: hidden; left: 0; top: 0; pointer-events: none; }
 
 /* ---------- GFM Callouts 提示块 ---------- */
 #write .callout {

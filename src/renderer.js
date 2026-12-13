@@ -157,6 +157,7 @@ const md = pipeline.md;
 const resetSlugs = () => pipeline.resetSlugs();
 const renderMath = () => pipeline.renderMath(writeEl);
 const renderMermaidAll = () => pipeline.renderMermaidAll(writeEl);
+const renderPendingDiagrams = () => pipeline.renderPendingDiagrams(writeEl);
 const applyImageSizes = () => pipeline.applyImageSizes(writeEl);
 const applyCallouts = () => pipeline.applyCallouts(writeEl);
 const renderMarkmaps = () => pipeline.renderMarkmaps(writeEl);
@@ -884,6 +885,11 @@ async function renderFile(p, anchor = null, searchHit = null) {
     applyScrollTarget();
     if (searchHit) showCrossSearchHit(searchHit);
     else if (!findBarEl.hidden) doSearch(findInput.value);
+    // 上次画图没画完就切走了（或者切走时还没轮到）：把没画的接着画，画过的原样保留
+    if (!writeEl.hidden
+      && writeEl.querySelector('.md-mermaid:not([data-processed]), .md-markmap:not([data-mm-done])')) {
+      renderPendingDiagrams();
+    }
     return;
   }
 
