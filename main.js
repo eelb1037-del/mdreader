@@ -1034,6 +1034,21 @@ function registerIpc() {
     }
   });
 
+  // 切回已缓存的标签时先只取 stat：revision 没变就不必把整个文件再读一遍传给渲染进程
+  handle('fs:revision', async (win, raw) => {
+    if (!absolutePath(raw) || !isMd(raw)) return denied;
+    const p = await resolve(win, raw);
+    if (!p) return denied;
+    try {
+      const st = await fsp.stat(p);
+      if (!st.isFile()) return { ok: false, err: '不是普通文件' };
+      return { ok: true, dir: nrm(path.dirname(raw)), size: st.size,
+        revision: [st.dev, st.ino, st.mtimeMs, st.ctimeMs, st.size].join(':') };
+    } catch (err) {
+      return { ok: false, err: String((err && err.message) || err) };
+    }
+  });
+
   // PDF 不读进渲染进程当文本：只给 stat（revision 用于缓存与变更检测），
   // 文件本身由 mdr://local 整体 fetch 给 pdf.js
   handle('fs:pdfInfo', async (win, raw) => {

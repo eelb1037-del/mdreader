@@ -79,7 +79,8 @@ let rawContent = null;
 let focusBlocks = [];
 let openTabs = [];
 // 已渲染文档 LRU 缓存：切换标签零重绘（含 Mermaid/KaTeX 产物）
-const docCache = new Map(); // path -> { container: HTMLDivElement|null, revision }
+// content / outline / outlineTotal / count 跟着 DOM 一起缓存：切回来时不必重读文件、重新遍历全文
+const docCache = new Map(); // path -> { container: HTMLDivElement|null, revision, dark, content, outline, outlineTotal, count }
 const DOC_CACHE_MAX = 6;
 
 function parkCurrentDoc() {
@@ -754,8 +755,20 @@ async function renderFile(p, anchor = null, searchHit = null) {
   const seq = ++renderSeq;
   requestedFile = p;
   try { if ('speechSynthesis' in window) speechSynthesis.cancel(); } catch {} // 换文档时停止上一篇的朗读
-  const res = await mdr.readFile(p);
-  if (seq !== renderSeq) return;
+  // 缓存里有的先只取 stat：revision 没变就直接挂回来，不必把整个文件再读一遍；
+  // 改过了（或取不到）再走整篇读取
+  let cached = docCache.get(p);
+  let res = null;
+  if (cached && cached.container) {
+    res = await mdr.revision(p);
+    if (seq !== renderSeq) return;
+    if (!res.ok || cached.revision !== res.revision) res = null;
+  }
+  if (!res) {
+    res = await mdr.readFile(p);
+    if (seq !== renderSeq) return;
+    cached = null;
+  }
   requestedFile = null;
   pendingAnchor = anchor;
   if (!res.ok) {
@@ -791,19 +804,23 @@ async function renderFile(p, anchor = null, searchHit = null) {
   };
 
   // ---------- 缓存命中：零重绘直接挂回 ----------
-  const cached = docCache.get(p);
-  if (cached && cached.container && cached.revision === res.revision) {
+  if (cached && cached.container) {
     parkCurrentDoc();
     pipeline.resetTableSort();
     userInteracted = false;
     currentFile = p;
     currentDir = nrmPath(res.dir);
-    rawContent = res.content;
+    rawContent = cached.content;
     resetSlugs();
     clearSearch();
     while (cached.container.firstChild) writeEl.appendChild(cached.container.firstChild);
 
-    buildOutline();
+    // 大纲与各节字数跟着缓存走（标题元素还在缓存里），不必重新遍历全文
+    if (cached.outline) {
+      outlineItems = cached.outline;
+      outlineTotal = cached.outlineTotal;
+      renderOutline();
+    } else buildOutline();
     collectFocusBlocks();
     syncActiveMdUI();
     if (cached.dark !== isDark()) {
@@ -868,6 +885,13 @@ async function renderFile(p, anchor = null, searchHit = null) {
   processTocPlaceholder();
   collectFocusBlocks();
 
+  // 登记缓存条目（container 在切走时由 parkCurrentDoc 填充）。要赶在 updateFooter 之前：
+  // 状态栏字数会记在条目上，切回这篇文档时直接沿用
+  deleteDocCache(p);
+  docCache.set(p, { container: null, revision: res.revision, dark: isDark(),
+    content: res.content, outline: outlineItems, outlineTotal });
+  evictDocCache();
+
   syncActiveMdUI();
   if (!searchHit && !findBarEl.hidden) doSearch(findInput.value);
 
@@ -882,11 +906,6 @@ async function renderFile(p, anchor = null, searchHit = null) {
       img.addEventListener('load', () => { if (seq === renderSeq) applyScrollTarget(); }, { once: true });
     }
   });
-
-  // 登记缓存条目（container 在切走时由 parkCurrentDoc 填充）
-  deleteDocCache(p);
-  docCache.set(p, { container: null, revision: res.revision, dark: isDark() });
-  evictDocCache();
 }
 
 // ---------- PDF（pdf.js 组件版查看器；只取 stat，文件由 mdr://local 整体 fetch） ----------
@@ -1940,8 +1959,14 @@ function updateFooter() {
   }
   footerEl.hidden = false;
   wakeFooter();
-  const text = sourceMode ? (sourceViewEl.textContent || '') : bodyTextForCount();
-  const c = countText(text);
+  let c;
+  if (sourceMode) c = countText(sourceViewEl.textContent || '');
+  else {
+    // 正文正文字数只随整篇重新渲染而变：结果记在文档缓存条目上，切回缓存里的文档时不必再遍历一遍全文
+    const entry = currentFile ? docCache.get(currentFile) : null;
+    c = entry?.count || countText(bodyTextForCount());
+    if (entry) entry.count = c;
+  }
   const minutes = Math.max(1, Math.round(c.total / 400));
   footerWordsEl.textContent = sourceMode ? `${c.chars} 字符` : `${c.total} 字 · ≈${minutes} 分钟`;
   footerWordsEl.title = sourceMode

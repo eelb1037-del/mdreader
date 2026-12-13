@@ -251,6 +251,26 @@ test('mdr://local 正确处理后缀 Range 请求（bytes=-N）并拒绝 bytes=-
   assert.equal(bad.status, 416);
 });
 
+test('fs:revision 只取 stat：与 readFile 的 revision 一致，不带正文，非 md 文档拒绝', async (t) => {
+  const { dir, paths: [a] } = await fixtures(t);
+  const main = await loadMain(t, dir, [a]);
+  const [win] = main.windows;
+  await main.ready(win);
+
+  const full = await main.invoke(win, 'fs:readFile', a);
+  const rev = await main.invoke(win, 'fs:revision', a);
+  assert.equal(rev.ok, true);
+  assert.equal(rev.revision, full.revision);
+  assert.equal(rev.dir, full.dir);
+  assert.equal(rev.size, full.size);
+  assert.equal('content' in rev, false);
+
+  const txt = path.join(dir, 'x.txt');
+  await fs.writeFile(txt, 'not markdown');
+  assert.equal((await main.invoke(win, 'fs:revision', txt)).ok, false);
+  assert.equal((await main.invoke(win, 'fs:revision', path.join(dir, 'missing.md'))).ok, false);
+});
+
 test('正文图片右键菜单对 PNG 提供「预览」打开，对 SVG 禁止系统打开', async (t) => {
   const { dir, paths: [doc] } = await fixtures(t);
   const png = path.join(dir, 'pic.png');

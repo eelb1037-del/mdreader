@@ -45,6 +45,8 @@ window.addEventListener('drop', (event) => {
 contextBridge.exposeInMainWorld('mdr', {
   // 文件系统
   readFile: (p) => ipcRenderer.invoke('fs:readFile', p),
+  // 只取 stat（revision/size）：切回已缓存的文档时先比对 revision
+  revision: (p) => ipcRenderer.invoke('fs:revision', p),
   listDir: (p) => ipcRenderer.invoke('fs:listDir', p),
   listAllMd: (root, opts) => ipcRenderer.invoke('fs:listAllMd', root, opts),
   // PDF：只取 stat（revision/size），文件本身由 mdr://local 整体 fetch 给 pdf.js
