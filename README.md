@@ -125,7 +125,7 @@ md-reader/
 
 ## 技术说明
 
-- Electron 45 + 原生 JS，无前端框架；markdown-it + highlight.js + mermaid + katex 全部本地打包，运行时不依赖网络。渲染层按 ESM 分包：主包约 0.7MB，mermaid/katex/markmap 在首次用到时才加载——冷启动到正文显示实测约 0.5 秒（含公式的复杂文档约 0.6 秒）。
+- Electron 45 + 原生 JS，无前端框架；markdown-it + highlight.js + mermaid + katex 全部本地打包，运行时不依赖网络。渲染层按 ESM 分包：主包约 0.5MB，mermaid/katex/markmap 在首次用到时才加载——打包版冷启动到正文显示实测约 0.4 秒（Apple Silicon；带公式和图表的样例文档也在此列）。
 - 页面通过自定义协议 `mdr://app/` 加载（非 file://），保证字体等资源同源可用；本地图片和媒体仅能读取当前窗口已打开的文档目录。图像在项目其他目录时，可先打开共同的上级文件夹。
 - md 内嵌 HTML 经消毒（移除 script/iframe/on* 属性）后渲染。
 - PDF 用 [pdf.js](https://mozilla.github.io/pdf.js/) 的查看器组件（`PDFViewer` / `PDFFindController` / `PDFLinkService`）在应用内渲染：worker、CMap、标准字体、wasm 解码器随包分发（`src/dist/`，构建时复制），运行时同样不联网；注释层只渲染外观与链接，不启用表单交互 / 批注，PDF 内嵌 JavaScript 不会执行；文件本身经 `mdr://local` 整体 fetch（仅放行 `application/pdf`），已解析文档最多缓存 2 份。CSP 为 wasm 解码器加了 `'wasm-unsafe-eval'`，脚本仍只允许同源。
