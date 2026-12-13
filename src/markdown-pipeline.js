@@ -8,7 +8,7 @@ import hljs from 'highlight.js/lib/common';
 import hljsDockerfile from 'highlight.js/lib/languages/dockerfile';
 import hljsPowershell from 'highlight.js/lib/languages/powershell';
 import hljsNginx from 'highlight.js/lib/languages/nginx';
-import { inlineMathEnd, localHref, slugBase, uniqueSlug } from './lib/shared.cjs';
+import { inlineMathEnd, contentHasMath, localHref, slugBase, uniqueSlug } from './lib/shared.cjs';
 
 hljs.registerLanguage('dockerfile', hljsDockerfile);
 hljs.registerLanguage('powershell', hljsPowershell);
@@ -17,14 +17,43 @@ hljs.registerLanguage('nginx', hljsNginx);
 const $$ = (sel, root = document) => Array.from(root.querySelectorAll(sel));
 
 // ---------- 重型依赖按需加载（启动只解析真正立刻要用的代码） ----------
+// 样式表同理：KaTeX / pdf.js 的样式只在第一次用到时插入 <link>，启动时不必解析。
+// beforeHref：插在哪张样式表之前——层叠顺序必须和它们写在 index.html 里时一致，
+// 否则排在后面的覆盖样式（如 css/pdf.css 对 pdf_viewer.css 的修正）会被反过来压掉
+const stylePromises = new Map();
+export function loadStyle(href, beforeHref = null) {
+  let p = stylePromises.get(href);
+  if (!p) {
+    p = new Promise((resolve, reject) => {
+      const link = document.createElement('link');
+      link.rel = 'stylesheet';
+      link.href = href;
+      link.onload = () => resolve();
+      link.onerror = () => { stylePromises.delete(href); link.remove(); reject(new Error(`样式表加载失败：${href}`)); };
+      const anchor = beforeHref && document.head.querySelector(`link[rel="stylesheet"][href$="${beforeHref}"]`);
+      if (anchor) anchor.before(link); else document.head.appendChild(link);
+    });
+    stylePromises.set(href, p);
+  }
+  return p;
+}
+
 let katex = null;
 let renderMathInElement = null;
 let katexPromise = null;
 function getKatex() {
   katexPromise ||= (async () => {
-    katex = (await import('katex')).default;
-    renderMathInElement = (await import('katex/contrib/auto-render')).default;
-    await import('katex/dist/contrib/mhchem.mjs'); // \ce 化学公式支持（副作用注册）
+    // 样式、公式库、auto-render、化学扩展四个请求同时发出（原先一个等完才发下一个）；
+    // 模块之间的先后由 ES 模块的依赖关系保证。样式必须赶在公式上屏之前，所以一起等：
+    // 否则公式先以无样式状态上屏，随后跳一下
+    const [, katexModule, autoRender] = await Promise.all([
+      loadStyle('./dist/katex.min.css', 'css/base.css'),
+      import('katex'),
+      import('katex/contrib/auto-render'),
+      import('katex/dist/contrib/mhchem.mjs'), // \ce 化学公式支持（副作用注册）
+    ]);
+    katex = katexModule.default;
+    renderMathInElement = autoRender.default;
   })().catch((err) => { katexPromise = null; throw err; });
   return katexPromise;
 }
@@ -181,8 +210,10 @@ export function createMarkdownPipeline(host) {
     return true;
   }
   md.inline.ruler.before('escape', 'math_inline', mathInlineRule);
-  md.renderer.rules.math_inline = (tokens, idx) =>
-    katex.renderToString(tokens[idx].content, { throwOnError: false });
+  // ensureKatex 按同一口径判断过，走到这里时 KaTeX 一定已经加载；真没加载也不能抛错把整篇渲染带崩
+  md.renderer.rules.math_inline = (tokens, idx) => (katex
+    ? katex.renderToString(tokens[idx].content, { throwOnError: false })
+    : `$${md.utils.escapeHtml(tokens[idx].content)}$`);
 
   // ==高亮== → <mark>
   md.inline.ruler.after('emphasis', 'md_mark', (state, silent) => {
@@ -232,9 +263,9 @@ export function createMarkdownPipeline(host) {
   };
 
   async function ensureKatex(content) {
-    if (content && (content.includes('$') || content.includes('\\(') || content.includes('\\['))) {
-      await getKatex();
-    }
+    // 正文里真有公式才加载。以前是见 $ 就加载：带 $ 的代码（shell 变量、模板字符串）、
+    // 金额都会让首次打开白等一趟 KaTeX 的脚本和样式
+    if (contentHasMath(content)) await getKatex();
   }
 
   function unwrapSpecialBlocks(root) {

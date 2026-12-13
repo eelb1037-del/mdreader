@@ -109,6 +109,40 @@ function inlineMathEnd(src, start, max) {
   return -1;
 }
 
+// 正文里有没有公式（决定要不要加载 KaTeX）。只会多判、不会漏判：
+// 多判不过是白加载一次，漏判会让公式渲染不出来。
+// - 围栏代码里的 $ 是代码（shell 变量、模板字符串），跳过；围栏的判断口径与 preprocessMath 一致
+// - 行内 $a$ 的开闭必须在同一段落里，而段落不跨空行，所以按空行分块扫描：块是段落的超集
+// - 独占一行的 $$ 块、单行的 $$...$$、\( \) 由 auto-render 在渲染后的 DOM 上处理，直接找定界符
+function contentHasMath(content) {
+  const lines = String(content || '').split('\n');
+  const FENCE_RE = /^\s*(`{3,}|~{3,})/;
+  let inFence = false;
+  let buf = null;
+  const flush = () => {
+    if (buf === null) return false;
+    const s = buf;
+    buf = null;
+    if (s.includes('$$') || s.includes('\\(') || s.includes('\\[')) return true;
+    for (let i = 0; i < s.length; i++) {
+      if (s.charCodeAt(i) !== 0x24 || s.charCodeAt(i + 1) === 0x24) continue; // 只看单个 $
+      const prev = i > 0 ? s[i - 1] : '';
+      const next = s[i + 1];
+      if (!next || /\s/.test(next) || /[A-Za-z0-9_]/.test(prev)) continue;
+      if (inlineMathEnd(s, i, s.length) !== -1) return true;
+    }
+    return false;
+  };
+  for (const line of lines) {
+    const fence = FENCE_RE.test(line);
+    if (inFence) { if (fence) inFence = false; continue; }
+    if (fence) { if (flush()) return true; inFence = true; continue; }
+    if (!line.trim()) { if (flush()) return true; continue; }
+    if (buf === null) { if (/[$\\]/.test(line)) buf = line; } else buf += '\n' + line;
+  }
+  return flush();
+}
+
 // ---------- YAML front matter ----------
 function extractFrontMatter(src) {
   src = String(src || '');
@@ -245,6 +279,7 @@ module.exports = {
   parsePdfAnchor,
   preprocessMath,
   inlineMathEnd,
+  contentHasMath,
   extractFrontMatter,
   countText,
   decodePart,

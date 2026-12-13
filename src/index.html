@@ -7,8 +7,10 @@
   <meta http-equiv="Content-Security-Policy"
         content="default-src 'self'; img-src 'self' mdr: data:; media-src 'self' mdr: data:; style-src 'self' mdr: 'unsafe-inline'; script-src 'self' 'wasm-unsafe-eval'; frame-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'; font-src 'self' mdr: data:; connect-src 'self' mdr:;">
   <title>MDReader</title>
-  <link rel="stylesheet" href="./dist/katex.min.css">
-  <link rel="stylesheet" href="./dist/pdf_viewer.css">
+  <!-- dist/katex.min.css 与 dist/pdf_viewer.css（约 190 KB）不在启动时加载：公式 / PDF 第一次用到时由渲染层
+       按需插入 <link>（见 markdown-pipeline.js 的 loadStyle）。它们原本分别排在 base.css 之前和 pdf.css 之前，
+       按需插入时也插回这两个位置——层叠顺序变了，后面的覆盖样式就不生效了。
+       css/pdf.css 里混有 #content-col 等通用规则，仍然随页面加载 -->
   <link rel="stylesheet" href="./css/base.css">
   <link rel="stylesheet" href="./css/github.css">
   <link rel="stylesheet" href="./css/sepia.css">

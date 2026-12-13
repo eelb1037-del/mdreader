@@ -11,7 +11,7 @@
   },
   "license": "MIT",
   "scripts": {
-    "build": "node scripts/copy-assets.js && esbuild src/renderer.js --bundle --format=esm --splitting --outdir=src/dist --entry-names=bundle --chunk-names=chunk-[hash] --charset=utf8 --log-level=warning",
+    "build": "node scripts/copy-assets.js && esbuild src/renderer.js --bundle --format=esm --splitting --outdir=src/dist --entry-names=bundle --chunk-names=chunk-[hash] --charset=utf8 --minify-whitespace --minify-syntax --log-level=warning",
     "start": "node scripts/ensure-electron.js && npm run build && electron .",
     "debug": "node scripts/ensure-electron.js && npm run build && electron . --remote-debugging-port=9222",
     "package": "bash scripts/package-manual.sh",

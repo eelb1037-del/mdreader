@@ -271,8 +271,15 @@ function addRecent(p) {
   if (cfg.recent[0] === p) return; // 已是最近项首位，菜单无需重建
   cfg.recent = [p, ...cfg.recent.filter((x) => x !== p)].slice(0, 15);
   saveCfg();
-  buildMenu();
-  updateDockMenu();
+  scheduleMenuRebuild();
+}
+// 菜单和程序坞菜单的重建挪到下一拍：打开文件时（尤其是带着启动文件冷启动）渲染层正等着打开事件，
+// 而建菜单要读主题目录、建整棵菜单树，同步做会把它往后推几毫秒。连续打开多个文件也只重建一次
+let menuTimer = null;
+function scheduleMenuRebuild() {
+  if (menuTimer) return;
+  menuTimer = setTimeout(() => { menuTimer = null; buildMenu(); updateDockMenu(); }, 30);
+  menuTimer.unref?.();
 }
 
 // ---------- 对话框（parent = 触发窗口） ----------
@@ -318,15 +325,23 @@ async function serveFile(p, ses, { media = false, req = null } = {}) {
   if (!type || (media && !mediaType(type) && type !== 'application/pdf')) {
     return new Response('unsupported type', { status: 415 });
   }
+  const headers = new Headers({
+    'content-type': type,
+    'access-control-allow-origin': 'mdr://app',
+    'x-content-type-options': 'nosniff',
+  });
+  if (media && mediaType(type)) headers.set('content-security-policy', "default-src 'none'; style-src 'unsafe-inline'; sandbox");
   try {
+    // 应用自带资源（页面、样式、脚本、字体）和主题文件都不大：同步读进内存一次返回。
+    // 不这么做得走 stat + ses.fetch(file://)，每个资源要在主进程和网络线程之间往返几次，
+    // 启动时十来个资源排下来是几十毫秒。用户目录下的媒体 / PDF 可能很大、还有 Range 请求，仍走流式
+    if (!media) {
+      const body = fs.readFileSync(p);
+      headers.set('content-length', String(body.length));
+      return new Response(body, { headers });
+    }
     const st = await fsp.stat(p);
     if (!st.isFile()) return new Response('not found', { status: 404 });
-    const headers = new Headers({
-      'content-type': type,
-      'access-control-allow-origin': 'mdr://app',
-      'x-content-type-options': 'nosniff',
-    });
-    if (media && mediaType(type)) headers.set('content-security-policy', "default-src 'none'; style-src 'unsafe-inline'; sandbox");
     // 媒体的 Range 请求手动切片：file:// 透传不转发 Range，不处理的话视频进度条拖动失效
     const range = media && req ? req.headers.get('range') : null;
     const m = range ? /bytes=(\d*)-(\d*)/.exec(range) : null;
@@ -700,6 +715,18 @@ function saveSessions(windows) {
   delete cfg.lastSession;
   cfg.bounds = cfg.lastSessions.at(-1)?.bounds || cfg.bounds;
   saveCfg();
+}
+
+// 运行时程序坞图标（霓虹版 PNG；app.dock.setIcon 不支持 icns）
+function setDockIcon() {
+  if (process.platform !== 'darwin' || !app.dock) return;
+  const dockIcon = fs.existsSync(path.join(process.resourcesPath, 'MDReader-dock.png'))
+    ? path.join(process.resourcesPath, 'MDReader-dock.png')
+    : path.join(__dirname, 'packaging', 'MDReader-dock.png');
+  if (!fs.existsSync(dockIcon)) return;
+  Promise.resolve(app.dock.setIcon(dockIcon))
+    .then(() => console.log('[dock] icon set:', dockIcon))
+    .catch((e) => console.error('[dock] icon failed:', e));
 }
 
 function restoreWindows(startupPaths = []) {
@@ -1382,7 +1409,9 @@ function registerIpc() {
     persistAnnotationsStore(store);
     return true;
   });
-  handle('cfg:get', () => cfg);
+  // 顺带告诉渲染层系统当前是不是深色：启动时它拿到配置就能定主题，不必再等一次往返
+  //（那一刻主进程多半正忙着把窗口显示出来，一次往返要好几毫秒）
+  handle('cfg:get', () => Object.assign({}, cfg, { _systemDark: nativeTheme.shouldUseDarkColors }));
   handle('cfg:set', (win, patch) => {
     if (!patch || typeof patch !== 'object') return false;
     for (const k of ['sidebar', 'sidebarWidth', 'treeSort', 'expandedDirs', 'showNumbering', 'cjkSpacing']) {
@@ -1526,16 +1555,6 @@ if (!gotLock) {
 
   app.whenReady().then(() => {
     loadCfg();
-    if (process.platform === 'darwin' && app.dock) {
-      const dockIcon = fs.existsSync(path.join(process.resourcesPath, 'MDReader-dock.png'))
-        ? path.join(process.resourcesPath, 'MDReader-dock.png')
-        : path.join(__dirname, 'packaging', 'MDReader-dock.png');
-      if (fs.existsSync(dockIcon)) {
-        Promise.resolve(app.dock.setIcon(dockIcon))
-          .then(() => console.log('[dock] icon set:', dockIcon))
-          .catch((e) => console.error('[dock] icon failed:', e));
-      }
-    }
     registerIpc();
     buildMenu();
     // 跟随系统时，系统切换深浅色后窗口底色同步（第三方主题由渲染进程另行通知），并通知各窗口换主题
@@ -1548,6 +1567,9 @@ if (!gotLock) {
     const argPath = findMdArg(process.argv);
     const pending = pendingOpen.splice(0);
     restoreWindows([...new Set(argPath ? [argPath, ...pending] : pending)]);
+    // 程序坞图标放到启动之后：setIcon 要在主线程上解码那张 PNG（1.5 MB），实测占 60 ms，
+    // 排在建窗口之前就是正文晚 60 ms 出来。包里的 icns 图标这期间先顶着
+    setTimeout(setDockIcon, 1500).unref(); // unref：单测里没有事件循环可等，不让它拖住进程退出
   });
 
   app.on('activate', () => {

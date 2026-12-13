@@ -4,7 +4,7 @@ import {
   nrmPath, preprocessMath, extractFrontMatter, countText,
   localHref, decodePart, buildNeedleRegex, fileKind, parsePdfAnchor,
 } from './lib/shared.cjs';
-import { createMarkdownPipeline, sanitizeHtml } from './markdown-pipeline.js';
+import { createMarkdownPipeline, loadStyle, sanitizeHtml } from './markdown-pipeline.js';
 import { createLightbox, decodeLocalPath } from './lightbox.js';
 import { createPresentMode } from './present-mode.js';
 import { createSplitView } from './split-view.js';
@@ -52,6 +52,9 @@ async function getPdfView() {
   pdfView ||= await import('./pdf-view.js');
   return pdfView;
 }
+// pdf.js 查看器的基础样式（约 165 KB）按需加载：第一次打开 PDF 时才取。
+// 要插在 css/pdf.css 之前——那张表是对它的修正，必须排在后面才生效
+const loadPdfStyles = () => loadStyle('./dist/pdf_viewer.css', 'css/pdf.css');
 // 当前的滚动容器：md 在 #content-wrap，pdf 在 #pdf-scroll（两者都是 flex:1 + overflow:auto）
 const activeScroller = () => (activeKind === 'pdf' ? pdfScrollEl : contentWrap);
 
@@ -932,7 +935,8 @@ async function renderPdf(p, anchor = null) {
   const seq = ++renderSeq;
   requestedFile = p;
   try { if ('speechSynthesis' in window) speechSynthesis.cancel(); } catch {}
-  const res = await mdr.pdfInfo(p);
+  // 查看器样式和取 stat 并行加载，都在显示 PDF 区域之前完成（避免样式未就位时闪一帧）
+  const [res] = await Promise.all([mdr.pdfInfo(p), loadPdfStyles()]);
   if (seq !== renderSeq) return;
   requestedFile = null;
   if (!res.ok) {
@@ -2609,7 +2613,8 @@ async function init() {
   cfg = await mdr.getCfg();
   if (cfg && cfg._corrupt) showToast('配置文件已损坏，本次使用默认设置启动（原文件保留为 config.json.corrupt-*）');
   themeMode = ['light', 'sepia', 'dark'].includes(cfg.theme) ? cfg.theme : 'auto';
-  sysDark = mdr.systemDark ? await mdr.systemDark() : window.matchMedia('(prefers-color-scheme: dark)').matches;
+  sysDark = typeof cfg._systemDark === 'boolean' ? cfg._systemDark // 主进程随配置一起带回来的
+    : mdr.systemDark ? await mdr.systemDark() : window.matchMedia('(prefers-color-scheme: dark)').matches;
   applyTheme();
   sidebarEl.classList.toggle('collapsed', cfg.sidebar === false);
   if (cfg.sidebarWidth) sidebarEl.style.width = `${cfg.sidebarWidth}px`;
@@ -2632,12 +2637,15 @@ let imageCapture = null;
 function enterImageCapture() {
   if (imageCapture || !currentFile || writeEl.hidden) return false;
   imageCapture = { file: currentFile, top: contentWrap.scrollTop };
+  // html 上也打标记：根节点的 height/overflow 靠 html.capture-mode 放开（见 base.css 捕获模式一节）
+  document.documentElement.classList.add('capture-mode');
   document.body.classList.add('capture-mode');
   contentWrap.scrollTop = 0;
   return true;
 }
 function exitImageCapture() {
   if (!imageCapture) return;
+  document.documentElement.classList.remove('capture-mode');
   document.body.classList.remove('capture-mode');
   if (currentFile === imageCapture.file) contentWrap.scrollTop = imageCapture.top;
   imageCapture = null;

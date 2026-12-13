@@ -251,6 +251,28 @@ test('mdr://local 正确处理后缀 Range 请求（bytes=-N）并拒绝 bytes=-
   assert.equal(bad.status, 416);
 });
 
+test('mdr://app 自带资源整体读出返回；越界 403，不存在与目录 404', async (t) => {
+  const { dir, paths: [doc] } = await fixtures(t);
+  const main = await loadMain(t, dir, [doc]);
+  await main.ready(main.windows[0]);
+
+  const page = await main.mdrRequest('mdr://app/index.html');
+  assert.equal(page.status, 200);
+  assert.equal(page.headers.get('content-type'), 'text/html');
+  assert.match(await page.text(), /<!DOCTYPE html>/i);
+
+  const css = await main.mdrRequest('mdr://app/css/base.css');
+  assert.equal(css.status, 200);
+  assert.equal(css.headers.get('content-type'), 'text/css');
+  assert.equal(css.headers.get('x-content-type-options'), 'nosniff');
+  assert.equal(Number(css.headers.get('content-length')), Buffer.byteLength(await fs.readFile(path.resolve(mainPath, '../src/css/base.css'))));
+
+  // 路径分隔符编码进段内时浏览器不会归一化掉，要靠 within 在解码后拦
+  assert.equal((await main.mdrRequest('mdr://app/x/..%2f..%2fpackage.json')).status, 403);
+  assert.equal((await main.mdrRequest('mdr://app/css/nope.css')).status, 404);
+  assert.equal((await main.mdrRequest('mdr://app/css')).status, 415); // 没有可识别的扩展名
+});
+
 test('fs:revision 只取 stat：与 readFile 的 revision 一致，不带正文，非 md 文档拒绝', async (t) => {
   const { dir, paths: [a] } = await fixtures(t);
   const main = await loadMain(t, dir, [a]);

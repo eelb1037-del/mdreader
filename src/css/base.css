@@ -1144,8 +1144,9 @@ body.capture-mode #app-body,
 body.capture-mode #content-col,
 body.capture-mode #content-wrap { display: block; height: auto; overflow: visible; }
 /* 根节点也必须放开：html/body 的 height:100% + overflow:hidden 会把正文裁在可视区高度以内，
-   整页截图时可视区以外的部分就是一片空白 */
-html:has(body.capture-mode),
+   整页截图时可视区以外的部分就是一片空白（类名由 enterImageCapture 同时加在 html 上；
+   不用 html:has(body.capture-mode)，那条规则会让每次样式重算都多一轮祖先校验） */
+html.capture-mode,
 body.capture-mode { height: auto !important; overflow: visible !important; }
 body.capture-mode #content-wrap ::-webkit-scrollbar { display: none; }
 

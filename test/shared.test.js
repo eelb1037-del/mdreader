@@ -2,7 +2,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const {
-  preprocessMath, inlineMathEnd, extractFrontMatter, countText,
+  preprocessMath, inlineMathEnd, contentHasMath, extractFrontMatter, countText,
   localHref, decodePart, externalLink, mediaType, localAttachment,
   buildNeedleRegex, createLinkTargetResolver, slugBase, uniqueSlug,
   fileKind, parsePdfAnchor,
@@ -54,6 +54,31 @@ test('inlineMathEnd：真正的行内公式正常匹配', () => {
   const start = s.indexOf('$');
   const end = inlineMathEnd(s, start, s.length);
   assert.equal(end, s.indexOf('$', start + 1));
+});
+
+test('contentHasMath：只有真有公式才需要加载 KaTeX（围栏代码、金额、单个 $ 不算）', () => {
+  assert.equal(contentHasMath(''), false);
+  assert.equal(contentHasMath(null), false);
+  assert.equal(contentHasMath('# 标题\n\n正文，没有公式。'), false);
+  assert.equal(contentHasMath('这项服务每月 $5 起，另收 $10。'), false); // 金额：结束候选前是空白
+  assert.equal(contentHasMath('变量 $HOME 和 ${x}'), false); // 只有开头的 $，没有闭合
+  assert.equal(contentHasMath('```bash\nexport P="$HOME/bin:$PATH"\necho "$1"\n```'), false);
+  assert.equal(contentHasMath('```js\nconst s = `${a}-${b}`;\nconst re = /$$/;\n```'), false);
+  assert.equal(contentHasMath('```mermaid\nA --$x$--> B\n```'), false);
+  assert.equal(contentHasMath('~~~\n\\(a+b\\)\n~~~'), false);
+  assert.equal(contentHasMath('```\n$$ 代码里的 $$\n```\n\n价格 $5'), false);
+});
+
+test('contentHasMath：各种写法的公式都能识别（漏判会让公式渲染不出来）', () => {
+  assert.equal(contentHasMath('质能方程 $E=mc^2$。'), true);
+  assert.equal(contentHasMath('偏导 $\\frac{\\partial u}{\\partial t}$ 后面还有 $x_i$'), true);
+  assert.equal(contentHasMath('块级：\n\n$$\n\\int_0^1 x\\,dx\n$$\n\n后面'), true);
+  assert.equal(contentHasMath('单行 $$x^2 + y^2 = z^2$$ 公式'), true);
+  assert.equal(contentHasMath('行内 \\(a+b\\) 与 display \\[c = d\\]'), true);
+  assert.equal(contentHasMath('```\n代码\n```\n\n代码之后有 $a_i + b_i$'), true);
+  assert.equal(contentHasMath('第一行 $x\n第二行 y$ 结束'), true); // 同一段落跨行
+  assert.equal(contentHasMath('| 公式 |\n| --- |\n| $a^2$ |'), true); // 表格里
+  assert.equal(contentHasMath('```bash\necho $HOME\n```\n\n$$x$$'), true); // 围栏结束后的公式
 });
 
 test('extractFrontMatter：拆出 meta 与 body，无 front matter 时原样返回', () => {
