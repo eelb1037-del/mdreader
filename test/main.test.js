@@ -8,6 +8,8 @@ const { test } = require('node:test');
 const vm = require('node:vm');
 
 const mainPath = path.resolve(__dirname, '../main.js');
+// 本文件建过的临时目录。进程退出前核对一次：一个都不该留下（见文件末尾）
+const tempDirs = new Set();
 
 async function loadMain(t, dir, argv = [], platform = process.platform) {
   const profile = path.join(dir, 'profile');
@@ -77,13 +79,24 @@ async function loadMain(t, dir, argv = [], platform = process.platform) {
     shell: { showItemInFolder() {} },
   };
   const mainRequire = createRequire(mainPath);
+  // 主进程排下的定时器（比如「最近文件」变了之后 30 毫秒重建菜单）。收尾时一律取消：
+  // 不取消的话，它们会在用例的临时目录清理完之后才触发，把目录重新建出来
+  const timers = new Set();
+  const trackTimer = (fn, ms, ...args) => {
+    const id = setTimeout(() => { timers.delete(id); fn(...args); }, ms);
+    timers.add(id);
+    return id;
+  };
+  const untrackTimer = (id) => { timers.delete(id); clearTimeout(id); };
   vm.runInNewContext(await fs.readFile(mainPath, 'utf8'), {
     __dirname: path.dirname(mainPath), require: (name) => name === 'electron' ? electron : mainRequire(name),
-    process: { argv, env: {}, platform }, console, Buffer, setTimeout, clearTimeout,
+    process: { argv, env: {}, platform }, console, Buffer, setTimeout: trackTimer, clearTimeout: untrackTimer,
     URL, Headers, Response,
   }, { filename: mainPath });
   await new Promise((r) => setImmediate(r));
   t.after(() => {
+    for (const id of timers) clearTimeout(id);
+    timers.clear();
     for (const win of windows) {
       if (!win.isDestroyed()) {
         win.destroyed = true;
@@ -107,6 +120,7 @@ async function loadMain(t, dir, argv = [], platform = process.platform) {
 
 async function fixtures(t) {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'mdreader-main-'));
+  tempDirs.add(dir);
   t.after(() => fs.rm(dir, { recursive: true, force: true }));
   const paths = ['a.md', 'b.md', 'startup.md'].map((name) => path.join(dir, name));
   await Promise.all(paths.map((file) => fs.writeFile(file, '# Document')));
@@ -436,4 +450,17 @@ test('反链索引与跨文件搜索增量缓存命中且文件修改后自动�
   assert.equal(s2.results.length, 1);
   const s3 = await main.invoke(win, 'fs:searchFolder', dir, 'alpha');
   assert.equal(s3.results.length, 0);
+});
+
+// 进程退出前核对：本文件建过的临时目录一个都没留下。用例都跑完之后才触发的东西（迟到的定时器、
+// 没关掉的文件监听）在这里才暴露得出来——以前「最近文件」变化后延迟重建菜单的定时器就会把已经
+// 清理掉的目录重新建出来，每跑一次留下三四个空目录
+process.on('exit', () => {
+  const fsSync = require('node:fs');
+  const left = [...tempDirs].filter((dir) => fsSync.existsSync(dir));
+  for (const dir of left) fsSync.rmSync(dir, { recursive: true, force: true }); // 判了失败也不留给系统
+  if (left.length) {
+    console.error(`留下 ${left.length} 个临时目录：${left.map((dir) => path.basename(dir)).join(', ')}`);
+    process.exitCode = 1;
+  }
 });
