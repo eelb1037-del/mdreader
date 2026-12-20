@@ -20,7 +20,7 @@
 ```bash
 npm ci             # 之后启动或打包时会按需自动下载 Electron（网络慢可设 ELECTRON_MIRROR=https://npmmirror.com/mirrors/electron/）
 npm start          # 开发模式运行
-npm test           # 单元测试：纯函数、文件权限隔离、主进程逻辑
+npm test           # 测试：纯函数、文件权限隔离、主进程逻辑，以及渲染层里用到 DOM 的逻辑（在不显示的窗口里跑）
 npm run perf       # 性能基准：启动、打开、滚动、搜索、内存（见 scripts/perf/README.md）
 npm run package   # Apple Silicon 打包，生成 .app 和版本化 ZIP
 ```
