@@ -292,6 +292,9 @@ const present = createPresentMode({
   contentWrap,
   getOutlineItems: () => outlineItems,
   showToast,
+  // 正文没在显示时进不了演示模式：说明是哪种情况
+  whyUnavailable: () => (activeKind === 'pdf' ? 'PDF 暂不支持演示模式'
+    : sourceMode ? '请先退出源码模式（⌘/）再进入演示' : '当前没有可演示的正文'),
 });
 const enterPresent = () => present.enter();
 const exitPresent = () => present.exit();

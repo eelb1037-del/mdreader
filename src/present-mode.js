@@ -63,15 +63,17 @@ export function createPresentMode(host) {
   }
 
   function enter() {
-    if (host.writeEl.hidden || presentMode) return;
+    if (presentMode) return;
+    // 进不去的时候要说清楚原因：一点反应都没有的话，按 F10 的人只会以为功能坏了
+    if (host.writeEl.hidden) { host.showToast(host.whyUnavailable ? host.whyUnavailable() : '当前内容不能用演示模式'); return; }
+    const items = host.getOutlineItems();
+    presentSlides = items.filter((i) => i.level <= 2 && i.el);
+    if (!presentSlides.length) presentSlides = items.filter((i) => i.el).slice(0, 1);
+    if (!presentSlides.length) { host.showToast('这篇文档没有标题，演示模式没法分页'); return; }
     ensurePresentDom();
     presentScrollTop = host.contentWrap.scrollTop;
     presentMode = true;
     document.body.classList.add('present-mode');
-    const items = host.getOutlineItems();
-    presentSlides = items.filter((i) => i.level <= 2 && i.el);
-    if (!presentSlides.length) presentSlides = items.filter((i) => i.el).slice(0, 1);
-    if (!presentSlides.length) { exit(); return; }
     // 从当前滚动位置就近开始
     const st = host.contentWrap.scrollTop;
     presentIdx = 0;
