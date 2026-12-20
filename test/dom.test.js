@@ -4,7 +4,8 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs/promises');
 const path = require('node:path');
 const { test } = require('node:test');
-const { runDomTests, electronBinary } = require('../scripts/dom-test/run.cjs');
+const { runDomTests } = require('../scripts/dom-test/run.cjs');
+const { electronBinary } = require('../scripts/electron-runtime.cjs');
 
 const CASES = path.join(__dirname, '../scripts/dom-test/cases');
 

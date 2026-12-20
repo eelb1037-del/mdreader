@@ -7,18 +7,14 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { build } = require('esbuild');
+const { electronBinary } = require('../electron-runtime.cjs');
 
 const HERE = __dirname;
 const REPO = path.resolve(HERE, '../..');
 
-// 返回 Electron 可执行文件；没装运行时（CI 的 Linux 验证不执行依赖的安装脚本）时返回 null
-function electronBinary() {
-  try { return require('electron'); } catch { return null; }
-}
-
 async function runDomTests(files) {
   const electron = electronBinary();
-  if (!electron) throw new Error('Electron 运行时没有安装：先执行 npm ci');
+  if (!electron) throw new Error('Electron 运行时没有安装（npm start 会自动下载，或者 node scripts/ensure-electron.js）');
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'mdreader-domtest-'));
   const resultFile = path.join(tmp, 'result.json');
   try {
@@ -58,7 +54,7 @@ export async function run() {
   }
 }
 
-module.exports = { runDomTests, electronBinary };
+module.exports = { runDomTests };
 
 if (require.main === module) {
   const files = process.argv.slice(2).length ? process.argv.slice(2)
