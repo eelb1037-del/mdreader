@@ -2,6 +2,12 @@ name: build-release
 
 on:
   workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "构建完成后挂到哪个 Release（留空只构建验证）"
+        type: string
+        required: false
+        default: ""
   push:
     branches: [main]
     tags: ['v*']
@@ -30,6 +36,8 @@ jobs:
   build:
     if: startsWith(github.ref, 'refs/tags/') || github.event_name == 'workflow_dispatch'
     runs-on: macos-15
+    permissions:
+      contents: write   # 把安装包挂到 Release
     steps:
       - uses: actions/checkout@v5
 
@@ -52,32 +60,19 @@ jobs:
           app=dist-out/MDReader-darwin-arm64/MDReader.app
           node scripts/smoke-package.mjs "$app/Contents/MacOS/Electron" "$app/Contents/Resources/app"
 
-      - uses: actions/upload-artifact@v5
-        with:
-          name: MDReader-macOS-arm64
-          path: dist-out/MDReader-darwin-arm64/MDReader-v*-macOS-arm64.zip
-          if-no-files-found: error
-          retention-days: 2
-
-  attach:
-    # 只有打标签触发的构建才上传。同名 Release 需要事先建好（草稿也可以），这里不会自动创建。
-    if: >-
-      startsWith(github.ref, 'refs/tags/') && !cancelled()
-      && needs.build.result == 'success'
-    needs: build
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
-    steps:
-      - uses: actions/download-artifact@v5
-        with:
-          path: archives
-          merge-multiple: true
-
-      - name: 上传到同名 Release
+      # 打包和冒烟通过后直接挂到 Release。以前是先存成 Actions 的构建产物，再由另一个任务取下来上传：
+      # 那条路要经过构建产物存储，账号的存储配额用完时每次打标签都卡在这一步。
+      # 同名 Release 需要事先建好（草稿也可以），这里不会自动创建
+      - name: 挂到 Release（已建好的话）
+        if: startsWith(github.ref, 'refs/tags/') || inputs.release_tag != ''
         env:
           GH_TOKEN: ${{ github.token }}
+          RELEASE: ${{ github.event_name == 'workflow_dispatch' && inputs.release_tag || github.ref_name }}
+        shell: bash
         run: |
-          if gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" >/dev/null; then
-            gh release upload "$GITHUB_REF_NAME" archives/*.zip --repo "$GITHUB_REPOSITORY"
+          if gh release view "$RELEASE" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$RELEASE" dist-out/MDReader-darwin-arm64/MDReader-v*-macOS-arm64.zip --repo "$GITHUB_REPOSITORY" --clobber
+            gh release view "$RELEASE" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[] | "已挂上 " + .name + "  " + (.size|tostring) + " 字节  " + (.digest // "")'
+          else
+            echo "没有名为 $RELEASE 的 Release，不挂"
           fi
