@@ -1,4 +1,5 @@
 // annotations.js — 无侵入本地只读高亮摘录（不修改原 Markdown 文件，按文本上下文锚定）
+import { anchorAt, findQuote, whitespaceFold } from './lib/shared.cjs';
 
 const IGNORE_SELECTOR = 'pre, code, .katex, .md-mermaid, .md-markmap, .code-copy-btn, .heading-anchor, .section-caret';
 
@@ -22,43 +23,39 @@ function collectTextNodes(root) {
   return { nodes, fullText };
 }
 
+// 选区的某个边界点在 fullText 里的下标。边界落在文本节点里就直接算；落在元素上（从段落边缘开始拖选），
+// 或者落在不参与定位的元素里（代码、公式），就是它前面那些完整的文本节点的总长度
+function offsetOfPoint(root, nodes, container, offset) {
+  for (const entry of nodes) {
+    if (entry.node === container) return entry.start + Math.min(offset, entry.node.data.length);
+  }
+  const r = document.createRange();
+  r.setStart(root, 0);
+  try { r.setEnd(container, offset); } catch { return -1; }
+  let at = 0;
+  for (const entry of nodes) {
+    if (r.comparePoint(entry.node, entry.node.data.length) > 0) break;
+    at += entry.node.data.length;
+  }
+  return at;
+}
+
 export function captureSelection(writeEl) {
   const sel = window.getSelection();
   if (!sel || sel.isCollapsed || sel.rangeCount === 0) return null;
   const range = sel.getRangeAt(0);
   if (!writeEl.contains(range.commonAncestorContainer)) return null;
-  const quote = sel.toString().trim();
-  if (!quote || quote.length > 2000) return null;
   const { nodes, fullText } = collectTextNodes(writeEl);
-  let startOffset = -1;
-  for (const entry of nodes) {
-    if (entry.node === range.startContainer) {
-      startOffset = entry.start + range.startOffset;
-      break;
-    }
-  }
-  if (startOffset === -1) startOffset = fullText.indexOf(quote);
-  if (startOffset === -1) return null;
-  const prefix = fullText.slice(Math.max(0, startOffset - 24), startOffset);
-  const suffix = fullText.slice(startOffset + quote.length, startOffset + quote.length + 24);
+  // 起点终点都换算到 fullText 的下标上，引文和前后文从同一份文本里取
+  const anchor = anchorAt(fullText,
+    offsetOfPoint(writeEl, nodes, range.startContainer, range.startOffset),
+    offsetOfPoint(writeEl, nodes, range.endContainer, range.endOffset));
+  if (!anchor) return null;
   return {
     id: `hl-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
-    quote,
-    prefix,
-    suffix,
+    ...anchor,
     createdAt: Date.now(),
   };
-}
-
-function findQuoteOffset(fullText, item) {
-  const q = item.quote;
-  if (!q) return -1;
-  if (item.prefix || item.suffix) {
-    const ctx = (item.prefix || '') + q + (item.suffix || '');
-    const idx = fullText.indexOf(ctx);
-    if (idx !== -1) return idx + (item.prefix || '').length;
-  }
-  return fullText.indexOf(q);
 }
 
 function wrapRange(nodes, start, end, id) {
@@ -97,11 +94,12 @@ export function clearHighlightMarks(writeEl, id = null) {
 export function applyHighlights(writeEl, list) {
   clearHighlightMarks(writeEl);
   if (!Array.isArray(list) || !list.length) return;
+  // 上一步的文本节点被拆开后，拼出来的 fullText 一个字都不差，所以去空白的查找表整篇建一次就够
+  let fold = null;
   for (const item of list) {
     const { nodes, fullText } = collectTextNodes(writeEl);
-    const start = findQuoteOffset(fullText, item);
-    if (start === -1) continue;
-    wrapRange(nodes, start, start + item.quote.length, item.id);
+    const hit = findQuote(fullText, item) || findQuote(fullText, item, fold ||= whitespaceFold(fullText));
+    if (hit) wrapRange(nodes, hit.start, hit.end, item.id);
   }
 }
 

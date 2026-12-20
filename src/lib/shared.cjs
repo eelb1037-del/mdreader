@@ -273,6 +273,86 @@ function uniqueSlug(base, used) {
   return id;
 }
 
+// ---------- 高亮摘录的锚点（annotations.js 用） ----------
+// fullText：正文里所有参与定位的文本节点首尾相接拼成的一串（代码、公式、图里的文字不算）
+
+// 从 fullText 的 [start, end) 取出引文，连同前文、后文各 24 个字。
+// 选区两头常带着空格或换行（三击选中、拖选），按 fullText 的下标把它们去掉：引文、前文、后文取自同一份文本、
+// 同一个坐标系，放回去的时候才对得上。不能用 sel.toString() 当引文——它跨段落时带换行符，fullText 里没有
+function anchorAt(fullText, start, end) {
+  if (!(start >= 0 && end > start && end <= fullText.length)) return null;
+  while (start < end && /\s/.test(fullText[start])) start++;
+  while (end > start && /\s/.test(fullText[end - 1])) end--;
+  const quote = fullText.slice(start, end);
+  if (!quote || quote.length > 2000) return null;
+  // 前后文是引文两侧紧挨着的文字，三段首尾相接正好是正文里连续的一串——放回去时可以整段去对
+  return { quote, prefix: fullText.slice(Math.max(0, start - 24), start), suffix: fullText.slice(end, end + 24) };
+}
+
+// 两个串最长公共子序列的长度。比较前后文要用它而不是逐位比对：附近插入或删掉几个字，后面的字就全错位了
+function commonSubseqLength(a, b) {
+  let prev = new Array(b.length + 1).fill(0);
+  for (let i = 1; i <= a.length; i++) {
+    const cur = [0];
+    for (let j = 1; j <= b.length; j++) {
+      cur[j] = a[i - 1] === b[j - 1] ? prev[j - 1] + 1 : Math.max(prev[j], cur[j - 1]);
+    }
+    prev = cur;
+  }
+  return prev[b.length];
+}
+// 引文这一处的前文、后文与存下来的有多像（各取同样长度的窗口）
+function contextScore(text, at, len, prefix, suffix) {
+  return commonSubseqLength(prefix, text.slice(Math.max(0, at - prefix.length), at))
+    + commonSubseqLength(suffix, text.slice(at + len, at + len + suffix.length));
+}
+
+// 引文在 fullText 里的位置 { start, end }，找不到返回 null。fold 是 whitespaceFold(fullText) 的结果，可以不给。
+// 1. 「前文 + 引文 + 后文」整段对得上：最可靠
+// 2. 对不上（高亮附近改过字）：在引文出现过的几处里挑前后文最像的那一处，不直接认第一处——同样的字在文档里
+//    出现多次时，第一处多半不是原来那一处。有好几处却没有一处的上下文对得上一半：原文多半已经删了，
+//    剩下的是别处的相同文字，宁可不标
+// 3. 连引文都对不上（开过中英文自动加空格，正文里多了空格）：不看空白再找一次，范围盖住中间多出来的空白
+function findQuote(fullText, item, fold = null) {
+  const quote = item && item.quote;
+  if (!quote) return null;
+  const prefix = item.prefix || '';
+  const suffix = item.suffix || '';
+  if (prefix || suffix) {
+    const at = fullText.indexOf(prefix + quote + suffix);
+    if (at !== -1) return { start: at + prefix.length, end: at + prefix.length + quote.length };
+  }
+  let best = null;
+  let bestScore = 0;
+  let count = 0;
+  const perfect = prefix.length + suffix.length;
+  for (let at = fullText.indexOf(quote); at !== -1; at = fullText.indexOf(quote, at + 1)) {
+    count++;
+    const score = perfect ? contextScore(fullText, at, quote.length, prefix, suffix) : 0;
+    if (score > bestScore || !best) { best = { start: at, end: at + quote.length }; bestScore = score; }
+    if (bestScore === perfect) break;
+  }
+  if (best && count > 1 && bestScore * 2 < perfect) best = null;
+  if (best) return best;
+  if (!fold) return null;
+  const needle = quote.replace(/\s+/g, '');
+  const i = fold.text.indexOf(needle);
+  if (!needle || i === -1) return null;
+  return { start: fold.at[i], end: fold.at[i + needle.length - 1] + 1 };
+}
+
+// 去掉空白后的文本，at[i] 是其中第 i 个字在原文里的下标
+function whitespaceFold(text) {
+  const chars = [];
+  const at = [];
+  for (let i = 0; i < text.length; i++) {
+    if (/\s/.test(text[i])) continue;
+    chars.push(text[i]);
+    at.push(i);
+  }
+  return { text: chars.join(''), at };
+}
+
 module.exports = {
   nrmPath,
   fileKind,
@@ -291,4 +371,7 @@ module.exports = {
   createLinkTargetResolver,
   slugBase,
   uniqueSlug,
+  anchorAt,
+  findQuote,
+  whitespaceFold,
 };
