@@ -40,8 +40,11 @@ export async function buildExportHtml(host) {
   const writeEl = host.writeEl;
   if (!currentFile || writeEl.hidden) return null;
   const title = host.fileName(currentFile);
-  const theme = document.documentElement.dataset.theme || '';
-  const darkClass = document.documentElement.classList.contains('is-dark') ? ' is-dark' : '';
+  const root = document.documentElement;
+  const theme = root.dataset.theme || '';
+  // 主题状态的类名要跟着带过去：内置主题的底色规则写成 html.is-dark:not(.has-user-theme) body（暖纸同理），
+  // 导出页少了这个类名，第三方主题的底色就会被内置主题的盖住
+  const rootClass = ['is-dark', 'has-user-theme'].filter((c) => root.classList.contains(c)).join(' ');
   // 限定在 <head> 中查找，防止正文 DOM Clobbering 伪造 #user-theme-link
   const userTheme = document.head.querySelector('#user-theme-link')?.getAttribute('href');
   const bodyClass = [
@@ -56,7 +59,9 @@ export async function buildExportHtml(host) {
     if (heading) host.foldSection(heading, false);
   }
 
-  const sheets = ['./css/base.css', './css/github.css', './css/sepia.css', './css/night.css', './dist/katex.min.css'];
+  // 顺序与窗口里一致：KaTeX 的样式排在最前（运行时它是按需插在 base.css 前面的），
+  // 否则主题（尤其是第三方主题）对公式的覆盖在导出页里会被 KaTeX 反过来压掉
+  const sheets = ['./dist/katex.min.css', './css/base.css', './css/github.css', './css/sepia.css', './css/night.css'];
   if (userTheme) sheets.push(userTheme);
   const css = (await Promise.all(sheets.map(inlineStylesheet))).join('\n').replace(/<\/style/gi, '<\\/style');
   const resources = clone.querySelectorAll('img[src], video[poster]');
@@ -89,7 +94,7 @@ export async function buildExportHtml(host) {
   // 末尾这几条覆盖规则必须排在主题样式之后并带 !important：
   // base.css 里的 html,body{height:100%;overflow:hidden} 是给应用窗口用的，导出的网页要能正常滚动。
   return `<!DOCTYPE html>
-<html lang="zh-CN" data-theme="${theme}" class="${darkClass.trim()}">
+<html lang="zh-CN" data-theme="${theme}" class="${rootClass}">
 <head>
 <meta charset="UTF-8">
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; img-src data:; font-src data:; media-src data:; object-src 'none'; base-uri 'none'; form-action 'none'">
