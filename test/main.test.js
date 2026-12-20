@@ -179,6 +179,49 @@ test('旧会话可迁移，启动文件追加，退出时各窗口保存自己�
   for (const win of restarted.windows) win.close();
 });
 
+test('配置文件能解析成 JSON 但字段类型不对：这些字段回到默认值，窗口照常建起来', async (t) => {
+  const { dir, paths: [a, b, startup] } = await fixtures(t);
+  const profile = path.join(dir, 'profile');
+  const writeCfg = (config) => fs.writeFile(path.join(profile, 'config.json'), JSON.stringify(config));
+  await fs.mkdir(profile);
+  await writeCfg({
+    recent: 'not-an-array', expandedDirs: [dir, 5, null], readPositions: [a], sidebar: 'yes', sidebarWidth: 'wide',
+    lastSessions: [{ tabs: 'not-an-array', current: a }, 'junk'], showNumbering: 1, theme: 42, treeSort: ['mtime'],
+    userThemeDark: 'true', bounds: 'x', cjkSpacing: true, fontFamily: null, _corrupt: true, futureKey: 1,
+    fontSize: 99, lineHeight: 1.8, contentWidth: 'wide', pdfScale: 9, pdfInvert: 'yes',
+  });
+  const main = await loadMain(t, dir, [startup]);
+  assert.equal(main.windows.length, 1);
+  const [win] = main.windows;
+  const cfg = await main.invoke(win, 'cfg:get');
+  assert.deepEqual(Array.from(cfg.recent), []);
+  assert.deepEqual(Array.from(cfg.expandedDirs), [dir]); // 数组里不是字符串的项不要
+  assert.deepEqual({ ...cfg.readPositions }, {});
+  assert.deepEqual(Array.from(cfg.lastSessions, (s) => ({ tabs: Array.from(s.tabs), current: s.current })), [{ tabs: [], current: a }]);
+  assert.deepEqual({ sidebar: cfg.sidebar, sidebarWidth: cfg.sidebarWidth, theme: cfg.theme, treeSort: cfg.treeSort,
+    showNumbering: cfg.showNumbering, userThemeDark: cfg.userThemeDark, bounds: cfg.bounds, fontFamily: cfg.fontFamily,
+    cjkSpacing: cfg.cjkSpacing, corrupt: cfg._corrupt, future: cfg.futureKey,
+    fontSize: cfg.fontSize ?? null, lineHeight: cfg.lineHeight, contentWidth: cfg.contentWidth ?? null,
+    pdfScale: cfg.pdfScale, pdfInvert: cfg.pdfInvert }, {
+    sidebar: true, sidebarWidth: 280, theme: 'auto', treeSort: 'name', showNumbering: false, userThemeDark: false,
+    bounds: null, fontFamily: null, cjkSpacing: true, corrupt: undefined, future: 1,
+    // 字号、内容宽度超出范围，PDF 缩放、夜间反色类型不对：回到默认值；行距在范围内：保留。没登记的键原样保留
+    fontSize: null, lineHeight: 1.8, contentWidth: null, pdfScale: 'page-width', pdfInvert: false,
+  });
+  // 会话恢复和启动文件照常进行
+  await main.ready(win);
+  assert.ok(win.messages.filter(([ch]) => ch === 'open:path').map(([, p]) => p).includes(startup));
+
+  // 阅读位置里不是数字、是负数的项不要，其余的取整；会话里的标签页不是字符串的项不要；范围内的字号保留
+  await writeCfg({ readPositions: { [a]: 12.4, [startup]: 'x', '/bad': -1, [b]: 30 }, lastSessions: [{ tabs: [a, 7, null, b], current: b }], fontSize: 18, fontFamily: 'Bad Font; } body { display:none' });
+  const again = await loadMain(t, dir);
+  const prefs = await again.invoke(again.windows[0], 'cfg:get');
+  assert.deepEqual({ ...prefs.readPositions }, { [a]: 12, [b]: 30 });
+  assert.deepEqual({ fontSize: prefs.fontSize, fontFamily: prefs.fontFamily }, { fontSize: 18, fontFamily: null });
+  await again.ready(again.windows[0]);
+  assert.deepEqual(Array.from(again.windows[0].messages.find(([ch]) => ch === 'session:restore')[1].tabs), [a, b]);
+});
+
 test('跨文件搜索读取超过 2 MiB 的文档，返回行列并提示结果截断', async (t) => {
   const { dir, paths: [doc] } = await fixtures(t);
   await fs.writeFile(doc, ' '.repeat(2 * 1024 * 1024) + '\r\n  <hit>\n' + 'hit\n'.repeat(6));

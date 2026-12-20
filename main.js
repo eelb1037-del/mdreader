@@ -107,11 +107,65 @@ function saveReadPositions(positions) {
   saveCfg();
   return true;
 }
+// 配置字段各自该是什么类型、取值在什么范围，口径与 cfg:set 写入时一致。config.json 能解析成 JSON 不代表
+// 类型对得上（手工改过、旧版本留下的写法）：类型不对的字段当没设置、回到默认值——否则后面按数组、对象用的
+// 地方（最近文件菜单、会话恢复）会抛异常，窗口都建不起来。
+// 带 ? 的类型也接受 null；number:min..max 是带范围的数值
+const CFG_TYPES = {
+  theme: 'string', userTheme: 'string?', userThemeDark: 'boolean', sidebar: 'boolean', sidebarWidth: 'number',
+  lastFile: 'string?', lastFolder: 'string?', recent: 'string[]', bounds: 'object?', treeSort: 'string',
+  expandedDirs: 'string[]', showNumbering: 'boolean', cjkSpacing: 'boolean', readPositions: 'positions',
+  fontFamily: 'font?', lastSessions: 'sessions', lastSession: 'object?', pdfScale: 'pdfScale?', pdfInvert: 'boolean',
+  fontSize: 'number:12..32?', lineHeight: 'number:1.4..2.2?', contentWidth: 'number:700..1400?',
+};
+const isRecord = (v) => !!v && typeof v === 'object' && !Array.isArray(v);
+const strings = (list) => list.filter((x) => typeof x === 'string');
+function cfgValueOk(type, value) {
+  if (value === null) return type.endsWith('?');
+  const [kind, range] = type.replace('?', '').split(':');
+  switch (kind) {
+    case 'string': return typeof value === 'string';
+    // 正文字体只放行安全的 CSS 字体栈（与 cfg:set 相同的兜底）
+    case 'font': return typeof value === 'string' && value.length <= 200 && /^[\w\s\u4e00-\u9fff",.'\-()+]+$/.test(value);
+    case 'number': {
+      if (!Number.isFinite(value)) return false;
+      if (!range) return true;
+      const [min, max] = range.split('..').map(Number);
+      return value >= min && value <= max;
+    }
+    // PDF 缩放：数值倍率（0.25–5）或预设（适合宽度 / 适合页面 / 实际大小）
+    case 'pdfScale': return (Number.isFinite(value) && value >= 0.25 && value <= 5)
+      || ['page-width', 'page-fit', 'page-actual'].includes(value);
+    case 'boolean': return typeof value === 'boolean';
+    case 'string[]': case 'sessions': return Array.isArray(value);
+    case 'object': case 'positions': return isRecord(value);
+    default: return false;
+  }
+}
+// 按类型归一。表里登记过的字段逐个检查；没登记的键原样保留——宁可漏检，也不能把没登记的设置弄丢。
+// 下划线开头的是运行期标记，不从文件里读
+function normalizeCfg(loaded) {
+  if (!isRecord(loaded)) return {};
+  const out = {};
+  for (const [key, value] of Object.entries(loaded)) {
+    if (key.startsWith('_')) continue;
+    const type = CFG_TYPES[key];
+    if (!type) { out[key] = value; continue; }
+    if (!cfgValueOk(type, value)) continue;
+    if (type === 'string[]') out[key] = strings(value);
+    else if (type === 'positions') out[key] = Object.fromEntries(Object.entries(value)
+      .filter(([, top]) => Number.isFinite(top) && top >= 0).map(([p, top]) => [p, Math.min(10_000_000, Math.round(top))]));
+    else if (type === 'sessions') out[key] = value.filter(isRecord)
+      .map((s) => (s.tabs === undefined ? s : { ...s, tabs: Array.isArray(s.tabs) ? strings(s.tabs) : [] }));
+    else out[key] = value;
+  }
+  return out;
+}
 function loadCfg() {
   let raw = null;
   try { raw = fs.readFileSync(configPath(), 'utf8'); } catch { return; }
   try {
-    Object.assign(cfg, JSON.parse(raw));
+    Object.assign(cfg, normalizeCfg(JSON.parse(raw)));
   } catch {
     // 断电/崩溃留下的半写文件：留档便于排查，本次用默认配置启动（渲染层会 toast 提示）
     try { fs.renameSync(configPath(), `${configPath()}.corrupt-${Date.now()}`); } catch {}
