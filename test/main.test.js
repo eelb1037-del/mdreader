@@ -10,6 +10,9 @@ const vm = require('node:vm');
 const mainPath = path.resolve(__dirname, '../main.js');
 // 本文件建过的临时目录。进程退出前核对一次：一个都不该留下（见文件末尾）
 const tempDirs = new Set();
+// 按临时目录登记主进程收尾函数：node:test 的 t.after 按注册顺序(FIFO)执行，
+// 必须先取消定时器、关闭窗口，再删临时目录，避免 Linux CI 上 fs.rm 与 30ms 定时器并发触发 ENOTEMPTY
+const cleanupsByDir = new Map();
 
 async function loadMain(t, dir, argv = [], platform = process.platform) {
   const profile = path.join(dir, 'profile');
@@ -94,7 +97,10 @@ async function loadMain(t, dir, argv = [], platform = process.platform) {
     URL, Headers, Response,
   }, { filename: mainPath });
   await new Promise((r) => setImmediate(r));
-  t.after(() => {
+  let cleaned = false;
+  const cleanup = () => {
+    if (cleaned) return;
+    cleaned = true;
     for (const id of timers) clearTimeout(id);
     timers.clear();
     for (const win of windows) {
@@ -103,7 +109,14 @@ async function loadMain(t, dir, argv = [], platform = process.platform) {
         win.emit('closed');
       }
     }
-  });
+    for (const id of timers) clearTimeout(id);
+    timers.clear();
+  };
+  if (cleanupsByDir.has(dir)) {
+    cleanupsByDir.get(dir).push(cleanup);
+  } else {
+    t.after(cleanup);
+  }
   const event = (win) => ({ sender: win.webContents, senderFrame: { parent: null, url: 'mdr://app/index.html' } });
   return {
     app, windows,
@@ -121,7 +134,13 @@ async function loadMain(t, dir, argv = [], platform = process.platform) {
 async function fixtures(t) {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'mdreader-main-'));
   tempDirs.add(dir);
-  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  const cleanups = [];
+  cleanupsByDir.set(dir, cleanups);
+  t.after(async () => {
+    cleanupsByDir.delete(dir);
+    for (const fn of cleanups) fn();
+    await fs.rm(dir, { recursive: true, force: true, maxRetries: 3 });
+  });
   const paths = ['a.md', 'b.md', 'startup.md'].map((name) => path.join(dir, name));
   await Promise.all(paths.map((file) => fs.writeFile(file, '# Document')));
   return { dir, paths };
