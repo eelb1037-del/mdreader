@@ -500,7 +500,7 @@ async function exportPDF(win, autoPath) {
     if (win.isDestroyed()) return;
     await fsp.writeFile(target, data);
     if (!autoPath) shell.showItemInFolder(target);
-    sendTo(win, 'open:error', `已导出：${target}`);
+    sendTo(win, 'toast', `已导出：${target}`);
   } catch (err) {
     sendTo(win, 'open:error', `导出失败：${String((err && err.message) || err)}`);
   }
@@ -521,7 +521,7 @@ async function exportHTML(win) {
     if (r.canceled || !r.filePath || win.isDestroyed()) return;
     await fsp.writeFile(r.filePath, html, 'utf8');
     shell.showItemInFolder(r.filePath);
-    sendTo(win, 'open:error', `已导出：${r.filePath}`);
+    sendTo(win, 'toast', `已导出：${r.filePath}`);
   } catch (err) {
     sendTo(win, 'open:error', `导出失败：${err.message}`);
   }
@@ -613,7 +613,7 @@ async function exportLongImage(win, autoPath) {
     const note = buffers.length > 1
       ? `（文档较长，分 ${buffers.length} 张保存）`
       : twoX ? '' : '（文档较长，按 1 倍清晰度保存）';
-    sendTo(win, 'open:error', `已导出${note}：${paths[0]}`);
+    sendTo(win, 'toast', `已导出${note}：${paths[0]}`);
   } catch (err) {
     if (!win.isDestroyed()) sendTo(win, 'open:error', `导出长图失败：${String((err && err.message) || err)}`);
   }
@@ -1097,7 +1097,7 @@ async function importTheme() {
   }
   buildMenu();
   const fw = BrowserWindow.getFocusedWindow();
-  if (fw) sendTo(fw, 'open:error', `已导入 ${r.filePaths.length} 个主题，菜单「主题」中选择启用`);
+  if (fw) sendTo(fw, 'toast', `已导入 ${r.filePaths.length} 个主题，菜单「主题」中选择启用`);
 }
 
 // ---------- IPC（按 sender 窗口路由） ----------
@@ -1191,13 +1191,15 @@ function registerIpc() {
     const includePdf = !!(opts && typeof opts === 'object' && opts.includePdf === true);
     const SKIP = SKIP_DIRS;
     const out = [];
+    let truncated = false; // 深度/条数触顶要告知调用方：快速打开会提示"只索引了部分文档"
     async function walk(dir, depth) {
-      if (depth > 12 || out.length >= 3000) return;
+      if (depth > 12 || out.length >= 3000) { truncated = true; return; }
       let dirents;
       const actual = await resolve(win, dir);
       if (!actual) return;
       try { dirents = await fsp.readdir(actual, { withFileTypes: true }); } catch { return; }
       for (const d of dirents) {
+        if (out.length >= 3000) { truncated = true; return; }
         if (d.name.startsWith('.') || SKIP.has(d.name)) continue;
         const full = nrm(path.join(dir, d.name));
         if (d.isDirectory()) await walk(full, depth + 1);
@@ -1207,7 +1209,7 @@ function registerIpc() {
       }
     }
     await walk(root, 0);
-    return { ok: true, entries: out };
+    return { ok: true, entries: out, truncated };
   });
 
   // ---------- 大目录搜索与反链增量缓存（按 mtimeMs:size 签名复用，修改即自动失效） ----------
@@ -1281,20 +1283,22 @@ function registerIpc() {
     }
     await walk(root, 0);
     const results = [];
-    const pushHit = (p, line, text, hit) => {
+    const makeHit = (p, line, text, hit) => {
       const column = hit.index;
       const start = Math.max(0, column - 60);
-      results.push({ path: p, name: path.basename(p), line, column,
+      return { path: p, name: path.basename(p), line, column,
         text: text.slice(start, column + Math.min(hit[0].length, 140) + 60),
-        matchOffset: column - start, matchLength: Math.min(hit[0].length, 140) });
+        matchOffset: column - start, matchLength: Math.min(hit[0].length, 140) };
     };
-    for (const p of files) {
-      if (results.length === resultLimit) { truncated = true; break; }
+    // 单文件搜索：最多取 5 条命中，hasMore 标记"这篇还有没列出来的"
+    async function searchOne(p) {
+      const hits = [];
+      let hasMore = false;
       try {
         const actual = await resolve(win, p);
-        if (!actual) continue;
+        if (!actual) return { hits, hasMore };
         const st = await fsp.stat(actual);
-        if (!st.isFile()) continue;
+        if (!st.isFile()) return { hits, hasMore };
         const sig = `${st.mtimeMs}:${st.size}`;
         // 常规文件（≤512 KiB）走增量内存行缓存；超大文件走流式逐行读取
         if (st.size <= SEARCH_FILE_CACHE_LIMIT) {
@@ -1305,35 +1309,46 @@ function registerIpc() {
             cacheSearchLines(actual, sig, st.size, split);
             cached = searchTextCache.get(actual);
           }
-          let perFile = 0;
           for (let i = 0; i < cached.lines.length; i++) {
             const text = cached.lines[i];
             const hit = re.exec(text);
             if (!hit) continue;
-            if (perFile === 5 || results.length === resultLimit) { truncated = true; break; }
-            pushHit(p, i + 1, text, hit);
-            perFile++;
+            if (hits.length === 5) { hasMore = true; break; }
+            hits.push(makeHit(p, i + 1, text, hit));
           }
-          continue;
+          return { hits, hasMore };
         }
         const input = fs.createReadStream(actual, { encoding: 'utf8' });
         const lines = createInterface({ input, crlfDelay: Infinity });
         let line = 0;
-        let perFile = 0;
         try {
           for await (const text of lines) {
             line++;
             const hit = re.exec(text);
             if (!hit) continue;
-            if (perFile === 5 || results.length === resultLimit) { truncated = true; break; }
-            pushHit(p, line, text, hit);
-            perFile++;
+            if (hits.length === 5) { hasMore = true; break; }
+            hits.push(makeHit(p, line, text, hit));
           }
         } finally {
           lines.close();
           input.destroy();
         }
-      } catch { continue; }
+      } catch { /* 单文件失败（权限/竞态删除）不影响其余文件 */ }
+      return { hits, hasMore };
+    }
+    // 6 篇一批并发：批间保持文件顺序，结果满 120 提前停（不再扫描后面的文件）
+    const CONCURRENCY = 6;
+    for (let i = 0; i < files.length; i += CONCURRENCY) {
+      const chunk = await Promise.all(files.slice(i, i + CONCURRENCY).map(searchOne));
+      for (const { hits, hasMore } of chunk) {
+        if (hasMore) truncated = true;
+        for (const hit of hits) {
+          if (results.length === resultLimit) { truncated = true; break; }
+          results.push(hit);
+        }
+        if (results.length === resultLimit) break;
+      }
+      if (results.length === resultLimit) { truncated = true; break; }
     }
     return { ok: true, results, truncated };
   });
@@ -1345,8 +1360,9 @@ function registerIpc() {
     const root = nrm(path.resolve(rawRoot));
     const SKIP = SKIP_DIRS;
     const files = [];
+    let truncated = false; // 文件数/边数触顶：反链面板据此提示"只索引了部分文档"
     async function walk(dir, depth) {
-      if (depth > 12 || files.length >= 1500) return;
+      if (depth > 12 || files.length >= 1500) { truncated = true; return; }
       let dirents;
       const actual = await resolve(win, dir);
       if (!actual) return;
@@ -1387,11 +1403,11 @@ function registerIpc() {
         const to = resolveTarget(f, item.target);
         if (to && to !== f) {
           edges.push({ from: f, to, line: item.line, text: item.text, wiki: item.wiki });
-          if (edges.length >= 20000) break outer;
+          if (edges.length >= 20000) { truncated = true; break outer; }
         }
       }
     }
-    return { ok: true, files, edges };
+    return { ok: true, files, edges, truncated };
   });
 
   handle('app:watchTree', async (win, root) => {

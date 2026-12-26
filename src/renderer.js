@@ -84,6 +84,7 @@ let sourceMode = false;
 let focusMode = false;
 let rawContent = null;
 let focusBlocks = [];
+let lastFocusEl = null; // 专注模式当前块（没变就跳过重写 class）
 let openTabs = [];
 // 已渲染文档 LRU 缓存：切换标签零重绘（含 Mermaid/KaTeX 产物）
 // content / outline / outlineTotal / count 跟着 DOM 一起缓存：切回来时不必重读文件、重新遍历全文
@@ -93,11 +94,16 @@ const DOC_CACHE_MAX = 6;
 // 只按篇数的话开过 6 篇这种文档会把内存顶到几个 GB。至少保留 1 篇——当前文档再大也不能被淘汰掉
 const DOC_CACHE_NODE_BUDGET = 200_000;
 let docCacheNodes = 0; // 已停放的各篇的元素数合计（停放时数一次，记在条目的 nodes 上）
+// 节点数之外再按原文大小设预算：条目还存着完整 content 字符串，
+// 几篇「节点很少、文本很大」的文档能绕过节点预算把内存顶上去
+const DOC_CACHE_TEXT_BUDGET = 24 * 1024 * 1024; // 按 UTF-16 码元计，约 48 MB
+let docCacheChars = 0;
 
 function parkCurrentDoc(keep = null) {
   if (!currentFile) return;
   const entry = docCache.get(currentFile);
-  if (!entry) { writeEl.replaceChildren(); return; }
+  // 没有缓存条目也要走统一释放：直接 replaceChildren 会跳过 markmap 实例的 destroy
+  if (!entry) { disposeDocContainer(writeEl); return; }
   if (!entry.container) entry.container = document.createElement('div');
   while (writeEl.firstChild) entry.container.appendChild(writeEl.firstChild);
   // 切回来期间 DOM 可能变过（折叠、换主题重画图表），所以是替换而不是累加：上次的数还计在总数里
@@ -117,6 +123,7 @@ function disposeDocContainer(container) {
 }
 function deleteDocCache(p) {
   const e = docCache.get(p);
+  if (e) docCacheChars -= e.content ? e.content.length : 0;
   if (e?.container) { docCacheNodes -= e.nodes || 0; disposeDocContainer(e.container); }
   docCache.delete(p);
 }
@@ -124,6 +131,7 @@ function clearDocCache() {
   for (const e of docCache.values()) if (e?.container) disposeDocContainer(e.container);
   docCache.clear();
   docCacheNodes = 0;
+  docCacheChars = 0;
 }
 function evictDocCache(keep = null) {
   // Map 的开头是最久没用的。末尾那篇（刚停放或刚登记的，也就是当前文档）和 keep（这次要切回来的那篇）
@@ -131,7 +139,8 @@ function evictDocCache(keep = null) {
   // 正在看的那篇丢掉
   const last = [...docCache.keys()].pop();
   for (const p of docCache.keys()) {
-    if (docCache.size <= 1 || (docCache.size <= DOC_CACHE_MAX && docCacheNodes <= DOC_CACHE_NODE_BUDGET)) break;
+    if (docCache.size <= 1 || (docCache.size <= DOC_CACHE_MAX && docCacheNodes <= DOC_CACHE_NODE_BUDGET
+      && docCacheChars <= DOC_CACHE_TEXT_BUDGET)) break;
     if (p === keep || p === last) continue;
     deleteDocCache(p);
   }
@@ -534,6 +543,7 @@ let outlineTotal = 0;
 const fmtCount = (n) => (n >= 1000 ? `${(n / 1000).toFixed(1).replace(/\.0$/, '')}k` : String(n));
 
 function renderOutline() {
+  lastSpyActive = undefined; // 行重建后必须重算高亮，不能被"活动章节没变"跳过
   outlineEl.innerHTML = '';
   if (!outlineItems.length) {
     outlineEl.innerHTML = `<div class="empty-hint">（本文档没有${activeKind === 'pdf' ? '书签' : '标题'}）</div>`;
@@ -706,6 +716,7 @@ function scrollToHeading(id, smooth) {
 }
 
 let spyTick = false;
+let lastSpyActive = undefined; // 上一次滚动跟随算出的活动章节（没变就跳过 DOM 写操作）
 contentWrap.addEventListener('scroll', () => {
   updateMiniMarker();
   if (spyTick) return;
@@ -751,6 +762,9 @@ function updateOutlineActive() {
     }
     if (changed) renderOutline(); // 重渲染后下方重新查询行
   }
+  // 活动章节没变：跳过去 class、面包屑、侧栏滚动这些 DOM 写操作（滚动帧里的大头）
+  if (active === lastSpyActive) return;
+  lastSpyActive = active;
   $$('#outline .outline-item.active').forEach((x) => x.classList.remove('active'));
   updateCrumb(active);
   if (!active) return;
@@ -1354,12 +1368,15 @@ async function loadDir(p) {
   return entries;
 }
 
-async function renderDir(dirPath, container, depth) {
+async function renderDir(dirPath, container, depth, seq) {
   const entries = sortEntries(await loadDir(dirPath));
+  // 连续刷新（tree:refresh 很密）时，过期的递归立刻停：不再读目录、不再建行
+  if (seq !== treeRenderSeq) return;
   if (!entries.length && depth === 0) {
     container.innerHTML = '<div class="empty-hint">（此文件夹没有 Markdown 或 PDF 文件）</div>';
   }
   for (const en of entries) {
+    if (seq !== treeRenderSeq) return;
     const row = document.createElement('div');
     row.className = 'tree-row' + (en.isDir ? ' is-dir' : '');
     row.style.paddingLeft = `${8 + depth * 16}px`;
@@ -1392,7 +1409,7 @@ async function renderDir(dirPath, container, depth) {
         const childBox = document.createElement('div');
         childBox.className = 'tree-children';
         container.appendChild(childBox);
-        await renderDir(en.path, childBox, depth + 1);
+        await renderDir(en.path, childBox, depth + 1, seq);
       }
     } else {
       // 占位 caret 保持文件名与目录名左对齐
@@ -1432,7 +1449,7 @@ async function renderTree() {
   treeRootNameEl.textContent = fileName(treeRoot);
   treeRootNameEl.title = treeRoot;
   const content = document.createDocumentFragment();
-  await renderDir(treeRoot, content, 0);
+  await renderDir(treeRoot, content, 0, seq);
   if (seq !== treeRenderSeq) return;
   treeEl.replaceChildren(content);
   if (currentFile) syncTreeActive(currentFile);
@@ -1589,6 +1606,7 @@ mdr.on('sys:theme-changed', (dark) => {
 // ---------- 页内搜索 ----------
 let searchRanges = [];
 let searchIdx = -1;
+let searchCapped = false; // 命中数到上限被截断：计数显示 2000+ 提示还有更多
 const hasHighlightApi = !!(window.CSS && CSS.highlights && window.Highlight);
 
 function toggleFindBar(force) {
@@ -1612,6 +1630,7 @@ function clearSearch() {
   }
   searchRanges = [];
   searchIdx = -1;
+  searchCapped = false;
   findCountEl.textContent = '0/0';
 }
 
@@ -1624,8 +1643,12 @@ function doSearch(q, hit = null) {
   }
   clearSearch();
   const container = sourceMode ? sourceViewEl : writeEl;
-  if (!q || container.hidden || !hasHighlightApi) return;
+  // 搜索栏已关闭时不生成高亮（防抖延迟到的搜索、渲染完成后的补搜都走这里）
+  if (!q || container.hidden || findBarEl.hidden || !hasHighlightApi) return;
   const re = buildNeedleRegex(q, hit?.opts, true);
+  // 短关键词在大文档里可能命中几十万次：Range/Highlight 对象会拖垮渲染进程，设上限并提示
+  const MATCH_CAP = 2000;
+  searchCapped = false;
   const walker = document.createTreeWalker(container, NodeFilter.SHOW_TEXT, {
     acceptNode(n) {
       const p = n.parentElement;
@@ -1657,6 +1680,7 @@ function doSearch(q, hit = null) {
       range[method](nodes[nodeIndex], offset - nodeOffset);
     }
     for (const match of text.matchAll(re)) {
+      if (ranges.length >= MATCH_CAP) { searchCapped = true; break; }
       const range = document.createRange();
       setBoundary(range, 'setStart', match.index);
       setBoundary(range, 'setEnd', match.index + match[0].length);
@@ -1667,11 +1691,13 @@ function doSearch(q, hit = null) {
     let node;
     while ((node = walker.nextNode())) {
       for (const match of node.nodeValue.matchAll(re)) {
+        if (ranges.length >= MATCH_CAP) { searchCapped = true; break; }
         const range = document.createRange();
         range.setStart(node, match.index);
         range.setEnd(node, match.index + match[0].length);
         ranges.push(range);
       }
+      if (searchCapped) break;
     }
   }
   searchRanges = ranges;
@@ -1693,7 +1719,7 @@ function focusSearchCurrent() {
   if (rect.top < cRect.top + 10 || rect.bottom > cRect.bottom - 10) {
     contentWrap.scrollTop += rect.top - cRect.top - cRect.height / 3;
   }
-  findCountEl.textContent = `${searchIdx + 1}/${searchRanges.length}`;
+  findCountEl.textContent = `${searchIdx + 1}/${searchRanges.length}${searchCapped ? '+' : ''}`;
 }
 
 function searchNext() {
@@ -2119,6 +2145,7 @@ function setFocusMode(on) {
   updateFocusBlock();
 }
 function collectFocusBlocks() {
+  lastFocusEl = null;
   focusBlocks = $$(':scope > *', writeEl).filter((el) =>
     /^(P|H1|H2|H3|H4|H5|H6|BLOCKQUOTE|UL|OL|TABLE|PRE)$/.test(el.tagName)
     || el.classList.contains('md-mermaid')
@@ -2138,8 +2165,11 @@ function updateFocusBlock() {
     if (r.top <= mid && r.bottom >= mid) { active = el; break; }
     if (r.top > mid) { active = el; break; }
   }
+  const target = active || focusBlocks[focusBlocks.length - 1];
+  if (target === lastFocusEl) return; // 当前块没变：不必每帧重写 class
+  lastFocusEl = target;
   $$('.md-focus', writeEl).forEach((x) => x.classList.remove('md-focus'));
-  (active || focusBlocks[focusBlocks.length - 1])?.classList.add('md-focus');
+  target?.classList.add('md-focus');
 }
 
 // ---------- 快速打开 / 命令面板 & 跨文件搜索（已拆分至 src/palette-search.js） ----------
@@ -2294,7 +2324,7 @@ async function updateLinksPanel() {
   if (!st || !st.edges || linkState.rootKey !== rootKey) return;
   const backs = st.edges.filter((e) => e.to === currentFile);
   const outs = st.edges.filter((e) => e.from === currentFile);
-  linksTitleEl.textContent = `链入 ${backs.length} · 链出 ${outs.length}`;
+  linksTitleEl.textContent = `链入 ${backs.length} · 链出 ${outs.length}${st.truncated ? ' · 部分文档未索引' : ''}`;
   if (!backs.length && !outs.length) {
     linksBodyEl.innerHTML = '<div class="empty-hint">（本文档没有与其他文档互相链接）</div>';
     return;
@@ -2486,19 +2516,33 @@ $('#set-font').addEventListener('change', (e) => {
   mdr.setCfg({ fontFamily: cfg.fontFamily });
 });
 
+// 滑杆拖动时视觉即时生效，但持久化做 300ms 防抖：每个 input 事件都 setCfg 会让主进程同步写盘几十次
+const savePrefs = (() => {
+  let timer = null;
+  let pending = {};
+  const flush = () => { clearTimeout(timer); timer = null; const patch = pending; pending = {}; mdr.setCfg(patch); };
+  const schedule = (patch) => {
+    pending = { ...pending, ...patch };
+    clearTimeout(timer);
+    timer = setTimeout(flush, 300);
+  };
+  schedule.flush = flush; // 重置按钮等需要立即生效的场景先冲掉待存的旧值
+  return schedule;
+})();
 $('#set-fs').addEventListener('input', (e) => {
   cfg.fontSize = +e.target.value;
-  applyPrefs(); syncSettingsUI(); mdr.setCfg({ fontSize: cfg.fontSize });
+  applyPrefs(); syncSettingsUI(); savePrefs({ fontSize: cfg.fontSize });
 });
 $('#set-lh').addEventListener('input', (e) => {
   cfg.lineHeight = +e.target.value / 100;
-  applyPrefs(); syncSettingsUI(); mdr.setCfg({ lineHeight: cfg.lineHeight });
+  applyPrefs(); syncSettingsUI(); savePrefs({ lineHeight: cfg.lineHeight });
 });
 $('#set-cw').addEventListener('input', (e) => {
   cfg.contentWidth = +e.target.value;
-  applyPrefs(); syncSettingsUI(); mdr.setCfg({ contentWidth: cfg.contentWidth });
+  applyPrefs(); syncSettingsUI(); savePrefs({ contentWidth: cfg.contentWidth });
 });
 $('#set-reset').addEventListener('click', () => {
+  savePrefs.flush();
   cfg.fontSize = null; cfg.lineHeight = null; cfg.contentWidth = null;
   mdr.setCfg({ fontSize: null, lineHeight: null, contentWidth: null });
   applyPrefs(); syncSettingsUI();

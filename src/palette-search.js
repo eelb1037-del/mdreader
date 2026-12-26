@@ -31,6 +31,7 @@ export function createPaletteAndSearch(host) {
   let qoFiltered = [];
   let qoActive = 0;
   let qoSeq = 0;
+  let qoTruncated = false; // 目录索引触顶（3000 条/12 层）：在结果里提示只覆盖了部分文档
 
   function baseQoEntries() {
     const recents = (host.getRecent() || [])
@@ -53,6 +54,12 @@ export function createPaletteAndSearch(host) {
     qoFiltered = list;
     qoActive = 0;
     qoResults.innerHTML = '';
+    if (qoTruncated && !/^[>#@]/.test(qoInput.value.trim())) {
+      const hint = document.createElement('div');
+      hint.className = 'qo-hint';
+      hint.textContent = '目录较大，仅索引了前 3000 个文档，更多请用跨文件搜索（⇧⌘F）';
+      qoResults.appendChild(hint);
+    }
     if (!list.length) {
       qoResults.innerHTML = `<div class="qo-hint">${emptyMsg}</div>`;
       return;
@@ -92,6 +99,7 @@ export function createPaletteAndSearch(host) {
     const seq = ++qoSeq;
     if (show) {
       qoEl.hidden = false;
+      qoTruncated = false;
       qoInput.value = initialPrefix;
       const root = host.getSearchRoot();
       if (initialPrefix) {
@@ -107,6 +115,7 @@ export function createPaletteAndSearch(host) {
         const r = await host.listAllMd(root, { includePdf: true });
         if (seq !== qoSeq || qoEl.hidden) return;
         qoEntries = r.ok ? r.entries.slice(0, 3000) : [];
+        qoTruncated = !!r.truncated;
         if (qoInput.value.trim()) doQoFilter();
         else renderQo(baseQoEntries(), '当前文件夹暂无文档');
       }
