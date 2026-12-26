@@ -1825,7 +1825,8 @@ function recordReadPosition(file, top) {
   clearTimeout(posSaveTimer);
   posSaveTimer = setTimeout(saveReadPositions, 800);
 }
-window.addEventListener('beforeunload', () => saveReadPositions(true));
+// 关窗时把还没到期的保存都落盘：滑杆的防抖最多压 300ms，不冲掉的话拖完马上关窗会丢掉最后一次改动
+window.addEventListener('beforeunload', () => { saveReadPositions(true); savePrefs.flush(); });
 // 状态栏「滚动浮现、停止 2 秒后淡出」（macOS 原生风格；Typora 无状态栏，保持界面干净）
 let footerFadeTimer = null;
 function wakeFooter() {
@@ -2523,7 +2524,8 @@ $('#set-font').addEventListener('change', (e) => {
 const savePrefs = (() => {
   let timer = null;
   let pending = {};
-  const flush = () => { clearTimeout(timer); timer = null; const patch = pending; pending = {}; mdr.setCfg(patch); };
+  // 没有待存的就不发：关窗时也会调用，不必为空的改动再让主进程写一次配置
+  const flush = () => { if (!timer) return; clearTimeout(timer); timer = null; const patch = pending; pending = {}; mdr.setCfg(patch); };
   const schedule = (patch) => {
     pending = { ...pending, ...patch };
     clearTimeout(timer);

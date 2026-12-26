@@ -57,7 +57,7 @@ export function createPaletteAndSearch(host) {
     if (qoTruncated && !/^[>#@]/.test(qoInput.value.trim())) {
       const hint = document.createElement('div');
       hint.className = 'qo-hint';
-      hint.textContent = '目录较大，仅索引了前 3000 个文档，更多请用跨文件搜索（⇧⌘F）';
+      hint.textContent = '目录较大或层级较深，只索引了一部分文档（最多 3000 个、12 层），其余请用跨文件搜索（⇧⌘F）';
       qoResults.appendChild(hint);
     }
     if (!list.length) {
