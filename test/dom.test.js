@@ -9,7 +9,7 @@ const { electronBinary } = require('../scripts/electron-runtime.cjs');
 
 const CASES = path.join(__dirname, '../scripts/dom-test/cases');
 
-test('渲染层 DOM 测试（高亮摘录、HTML 导出、演示模式）', {
+test('渲染层 DOM 测试（高亮摘录、HTML 导出、演示模式、HTML 消毒）', {
   skip: electronBinary() ? false : 'Electron 运行时没有安装',
 }, async (t) => {
   const files = (await fs.readdir(CASES)).filter((f) => f.endsWith('.js')).sort().map((f) => path.join(CASES, f));
