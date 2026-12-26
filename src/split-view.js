@@ -27,7 +27,10 @@ export function createSplitView(host) {
     }
     const frag = await host.renderMarkdownFragment(res.content, res.dir);
     if (seq !== splitSeq) return false;
+    // 分屏文档也要注册变更监听：只靠标签页的 watch 时，没打开成标签的文件外部改了不会刷新
+    if (splitFile && splitFile !== p) host.unwatchSplit?.(splitFile);
     splitFile = p;
+    host.watchSplit?.(p);
     titleEl.textContent = host.fileName(p);
     titleEl.title = p;
     writeEl.replaceChildren(frag);
@@ -40,6 +43,7 @@ export function createSplitView(host) {
 
   function close() {
     splitSeq++;
+    if (splitFile) host.unwatchSplit?.(splitFile);
     splitFile = null;
     paneEl.hidden = true;
     resizerEl.hidden = true;

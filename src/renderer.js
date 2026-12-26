@@ -3,6 +3,7 @@
 import {
   nrmPath, preprocessMath, extractFrontMatter, countText,
   localHref, decodePart, buildNeedleRegex, fileKind, parsePdfAnchor,
+  createLinkTargetResolver, isFenceClose,
 } from './lib/shared.cjs';
 import { createMarkdownPipeline, loadStyle, sanitizeHtml } from './markdown-pipeline.js';
 import { createLightbox, decodeLocalPath } from './lightbox.js';
@@ -72,6 +73,9 @@ let userInteracted = false;
 let toastTimer = null;
 let renderSeq = 0;
 let requestedFile = null;
+// 完整渲染周期的取消令牌：requestedFile 在 readFile/pdfInfo 后就清空了，但 KaTeX、
+// PDF 模块加载等异步阶段仍在渲染；这期间关闭标签也要能作废本次渲染（closeTabs 据此递增 renderSeq）
+let renderingFile = null;
 const scrollMemory = new Map();
 function capMap(map, max = 120) {
   while (map.size > max) map.delete(map.keys().next().value);
@@ -178,7 +182,6 @@ function wikiIndex(root) {
   return mdIndexCache.get(root);
 }
 
-const baseNoExt = (p) => fileName(p).replace(MD_RE, '');
 writeEl.addEventListener('click', async (e) => {
   const w = e.target.closest('a.wiki-link');
   if (!w || !currentFile) return;
@@ -189,11 +192,15 @@ writeEl.addEventListener('click', async (e) => {
   const seq = renderSeq;
   const pool = await wikiIndex(root);
   if (currentFile !== file || seq !== renderSeq || root !== (treeRoot || currentDir)) return;
-  const key = target.toLowerCase();
-  const hit = pool.find((x) => baseNoExt(x.path).toLowerCase() === key || fileName(x.path).toLowerCase() === key)
-    || pool.find((x) => baseNoExt(x.path).toLowerCase().includes(key));
-  if (hit) openMarkdown(hit.path);
-  else showToast('未找到文档：[[' + target + ']]');
+  // 与反链/图谱共用同一套解析口径：支持 [[sub/note]] 相对路径、[[note#heading]] 锚点、
+  // 同名文件优先同目录；不再用文件名 includes 模糊匹配（会跳到意料之外的文档）
+  const resolveTarget = createLinkTargetResolver(pool.map((x) => x.path));
+  const hitPath = resolveTarget(currentFile, target);
+  if (hitPath) {
+    const hashIdx = target.indexOf('#');
+    const anchor = hashIdx === -1 ? null : decodePart(target.slice(hashIdx + 1)) || null;
+    openMarkdown(hitPath, anchor);
+  } else showToast('未找到文档：[[' + target + ']]');
 });
 
 // ---------- 正文标题折叠（仿 typora_plugin collapse_section） ----------
@@ -336,7 +343,12 @@ function computeSectionSource(it) {
   let fence = null;
   for (let i = start + 1; i < lines.length; i++) {
     const f = lines[i].match(/^\s{0,3}(`{3,}|~{3,})/);
-    if (fence) { if (f && f[1][0] === fence[0] && f[1].length >= fence.length) fence = null; continue; }
+    if (fence) {
+      // 关闭行必须同字符、长度不短于开围栏，且后面只能跟空白：
+      // 代码块里的 ```foo 带 info 串，按 CommonMark 不是关闭符，不能把章节在这里截断
+      if (isFenceClose(lines[i], fence)) fence = null;
+      continue;
+    }
     if (f) { fence = f[1]; continue; }
     const h = lines[i].match(/^\s{0,3}(#{1,6})\s/);
     if (h && h[1].length <= it.level) { end = i; break; }
@@ -794,7 +806,11 @@ function restoreScrollFor(p) {
 }
 function applyScrollTarget() {
   if (pendingAnchor) {
-    if (scrollToHeading(pendingAnchor, false)) { pendingAnchor = null; return; }
+    // 用户主动滚动之后不再跟随锚点
+    if (userInteracted) { pendingAnchor = null; return; }
+    // 跳转成功后保留锚点：图片加载、Mermaid 批量挂图会再次触发这里，
+    // 目标标题上方的内容晚出来时持续按标题对齐，锚点位置不会被顶偏
+    if (scrollToHeading(pendingAnchor, false)) return;
     // 目标不存在（锚点失效/标题被改）：清掉，避免每次重渲染都重试
     showToast(`未找到跳转目标 #${pendingAnchor}`);
     pendingAnchor = null;
@@ -808,166 +824,172 @@ async function renderFile(p, anchor = null, searchHit = null) {
   if (fileKind(p) === 'pdf') return renderPdf(p, anchor);
   const seq = ++renderSeq;
   requestedFile = p;
-  try { if ('speechSynthesis' in window) speechSynthesis.cancel(); } catch {} // 换文档时停止上一篇的朗读
-  // 缓存里有的先只取 stat：revision 没变就直接挂回来，不必把整个文件再读一遍；
-  // 改过了（或取不到）再走整篇读取
-  let cached = docCache.get(p);
-  let res = null;
-  if (cached && cached.container) {
-    res = await mdr.revision(p);
+  renderingFile = p;
+  try {
+    try { if ('speechSynthesis' in window) speechSynthesis.cancel(); } catch {} // 换文档时停止上一篇的朗读
+    // 缓存里有的先只取 stat：revision 没变就直接挂回来，不必把整个文件再读一遍；
+    // 改过了（或取不到）再走整篇读取
+    let cached = docCache.get(p);
+    let res = null;
+    if (cached && cached.container) {
+      res = await mdr.revision(p);
+      if (seq !== renderSeq) return;
+      if (!res.ok || cached.revision !== res.revision) res = null;
+    }
+    if (!res) {
+      res = await mdr.readFile(p);
+      if (seq !== renderSeq) return;
+      cached = null;
+    }
+    requestedFile = null;
+    pendingAnchor = anchor;
+    if (!res.ok) {
+      // 优雅降级：文件被删/不可读时提示并自动关掉对应标签
+      showToast(`文件无法读取或已删除：${fileName(p)}`);
+      if (openTabs.includes(p)) closeTab(p);
+      return;
+    }
+
+    if (present.isActive()) exitPresent();
+    mdr.activateTab(p);
+    hidePdfSurface();
+    activeKind = 'md';
+
+    // 缓存命中与常规渲染共用的激活态 UI 同步
+    const syncActiveMdUI = () => {
+      welcomeEl.classList.remove('show');
+      writeEl.hidden = sourceMode;
+      sourceViewEl.hidden = !sourceMode;
+      if (sourceMode) setSourceMode(true, false);
+      document.body.classList.toggle('show-numbering', cfg?.showNumbering === true);
+      document.title = fileName(p);
+      titlebarTitleEl.textContent = fileName(p);
+      titlebarTitleEl.title = p;
+      updateFooter();
+      requestAnimationFrame(updateOutlineActive);
+      ensureVisibleInTree(p);
+      syncTreeActive(p);
+      if (!openTabs.includes(p)) openTabs.push(p);
+      updateTabBar();
+      updateLinksPanel();
+      loadAndApplyHighlights(p, seq);
+    };
+
+    // ---------- 缓存命中：零重绘直接挂回 ----------
+    if (cached && cached.container) {
+      // 先把要切回来的这篇记为「最近用过」，再停放当前文档：停放会触发淘汰，不能把这篇自己淘汰掉
+      docCache.delete(p);
+      docCache.set(p, cached);
+      parkCurrentDoc(p);
+      pipeline.resetTableSort();
+      userInteracted = false;
+      currentFile = p;
+      currentDir = nrmPath(res.dir);
+      rawContent = cached.content;
+      resetSlugs();
+      clearSearch();
+      while (cached.container.firstChild) writeEl.appendChild(cached.container.firstChild);
+
+      // 大纲与各节字数跟着缓存走（标题元素还在缓存里），不必重新遍历全文
+      if (cached.outline) {
+        outlineItems = cached.outline;
+        outlineTotal = cached.outlineTotal;
+        renderOutline();
+      } else buildOutline();
+      collectFocusBlocks();
+      syncActiveMdUI();
+      if (cached.dark !== isDark()) {
+        cached.dark = isDark();
+        if (!writeEl.hidden) { renderMermaidAll(); rebuildMarkmaps(); }
+        else diagramsDirty = true;
+      }
+      applyScrollTarget();
+      if (searchHit) showCrossSearchHit(searchHit);
+      else if (!findBarEl.hidden) doSearch(findInput.value);
+      // 上次画图没画完就切走了（或者切走时还没轮到）：把没画的接着画，画过的原样保留
+      if (!writeEl.hidden
+        && writeEl.querySelector('.md-mermaid:not([data-processed]), .md-markmap:not([data-mm-done])')) {
+        renderPendingDiagrams();
+      }
+      return;
+    }
+
+    // ---------- 常规渲染 ----------
+    // 含公式的文档先确保 KaTeX 就绪再切换 DOM/状态，避免异步中断导致界面留白与状态不一致
+    await pipeline.ensureKatex(res.content);
     if (seq !== renderSeq) return;
-    if (!res.ok || cached.revision !== res.revision) res = null;
-  }
-  if (!res) {
-    res = await mdr.readFile(p);
-    if (seq !== renderSeq) return;
-    cached = null;
-  }
-  requestedFile = null;
-  pendingAnchor = anchor;
-  if (!res.ok) {
-    // 优雅降级：文件被删/不可读时提示并自动关掉对应标签
-    showToast(`文件无法读取或已删除：${fileName(p)}`);
-    if (openTabs.includes(p)) closeTab(p);
-    return;
-  }
-
-  if (present.isActive()) exitPresent();
-  mdr.activateTab(p);
-  hidePdfSurface();
-  activeKind = 'md';
-
-  // 缓存命中与常规渲染共用的激活态 UI 同步
-  const syncActiveMdUI = () => {
-    welcomeEl.classList.remove('show');
-    writeEl.hidden = sourceMode;
-    sourceViewEl.hidden = !sourceMode;
-    if (sourceMode) setSourceMode(true, false);
-    document.body.classList.toggle('show-numbering', cfg?.showNumbering === true);
-    document.title = fileName(p);
-    titlebarTitleEl.textContent = fileName(p);
-    titlebarTitleEl.title = p;
-    updateFooter();
-    requestAnimationFrame(updateOutlineActive);
-    ensureVisibleInTree(p);
-    syncTreeActive(p);
-    if (!openTabs.includes(p)) openTabs.push(p);
-    updateTabBar();
-    updateLinksPanel();
-    loadAndApplyHighlights(p, seq);
-  };
-
-  // ---------- 缓存命中：零重绘直接挂回 ----------
-  if (cached && cached.container) {
-    // 先把要切回来的这篇记为「最近用过」，再停放当前文档：停放会触发淘汰，不能把这篇自己淘汰掉
-    docCache.delete(p);
-    docCache.set(p, cached);
-    parkCurrentDoc(p);
+    parkCurrentDoc();
     pipeline.resetTableSort();
     userInteracted = false;
     currentFile = p;
     currentDir = nrmPath(res.dir);
-    rawContent = cached.content;
+    rawContent = res.content;
     resetSlugs();
     clearSearch();
-    while (cached.container.firstChild) writeEl.appendChild(cached.container.firstChild);
 
-    // 大纲与各节字数跟着缓存走（标题元素还在缓存里），不必重新遍历全文
-    if (cached.outline) {
-      outlineItems = cached.outline;
-      outlineTotal = cached.outlineTotal;
-      renderOutline();
-    } else buildOutline();
-    collectFocusBlocks();
-    syncActiveMdUI();
-    if (cached.dark !== isDark()) {
-      cached.dark = isDark();
-      if (!writeEl.hidden) { renderMermaidAll(); rebuildMarkmaps(); }
-      else diagramsDirty = true;
+    const { meta, body } = extractFrontMatter(res.content);
+    const tokens = md.parse(preprocessMath(body), {});
+    const content = sanitizeHtml(md.renderer.render(tokens, md.options, {}), currentDir);
+    // 记录每个标题在源文件里的行号（供大纲右键"复制整节源码"精确定位）
+    const lineOffset = res.content.slice(0, res.content.length - body.length).split('\n').length - 1;
+    const headingLines = [];
+    tokens.forEach((t) => { if (t.type === 'heading_open' && t.map) headingLines.push(lineOffset + t.map[0]); });
+    if (meta) {
+      const pre = document.createElement('pre');
+      pre.className = 'md-meta-block';
+      const code = document.createElement('code');
+      code.textContent = meta;
+      pre.append(code);
+      content.prepend(pre);
     }
+    for (const img of $$('img', content)) {
+      img.addEventListener('error', () => img.classList.add('md-img-error'), { once: true });
+    }
+    const headingEls = $$('h1, h2, h3, h4, h5, h6', content).filter((h) => h.id);
+    // 数量对不上说明正文里有手写的 <hN> 标签，行号不可靠，不记录
+    if (headingEls.length === headingLines.length) {
+      headingEls.forEach((h, i) => { h.dataset.line = String(headingLines[i]); });
+    }
+    writeEl.replaceChildren(content);
+    applyImageSizes();
+    enhanceTables();
+    applyCallouts();
+    pipeline.unwrapSpecialBlocks(writeEl);
+    renderMath();
+    addHeadingAnchors();
+    addSectionCarets();
+    addCodeCopyButtons();
+    applyCjkSpacing();
+    restoreSectionFolds();
+    buildOutline();
+    processTocPlaceholder();
+    collectFocusBlocks();
+
+    // 登记缓存条目（container 在切走时由 parkCurrentDoc 填充）。要赶在 updateFooter 之前：
+    // 状态栏字数会记在条目上，切回这篇文档时直接沿用
+    deleteDocCache(p);
+    docCache.set(p, { container: null, revision: res.revision, dark: isDark(),
+      content: res.content, outline: outlineItems, outlineTotal, count: docTextStat });
+    docCacheChars += res.content.length;
+    evictDocCache();
+
+    syncActiveMdUI();
+    if (!searchHit && !findBarEl.hidden) doSearch(findInput.value);
+
+    renderMermaidAll();
+    renderMarkmaps();
     applyScrollTarget();
     if (searchHit) showCrossSearchHit(searchHit);
-    else if (!findBarEl.hidden) doSearch(findInput.value);
-    // 上次画图没画完就切走了（或者切走时还没轮到）：把没画的接着画，画过的原样保留
-    if (!writeEl.hidden
-      && writeEl.querySelector('.md-mermaid:not([data-processed]), .md-markmap:not([data-mm-done])')) {
-      renderPendingDiagrams();
-    }
-    return;
+
+    // 图片加载后高度变化，未滚动前重新对齐
+    $$('img', writeEl).forEach((img) => {
+      if (!img.complete) {
+        img.addEventListener('load', () => { if (seq === renderSeq) applyScrollTarget(); }, { once: true });
+      }
+    });
+  } finally {
+    if (renderingFile === p) renderingFile = null;
   }
-
-  // ---------- 常规渲染 ----------
-  // 含公式的文档先确保 KaTeX 就绪再切换 DOM/状态，避免异步中断导致界面留白与状态不一致
-  await pipeline.ensureKatex(res.content);
-  if (seq !== renderSeq) return;
-  parkCurrentDoc();
-  pipeline.resetTableSort();
-  userInteracted = false;
-  currentFile = p;
-  currentDir = nrmPath(res.dir);
-  rawContent = res.content;
-  resetSlugs();
-  clearSearch();
-
-  const { meta, body } = extractFrontMatter(res.content);
-  const tokens = md.parse(preprocessMath(body), {});
-  const content = sanitizeHtml(md.renderer.render(tokens, md.options, {}), currentDir);
-  // 记录每个标题在源文件里的行号（供大纲右键"复制整节源码"精确定位）
-  const lineOffset = res.content.slice(0, res.content.length - body.length).split('\n').length - 1;
-  const headingLines = [];
-  tokens.forEach((t) => { if (t.type === 'heading_open' && t.map) headingLines.push(lineOffset + t.map[0]); });
-  if (meta) {
-    const pre = document.createElement('pre');
-    pre.className = 'md-meta-block';
-    const code = document.createElement('code');
-    code.textContent = meta;
-    pre.append(code);
-    content.prepend(pre);
-  }
-  for (const img of $$('img', content)) {
-    img.addEventListener('error', () => img.classList.add('md-img-error'), { once: true });
-  }
-  const headingEls = $$('h1, h2, h3, h4, h5, h6', content).filter((h) => h.id);
-  // 数量对不上说明正文里有手写的 <hN> 标签，行号不可靠，不记录
-  if (headingEls.length === headingLines.length) {
-    headingEls.forEach((h, i) => { h.dataset.line = String(headingLines[i]); });
-  }
-  writeEl.replaceChildren(content);
-  applyImageSizes();
-  enhanceTables();
-  applyCallouts();
-  pipeline.unwrapSpecialBlocks(writeEl);
-  renderMath();
-  addHeadingAnchors();
-  addSectionCarets();
-  addCodeCopyButtons();
-  applyCjkSpacing();
-  restoreSectionFolds();
-  buildOutline();
-  processTocPlaceholder();
-  collectFocusBlocks();
-
-  // 登记缓存条目（container 在切走时由 parkCurrentDoc 填充）。要赶在 updateFooter 之前：
-  // 状态栏字数会记在条目上，切回这篇文档时直接沿用
-  deleteDocCache(p);
-  docCache.set(p, { container: null, revision: res.revision, dark: isDark(),
-    content: res.content, outline: outlineItems, outlineTotal, count: docTextStat });
-  evictDocCache();
-
-  syncActiveMdUI();
-  if (!searchHit && !findBarEl.hidden) doSearch(findInput.value);
-
-  renderMermaidAll();
-  renderMarkmaps();
-  applyScrollTarget();
-  if (searchHit) showCrossSearchHit(searchHit);
-
-  // 图片加载后高度变化，未滚动前重新对齐
-  $$('img', writeEl).forEach((img) => {
-    if (!img.complete) {
-      img.addEventListener('load', () => { if (seq === renderSeq) applyScrollTarget(); }, { once: true });
-    }
-  });
 }
 
 // ---------- PDF（pdf.js 组件版查看器；只取 stat，文件由 mdr://local 整体 fetch） ----------
@@ -993,64 +1015,71 @@ const pdfHost = {
 async function renderPdf(p, anchor = null) {
   const seq = ++renderSeq;
   requestedFile = p;
-  try { if ('speechSynthesis' in window) speechSynthesis.cancel(); } catch {}
-  // 查看器样式和取 stat 并行加载，都在显示 PDF 区域之前完成（避免样式未就位时闪一帧）
-  const [res] = await Promise.all([mdr.pdfInfo(p), loadPdfStyles()]);
-  if (seq !== renderSeq) return;
-  requestedFile = null;
-  if (!res.ok) {
-    showToast(`文件无法读取或已删除：${fileName(p)}`);
-    if (openTabs.includes(p)) closeTab(p);
-    return;
+  renderingFile = p;
+  try {
+    try { if ('speechSynthesis' in window) speechSynthesis.cancel(); } catch {}
+    // 查看器样式和取 stat 并行加载，都在显示 PDF 区域之前完成（避免样式未就位时闪一帧）
+    const [res] = await Promise.all([mdr.pdfInfo(p), loadPdfStyles()]);
+    if (seq !== renderSeq) return;
+    requestedFile = null;
+    if (!res.ok) {
+      showToast(`文件无法读取或已删除：${fileName(p)}`);
+      if (openTabs.includes(p)) closeTab(p);
+      return;
+    }
+    if (present.isActive()) exitPresent();
+    mdr.activateTab(p);
+    // 从 md 切过来：先把正文停进缓存，再切换内容区（切回时零重绘）
+    if (activeKind !== 'pdf') parkCurrentDoc();
+    pipeline.resetTableSort();
+    focusBlocks = [];
+    outlineItems = [];
+    activeKind = 'pdf';
+    userInteracted = false;
+    currentFile = p;
+    currentDir = nrmPath(res.dir);
+    rawContent = null;
+    pendingAnchor = null;
+    sourceMode = false; // 源码模式对 PDF 无意义；回到 md 时按渲染视图显示
+    sourceViewEl.replaceChildren(); // 隐藏不等于释放：大文档的着色 DOM 别留在 PDF 期间占内存
+    currentHighlights = []; // PDF 没有高亮摘录，命令面板 @ 不应再列上一篇 md 的
+    clearSearch();
+    welcomeEl.classList.remove('show');
+    writeEl.hidden = true;
+    sourceViewEl.hidden = true;
+    contentWrap.hidden = true; // md 的滚动容器整体让位（否则它会占着 flex 空间把 PDF 挤到底部）
+    pdfBoxEl.hidden = false;
+    pdfToolbarEl.hidden = false;
+    document.title = fileName(p);
+    titlebarTitleEl.textContent = fileName(p);
+    titlebarTitleEl.title = p;
+    crumbEl.hidden = true; // 面包屑是 md 的标题链，PDF 不适用
+    const view = await getPdfView();
+    if (seq !== renderSeq) return;
+    const savedTop = scrollMemory.get(p) ?? (cfg && cfg.readPositions ? cfg.readPositions[p] : 0) ?? 0;
+    const info = await view.open(p, { revision: res.revision }, pdfHost, {
+      scrollTop: savedTop, anchorPage: parsePdfAnchor(anchor),
+    });
+    if (seq !== renderSeq) return;
+    pdfPage = info?.page || 0;
+    pdfPages = info?.pages || 0;
+    // PDF 的"大纲" = 书签：复用大纲面板的行/键盘导航/过滤，右侧显示页码
+    outlineItems = (info?.outline || []).map((it, i) => ({
+      id: it.id, level: it.level, text: it.text, page: it.page, el: null, words: 0, hasChildren: it.hasChildren, end: i + 1, pdf: true,
+    }));
+    outlineSel = null;
+    pdfOutlinePinned = null;
+    renderOutline();
+    updateFooter();
+    if (!findBarEl.hidden) doSearch(findInput.value);
+    ensureVisibleInTree(p);
+    syncTreeActive(p);
+    if (!openTabs.includes(p)) openTabs.push(p);
+    updateTabBar();
+    updateLinksPanel();
+  } finally {
+    if (renderingFile === p) renderingFile = null;
   }
-  if (present.isActive()) exitPresent();
-  mdr.activateTab(p);
-  // 从 md 切过来：先把正文停进缓存，再切换内容区（切回时零重绘）
-  if (activeKind !== 'pdf') parkCurrentDoc();
-  pipeline.resetTableSort();
-  focusBlocks = [];
-  outlineItems = [];
-  activeKind = 'pdf';
-  userInteracted = false;
-  currentFile = p;
-  currentDir = nrmPath(res.dir);
-  rawContent = null;
-  pendingAnchor = null;
-  sourceMode = false; // 源码模式对 PDF 无意义；回到 md 时按渲染视图显示
-  clearSearch();
-  welcomeEl.classList.remove('show');
-  writeEl.hidden = true;
-  sourceViewEl.hidden = true;
-  contentWrap.hidden = true; // md 的滚动容器整体让位（否则它会占着 flex 空间把 PDF 挤到底部）
-  pdfBoxEl.hidden = false;
-  pdfToolbarEl.hidden = false;
-  document.title = fileName(p);
-  titlebarTitleEl.textContent = fileName(p);
-  titlebarTitleEl.title = p;
-  crumbEl.hidden = true; // 面包屑是 md 的标题链，PDF 不适用
-  const view = await getPdfView();
-  if (seq !== renderSeq) return;
-  const savedTop = scrollMemory.get(p) ?? (cfg && cfg.readPositions ? cfg.readPositions[p] : 0) ?? 0;
-  const info = await view.open(p, { revision: res.revision }, pdfHost, {
-    scrollTop: savedTop, anchorPage: parsePdfAnchor(anchor),
-  });
-  if (seq !== renderSeq) return;
-  pdfPage = info?.page || 0;
-  pdfPages = info?.pages || 0;
-  // PDF 的"大纲" = 书签：复用大纲面板的行/键盘导航/过滤，右侧显示页码
-  outlineItems = (info?.outline || []).map((it, i) => ({
-    id: it.id, level: it.level, text: it.text, page: it.page, el: null, words: 0, hasChildren: it.hasChildren, end: i + 1, pdf: true,
-  }));
-  outlineSel = null;
-  pdfOutlinePinned = null;
-  renderOutline();
-  updateFooter();
-  if (!findBarEl.hidden) doSearch(findInput.value);
-  ensureVisibleInTree(p);
-  syncTreeActive(p);
-  if (!openTabs.includes(p)) openTabs.push(p);
-  updateTabBar();
-  updateLinksPanel();
 }
 
 // 从 PDF 切回 md / 欢迎页：收起查看器（canvas 交给 pdf-view 释放）
@@ -1206,7 +1235,7 @@ function closeTabs(paths) {
     if (idx === -1) continue;
     if (p === currentFile) { closedCurrent = true; fallbackIdx = idx; }
     openTabs.splice(idx, 1);
-    if (p === requestedFile) { renderSeq++; requestedFile = null; }
+    if (p === requestedFile || p === renderingFile) { renderSeq++; requestedFile = null; }
     mdr.closeTab(p);
     closedTabs.push(p);
     if (closedTabs.length > 12) closedTabs.shift();
@@ -1230,6 +1259,8 @@ function closeTabs(paths) {
     renderOutline(); // 清掉上一份文档的大纲和面包屑
     writeEl.hidden = true;
     sourceViewEl.hidden = true;
+    sourceViewEl.replaceChildren(); // 释放隐藏源码 DOM
+    currentHighlights = []; // 欢迎页没有当前文档，@ 高亮列表应清空
     welcomeEl.classList.add('show');
     footerEl.hidden = true;
     document.title = 'MDReader';
@@ -1568,6 +1599,7 @@ function toggleFindBar(force) {
     findInput.select();
     doSearch(findInput.value);
   } else {
+    clearTimeout(findDebounce); // 关掉搜索栏后，120ms 防抖里排着的搜索不应再执行
     clearSearch();
   }
 }
@@ -1897,6 +1929,8 @@ const splitView = createSplitView({
   fileKind,
   fileName,
   readFile: (p) => mdr.readFile(p),
+  watchSplit: (p) => mdr.watchSplit(p),
+  unwatchSplit: (p) => mdr.unwatchSplit(p),
   getCurrentFile: () => currentFile,
   openMarkdown,
   showToast,
@@ -2049,7 +2083,7 @@ function updateFooterProgress() {
 // ---------- 源代码模式（⌘/，带语法着色，位置保持——同 Typora） ----------
 function setSourceMode(on, refreshFind = true) {
   if (activeKind === 'pdf') return; // 源码模式只对 md 有意义
-  if (on && !rawContent) return;
+  if (on && rawContent === null) return; // 空文件（''）也是合法文档，可以进源码模式；null 才是没有文档
   // 两种视图的长度不同，按"读到了全文的百分之多少"把阅读位置带过去（同 Typora）
   const maxBefore = contentWrap.scrollHeight - contentWrap.clientHeight;
   const frac = maxBefore > 0 ? contentWrap.scrollTop / maxBefore : 0;
@@ -2610,6 +2644,12 @@ mdr.on('ann:highlight', () => addSelectionHighlight());
 mdr.on('ann:remove', (id) => removeHighlightById(id));
 mdr.on('open:folder', (p) => setTreeRoot(p));
 mdr.on('open:error', (msg) => showToast(msg));
+mdr.on('toast', (msg) => showToast(msg)); // 成功类提示与错误通道分开（导出、导入主题等）
+// 主进程在 addRecent 后广播：欢迎页「最近打开」和快速打开的最近排序在本次会话内即时更新
+mdr.on('recent:changed', (list) => {
+  if (cfg) cfg.recent = Array.isArray(list) ? list : [];
+  renderRecentChips();
+});
 mdr.on('tree:refresh', () => {
   dirCache.clear();
   mdIndexCache.clear();
@@ -2645,7 +2685,8 @@ mdr.on('file:changed', (p, removed) => {
   if (removed) { closeTab(p); return; }
   if (p !== currentFile || (requestedFile && requestedFile !== p)) return;
   scrollMemory.set(p, activeScroller().scrollTop);
-  renderFile(p, pendingAnchor);
+  // 用户已经滚动离开锚点的话，外部变更重渲染恢复滚动位置，而不是跳回旧锚点
+  renderFile(p, userInteracted ? null : pendingAnchor);
 });
 mdr.on('menu:toggle-sidebar', (visible) => {
   const show = visible !== undefined ? visible : sidebarEl.classList.contains('collapsed');

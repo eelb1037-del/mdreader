@@ -254,6 +254,13 @@ function createLinkTargetResolver(files) {
   };
 }
 
+// 代码围栏关闭行：同字符、长度不短于开围栏，后面只能跟空白
+// （```foo 带 info 串，按 CommonMark 不是关闭符；用于"复制整节源码"判断章节终点）
+function isFenceClose(line, fence) {
+  const m = /^\s{0,3}(`{3,}|~{3,})\s*$/.exec(String(line || ''));
+  return !!m && !!fence && m[1][0] === fence[0] && m[1].length >= fence.length;
+}
+
 // ---------- 标题锚点 slug ----------
 // slugBase：把标题文字变成 slug 基底；uniqueSlug：在 used 集合上去重并登记
 function slugBase(s) {
@@ -369,6 +376,7 @@ module.exports = {
   localAttachment,
   buildNeedleRegex,
   createLinkTargetResolver,
+  isFenceClose,
   slugBase,
   uniqueSlug,
   anchorAt,

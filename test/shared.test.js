@@ -5,7 +5,7 @@ const {
   preprocessMath, inlineMathEnd, contentHasMath, extractFrontMatter, countText,
   localHref, decodePart, externalLink, mediaType, localAttachment,
   buildNeedleRegex, createLinkTargetResolver, slugBase, uniqueSlug,
-  fileKind, parsePdfAnchor,
+  fileKind, parsePdfAnchor, isFenceClose,
 } = require('../src/lib/shared.cjs');
 
 test('fileKind：md / pdf（大小写不敏感）/ 其他返回 null', () => {
@@ -163,4 +163,16 @@ test('slugBase / uniqueSlug：清理特殊字符与去重', () => {
   assert.equal(uniqueSlug('a', used), 'a');
   assert.equal(uniqueSlug('a', used), 'a-1');
   assert.equal(uniqueSlug('a', used), 'a-2');
+});
+
+test('isFenceClose：关闭行同字符、长度足够、只跟空白；带 info 的 ```foo 不是关闭符', () => {
+  assert.equal(isFenceClose('```', '```'), true);
+  assert.equal(isFenceClose('  ```  ', '```'), true);      // 尾随空白允许
+  assert.equal(isFenceClose('````', '```'), true);         // 更长可以关
+  assert.equal(isFenceClose('```', '````'), false);        // 更短不能关
+  assert.equal(isFenceClose('```js', '```'), false);       // info 串 = 代码内容
+  assert.equal(isFenceClose('~~~', '```'), false);         // 字符要一致
+  assert.equal(isFenceClose('~~~', '~~~'), true);
+  assert.equal(isFenceClose('# 标题', '```'), false);
+  assert.equal(isFenceClose('', '```'), false);
 });

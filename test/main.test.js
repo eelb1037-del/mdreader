@@ -471,6 +471,49 @@ test('反链索引与跨文件搜索增量缓存命中且文件修改后自动�
   assert.equal(s3.results.length, 0);
 });
 
+test('多文件拖放全部打开，并广播最近文件变化', async (t) => {
+  const { dir, paths } = await fixtures(t);
+  const main = await loadMain(t, dir);
+  const [win] = main.windows;
+  await main.ready(win);
+  const opened = await main.invoke(win, 'app:drop', paths);
+  assert.equal(opened, true);
+  assert.deepEqual(win.messages.filter(([ch]) => ch === 'open:path').map(([, p]) => p), paths);
+  // addRecent 后渲染层要收到 recent:changed（欢迎页/快速打开的最近排序会话内更新）
+  const recentMsgs = win.messages.filter(([ch]) => ch === 'recent:changed');
+  assert.ok(recentMsgs.length > 0);
+  assert.deepEqual(recentMsgs.at(-1)[1][0], paths.at(-1));
+  win.close();
+});
+
+test('多窗口逐一关闭：先关的窗口标签也进入会话记录', async (t) => {
+  const { dir, paths: [a, b, startup] } = await fixtures(t);
+  const main = await loadMain(t, dir);
+  const [first] = main.windows;
+  await main.ready(first);
+  await main.invoke(first, 'app:drop', [a, b]);
+  await main.invoke(first, 'app:newWindow');
+  const second = main.windows[1];
+  await main.ready(second);
+  await main.invoke(second, 'app:drop', [startup]);
+  first.close();
+  second.close();
+  const cfg = await main.config();
+  assert.deepEqual(cfg.lastSessions.map((s) => s.tabs), [[a, b], [startup]]);
+});
+
+test('分屏监听只订阅变更，不进入会话恢复的标签列表', async (t) => {
+  const { dir, paths: [a, b] } = await fixtures(t);
+  const main = await loadMain(t, dir);
+  const [win] = main.windows;
+  await main.ready(win);
+  await main.invoke(win, 'app:drop', [a]);
+  assert.equal(await main.invoke(win, 'app:watchSplit', b), true);
+  win.close();
+  const cfg = await main.config();
+  assert.deepEqual(cfg.lastSessions.map((s) => s.tabs), [[a]]);
+});
+
 // 进程退出前核对：本文件建过的临时目录一个都没留下。用例都跑完之后才触发的东西（迟到的定时器、
 // 没关掉的文件监听）在这里才暴露得出来——以前「最近文件」变化后延迟重建菜单的定时器就会把已经
 // 清理掉的目录重新建出来，每跑一次留下三四个空目录

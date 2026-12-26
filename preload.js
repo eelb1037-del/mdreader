@@ -33,6 +33,8 @@ const SAFE_EVENTS = new Set([
   'ann:highlight',
   'ann:remove',
   'sys:theme-changed',
+  'recent:changed',
+  'toast',
 ]);
 
 window.addEventListener('drop', (event) => {
@@ -54,6 +56,9 @@ contextBridge.exposeInMainWorld('mdr', {
   searchFolder: (root, query, opts) => ipcRenderer.invoke('fs:searchFolder', root, query, opts),
   linkIndex: (root) => ipcRenderer.invoke('fs:linkIndex', root),
   watchTree: (p) => ipcRenderer.invoke('app:watchTree', p),
+  // 分屏文档的变更监听（只收 file:changed，不影响标签/会话恢复）
+  watchSplit: (p) => ipcRenderer.invoke('app:watchSplit', p),
+  unwatchSplit: (p) => ipcRenderer.invoke('app:unwatchSplit', p),
   openPath: (p, anchor, request) => ipcRenderer.invoke('app:openPath', p, anchor, request),
   openRecent: (p, request) => ipcRenderer.invoke('app:openRecent', p, request),
   orderTabs: (tabs) => ipcRenderer.invoke('app:orderTabs', tabs),

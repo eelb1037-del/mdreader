@@ -228,7 +228,9 @@ const SKIP_DIRS = new Set(['node_modules', '.git', 'dist-out', 'target', '.venv'
 // 文件监听按路径共享。轮询文件状态可以识别编辑器的原子保存。
 const fileWatchers = new Map();
 
-function watchFile(p, win) {
+// bucket：跟踪路径的集合。标签页用 state.files（会话快照据此生成），
+// 分屏文档用 state.splitFiles——分屏也要收 file:changed，但不能混进会话恢复的标签列表
+function watchFile(p, win, bucket = null) {
   let record = fileWatchers.get(p);
   if (!record) {
     const subscribers = new Set();
@@ -242,13 +244,13 @@ function watchFile(p, win) {
     fileWatchers.set(p, record);
   }
   record.subscribers.add(win);
-  windowStates.get(win).files.add(p);
+  (bucket || windowStates.get(win).files).add(p);
 }
 
-function unwatchFile(p, win) {
+function unwatchFile(p, win, bucket = null) {
   const record = fileWatchers.get(p);
   if (!record) return;
-  windowStates.get(win).files.delete(p);
+  (bucket || windowStates.get(win).files).delete(p);
   record.subscribers.delete(win);
   if (!record.subscribers.size) {
     fs.unwatchFile(p, record.onChange);
@@ -326,6 +328,8 @@ function addRecent(p) {
   cfg.recent = [p, ...cfg.recent.filter((x) => x !== p)].slice(0, 15);
   saveCfg();
   scheduleMenuRebuild();
+  // 渲染层只在启动时读过一次 recent：欢迎页「最近打开」和快速打开的最近排序要跟上本次会话
+  sendAll('recent:changed', cfg.recent);
 }
 // 菜单和程序坞菜单的重建挪到下一拍：打开文件时（尤其是带着启动文件冷启动）渲染层正等着打开事件，
 // 而建菜单要读主题目录、建整棵菜单树，同步做会把它往后推几毫秒。连续打开多个文件也只重建一次
@@ -743,6 +747,9 @@ function windowBackgroundColor() {
 }
 
 let quitting = false;
+// 本次运行里逐个关掉的窗口快照：逐一关窗时先关的窗口也要进会话记录，
+// 否则全部关完后 lastSessions 只剩最后关的那个窗口
+let closedSessionArchive = [];
 
 function savedSessions() {
   if (Array.isArray(cfg.lastSessions)) return cfg.lastSessions;
@@ -809,7 +816,7 @@ function createWindow({ initialSession = null, startupPaths = [], background = f
   const base = initialSession?.bounds || (wins.size ? null : cfg.bounds) || {};
   const ses = session.fromPartition(`mdreader-${randomUUID()}`, { cache: false });
   const state = { access: createLocalAccess(), ready: false, pending: [], files: new Set(),
-    activeFile: null, initialSession, startupPaths, restoring: true,
+    splitFiles: new Set(), activeFile: null, initialSession, startupPaths, restoring: true,
     readyToShow: false, revealOnShow: startupPaths.length > 0 };
   ses.protocol.handle('mdr', (req) => mdrHandler(req, ses, state.access));
   ses.webRequest.onBeforeRequest({ urls: ['http://*/*', 'https://*/*', 'ws://*/*', 'wss://*/*'] },
@@ -852,11 +859,19 @@ function createWindow({ initialSession = null, startupPaths = [], background = f
   win.webContents.on('will-frame-navigate', (e) => e.preventDefault());
   win.webContents.on('will-attach-webview', (e) => e.preventDefault());
   win.on('close', () => {
-    if (!quitting && wins.size === 1) saveSessions([win]);
+    if (quitting) return;
+    const closed = windowSnapshot(win);
+    const others = [...wins.values()].filter((w) => w !== win).map(windowSnapshot);
+    closedSessionArchive.push(closed);
+    // 已归档的关闭窗口 + 其余还开着的窗口 + 本窗口：逐一关窗时先关的标签不丢
+    cfg.lastSessions = [...closedSessionArchive.slice(0, -1), ...others, closed];
+    cfg.bounds = cfg.lastSessions.at(-1)?.bounds || cfg.bounds;
+    saveCfg();
   });
   win.on('closed', () => {
     wins.delete(wcId);
     for (const p of state.files) unwatchFile(p, win);
+    for (const p of state.splitFiles) unwatchFile(p, win, state.splitFiles);
     state.stopTree?.();
     ses.protocol.unhandle('mdr');
     ses.webRequest.onBeforeRequest(null);
@@ -1389,10 +1404,13 @@ function registerIpc() {
   handle('app:openPath', (win, p, anchor, request) => openPath(p, win, { scoped: true, anchor, request }));
   handle('app:openRecent', (win, p, request) => cfg.recent.includes(p) && openPath(p, win, { request }));
   handle('app:drop', async (win, paths) => {
+    // 多选拖入要全部打开：第一个成功就返回会把其余文件悄悄丢掉
+    let opened = false;
     for (const p of paths) {
-      if (await openPath(p, win)) return true;
+      if (win.isDestroyed()) break;
+      if (await openPath(p, win)) opened = true;
     }
-    return false;
+    return opened;
   });
   handle('app:activateTab', (win, p) => {
     const state = windowStates.get(win);
@@ -1404,6 +1422,18 @@ function registerIpc() {
     return true;
   });
   handle('app:closeTab', (win, p) => unwatchFile(p, win));
+  // 分屏文档的监听：只订阅 file:changed，不进 state.files（否则会被会话恢复当成标签打开）
+  handle('app:watchSplit', async (win, p) => {
+    const state = windowStates.get(win);
+    if (!absolutePath(p) || !isMd(p)) return false;
+    if (!await resolve(win, p) || win.isDestroyed()) return false;
+    watchFile(nrm(p), win, state.splitFiles);
+    return true;
+  });
+  handle('app:unwatchSplit', (win, p) => {
+    unwatchFile(p, win, windowStates.get(win).splitFiles);
+    return true;
+  });
   handle('app:orderTabs', (win, order) => {
     if (!Array.isArray(order)) return;
     const state = windowStates.get(win);
@@ -1638,6 +1668,8 @@ if (!gotLock) {
   });
   app.on('before-quit', () => {
     quitting = true;
+    // 整体退出只恢复退出时还开着的窗口：退出前已主动关掉的窗口不再带回来
+    closedSessionArchive = [];
     const windows = [...wins.values()];
     const focused = BrowserWindow.getFocusedWindow();
     if (focused && windows.includes(focused)) {
