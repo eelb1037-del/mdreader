@@ -1,7 +1,7 @@
 {
   "name": "mdreader",
   "productName": "MDReader",
-  "version": "1.5.3",
+  "version": "1.5.4",
   "private": true,
   "description": "Typora 风格的本地 Markdown 阅读器",
   "main": "main.js",
