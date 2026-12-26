@@ -250,7 +250,10 @@ function watchFile(p, win, bucket = null) {
 function unwatchFile(p, win, bucket = null) {
   const record = fileWatchers.get(p);
   if (!record) return;
-  (bucket || windowStates.get(win).files).delete(p);
+  const state = windowStates.get(win);
+  (bucket || state.files).delete(p);
+  // 同一篇可能同时开在标签和分屏里:关掉其中一处,另一处还开着就继续监听
+  if (state.files.has(p) || state.splitFiles.has(p)) return;
   record.subscribers.delete(win);
   if (!record.subscribers.size) {
     fs.unwatchFile(p, record.onChange);
@@ -794,7 +797,12 @@ function restoreWindows(startupPaths = []) {
   const sessions = savedSessions();
   if (!sessions.length) return createWindow({ startupPaths });
   for (const initialSession of sessions.slice(0, -1)) createWindow({ initialSession, background: true });
-  return createWindow({ initialSession: sessions.at(-1), startupPaths });
+  const win = createWindow({ initialSession: sessions.at(-1), startupPaths });
+  // 记录下来的会话现在都重新开成了窗口,归档清空:这些窗口以后关掉时会各自再进一次归档。
+  // 不清的话,「关掉全部窗口 → 点程序坞图标恢复 → 再关掉」每来一轮,归档里的同一条会话就多一份,
+  // 恢复出来的窗口数翻倍
+  closedSessionArchive = [];
+  return win;
 }
 
 // 系统传来的文档打开请求是用户主动操作，即使应用被隐藏也应前置窗口。
@@ -1447,7 +1455,7 @@ function registerIpc() {
     return true;
   });
   handle('app:unwatchSplit', (win, p) => {
-    unwatchFile(p, win, windowStates.get(win).splitFiles);
+    unwatchFile(nrm(p), win, windowStates.get(win).splitFiles); // 与 watchSplit 用同一个规范化的键
     return true;
   });
   handle('app:orderTabs', (win, order) => {

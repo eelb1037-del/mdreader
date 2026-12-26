@@ -696,6 +696,9 @@ function processTocPlaceholder() {
 
 // 只在正文里找目标（文档里某个标题的 id 可能和界面元素的 id 重名，如 "outline"）
 function scrollToHeading(id, smooth) {
+  // 只有「按锚点自动对齐」(applyScrollTarget)传 false。其余都是用户主动跳转:跳走之后,
+  // 图表画完、图片加载触发的再次对齐不能再把页面拽回原来的锚点
+  if (smooth !== false) pendingAnchor = null;
   // PDF：id 是书签项，跳转由 pdf-view 处理（含命名目标与页面坐标）
   if (activeKind === 'pdf') {
     // 钉住后立即刷新：目标页就是当前页时不会触发 pagechanging，否则点击行得不到高亮

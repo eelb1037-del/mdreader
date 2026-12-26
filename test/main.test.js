@@ -66,7 +66,8 @@ async function loadMain(t, dir, argv = [], platform = process.platform) {
     show() { this.actions.push('show'); }
     focus() { focused = this; this.actions.push('focus'); }
     getNormalBounds() { return { x: 0, y: 0, width: this.options.width, height: this.options.height }; }
-    close() { this.emit('close'); this.destroyed = true; this.emit('closed'); }
+    // 关掉之后它就不再是聚焦窗口（和真实的行为一致）：程序坞图标那一步据此判断「没有窗口了，该恢复会话」
+    close() { this.emit('close'); this.destroyed = true; if (focused === this) focused = null; this.emit('closed'); }
   }
   const electron = {
     app, BrowserWindow, protocol, nativeTheme: new EventEmitter(),
@@ -512,6 +513,47 @@ test('分屏监听只订阅变更，不进入会话恢复的标签列表', async
   win.close();
   const cfg = await main.config();
   assert.deepEqual(cfg.lastSessions.map((s) => s.tabs), [[a]]);
+});
+
+test('关掉全部窗口、点程序坞图标恢复、再关掉：会话条数不增长', async (t) => {
+  // 回归:逐一关窗时关掉的窗口会进归档。恢复出来的窗口再关一次又进一遍,同一条会话就越积越多
+  const { dir, paths: [a, b] } = await fixtures(t);
+  const main = await loadMain(t, dir);
+  const [first] = main.windows;
+  await main.ready(first);
+  await main.invoke(first, 'app:drop', [a, b]);
+  const open = () => main.windows.filter((w) => !w.isDestroyed());
+  for (let round = 1; round <= 3; round++) {
+    for (const w of open()) w.close();
+    const cfg = await main.config();
+    assert.deepEqual(cfg.lastSessions.map((s) => s.tabs), [[a, b]], `第 ${round} 轮全部关掉后`);
+    main.app.emit('activate'); // 程序坞图标:没有窗口时恢复上次的会话
+    await new Promise((r) => setImmediate(r));
+    assert.equal(open().length, 1, `第 ${round} 轮恢复出来的窗口数`);
+    for (const w of open()) await main.ready(w);
+  }
+});
+
+test('同一篇同时开在标签和分屏里：关掉一处，另一处还在监听外部修改', async (t) => {
+  // 回归:监听的订阅按窗口记,关掉分屏时把订阅一并退了,标签页就收不到 file:changed
+  const nodeFs = require('node:fs');
+  const unwatched = [];
+  const originalUnwatch = nodeFs.unwatchFile;
+  nodeFs.unwatchFile = function (p, ...rest) { unwatched.push(p); return originalUnwatch.call(nodeFs, p, ...rest); };
+  t.after(() => { nodeFs.unwatchFile = originalUnwatch; });
+  const { dir, paths: [a, b] } = await fixtures(t);
+  const main = await loadMain(t, dir);
+  const [win] = main.windows;
+  await main.ready(win);
+  await main.invoke(win, 'app:drop', [a, b]);
+  assert.equal(await main.invoke(win, 'app:watchSplit', a), true);
+  assert.equal(await main.invoke(win, 'app:watchSplit', b), true);
+  assert.equal(await main.invoke(win, 'app:unwatchSplit', a), true); // 分屏关了,a 的标签还开着
+  await main.invoke(win, 'app:closeTab', b);                          // 标签关了,b 的分屏还开着
+  assert.deepEqual(unwatched, []);
+  assert.equal(await main.invoke(win, 'app:unwatchSplit', b), true); // 分屏也关了:b 这才停止监听
+  await main.invoke(win, 'app:closeTab', a);                          // 标签也关了:a 这才停止监听
+  assert.deepEqual(unwatched.sort(), [a, b].sort());
 });
 
 // 进程退出前核对：本文件建过的临时目录一个都没留下。用例都跑完之后才触发的东西（迟到的定时器、
