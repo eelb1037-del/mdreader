@@ -1938,7 +1938,8 @@ async function renderMarkdownFragment(content, dir) {
   await pipeline.ensureKatex(content);
   const { meta, body } = extractFrontMatter(content);
   const tokens = md.parse(preprocessMath(body), {});
-  const frag = sanitizeHtml(md.renderer.render(tokens, md.options, {}), nrmPath(dir));
+  // 分屏片段不保留标题与脚注的 id，避免常驻在 #split-write 里与主视图同名 id 冲突
+  const frag = sanitizeHtml(md.renderer.render(tokens, md.options, {}), nrmPath(dir), { stripIds: true });
   if (meta) {
     const pre = document.createElement('pre');
     pre.className = 'md-meta-block';

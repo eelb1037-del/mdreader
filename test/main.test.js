@@ -556,6 +556,86 @@ test('同一篇同时开在标签和分屏里：关掉一处，另一处还在�
   assert.deepEqual(unwatched.sort(), [a, b].sort());
 });
 
+test('开着 A 时新建 B 再关掉 B：不把主动关掉的 B 留进会话，后续新建或操作后也不复活', async (t) => {
+  const { dir, paths: [a, b, startup] } = await fixtures(t);
+  const main = await loadMain(t, dir);
+  const [winA] = main.windows;
+  await main.ready(winA);
+  await main.invoke(winA, 'app:drop', [a]);
+  await main.invoke(winA, 'app:newWindow');
+  const winB = main.windows[1];
+  await main.ready(winB);
+  await main.invoke(winB, 'app:drop', [b]);
+  winB.close();
+  // A 仍开着时关掉 B：配置里立刻只剩 A，不带 B
+  assert.deepEqual((await main.config()).lastSessions.map((s) => s.tabs), [[a]]);
+  // 在 A 里继续正常操作后再关掉 A，B 也不会复活
+  await main.invoke(winA, 'app:drop', [startup]);
+  winA.close();
+  assert.deepEqual((await main.config()).lastSessions.map((s) => s.tabs), [[a, startup]]);
+  // 单窗口关掉后新建再关掉，也不会把旧窗口叠进会话
+  const main2 = await loadMain(t, dir);
+  const [w1] = main2.windows;
+  await main2.ready(w1);
+  await main2.invoke(w1, 'app:drop', [a]);
+  w1.close();
+  main2.click('新窗口');
+  const w2 = main2.windows[1];
+  await main2.ready(w2);
+  await main2.invoke(w2, 'app:drop', [b]);
+  w2.close();
+  assert.deepEqual((await main2.config()).lastSessions.map((s) => s.tabs), [[b]]);
+});
+
+test('反链索引：平铺目录超过 1500 篇时正确截断并标 truncated；围栏代码块内嵌套围栏不泄露假链接', async (t) => {
+  const { dir, paths: [a, b] } = await fixtures(t);
+  // 1) 代码围栏嵌套边界：~~~ 里套 ```js 示例，里面的链接不算反链
+  await fs.writeFile(a, ['# A', '', '~~~markdown', '```js', '[demo](b.md)', '[[b]]', '```', '~~~', ''].join('\n'));
+  const main = await loadMain(t, dir, [a]);
+  const [win] = main.windows;
+  await main.ready(win);
+  const idxFence = await main.invoke(win, 'fs:linkIndex', dir);
+  assert.equal(idxFence.ok, true);
+  assert.equal(idxFence.edges.length, 0);
+
+  // 2) 平铺 1505 篇时必须截断在 1500 且 truncated = true
+  const bigDir = await fs.mkdtemp(path.join(os.tmpdir(), 'mdreader-big-'));
+  tempDirs.add(bigDir);
+  const bigCleanups = [];
+  cleanupsByDir.set(bigDir, bigCleanups);
+  t.after(async () => {
+    cleanupsByDir.delete(bigDir);
+    for (const fn of bigCleanups) fn();
+    await fs.rm(bigDir, { recursive: true, force: true, maxRetries: 3 });
+  });
+  await Promise.all(Array.from({ length: 1505 }, (_, i) => fs.writeFile(path.join(bigDir, `n${i}.md`), '# T')));
+  const mainBig = await loadMain(t, bigDir, [path.join(bigDir, 'n0.md')]);
+  const [winBig] = mainBig.windows;
+  await mainBig.ready(winBig);
+  const idxBig = await mainBig.invoke(winBig, 'fs:linkIndex', bigDir);
+  assert.equal(idxBig.ok, true);
+  assert.equal(idxBig.files.length, 1500);
+  assert.equal(idxBig.truncated, true);
+});
+
+test('分屏监听竞态：watchSplit 尚未完成时立即 unwatchSplit，不留下泄漏的文件监听', async (t) => {
+  const nodeFs = require('node:fs');
+  const watched = [];
+  const originalWatch = nodeFs.watchFile;
+  nodeFs.watchFile = function (p, ...rest) { watched.push(p); return originalWatch.call(nodeFs, p, ...rest); };
+  t.after(() => { nodeFs.watchFile = originalWatch; });
+  const { dir, paths: [a, b] } = await fixtures(t);
+  const main = await loadMain(t, dir, [a]);
+  const [win] = main.windows;
+  await main.ready(win);
+  watched.length = 0;
+  // 先发起异步 watchSplit（不 await），紧接着立刻 unwatchSplit
+  const pendingWatch = main.invoke(win, 'app:watchSplit', b);
+  await main.invoke(win, 'app:unwatchSplit', b);
+  assert.equal(await pendingWatch, false);
+  assert.deepEqual(watched, []);
+});
+
 // 进程退出前核对：本文件建过的临时目录一个都没留下。用例都跑完之后才触发的东西（迟到的定时器、
 // 没关掉的文件监听）在这里才暴露得出来——以前「最近文件」变化后延迟重建菜单的定时器就会把已经
 // 清理掉的目录重新建出来，每跑一次留下三四个空目录

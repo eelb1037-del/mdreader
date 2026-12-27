@@ -6,7 +6,7 @@ const url = require('url');
 const { randomUUID } = require('node:crypto');
 const { absolutePath, within, createLocalAccess } = require('./local-access');
 // 与渲染层、测试三方共用的纯函数库（见 src/lib/shared.cjs）
-const { externalLink, mediaType, localAttachment, createLinkTargetResolver, buildNeedleRegex, fileKind } = require('./src/lib/shared.cjs');
+const { externalLink, mediaType, localAttachment, createLinkTargetResolver, buildNeedleRegex, fileKind, isFenceClose } = require('./src/lib/shared.cjs');
 const { Readable } = require('node:stream');
 const { createInterface } = require('node:readline');
 const { version: APP_VERSION } = require('./package.json');
@@ -296,6 +296,7 @@ function targetWindow(explicit) {
 
 async function openPath(rawPath, explicitWin, { scoped = false, anchor = null, request = null } = {}) {
   if (explicitWin?.isDestroyed()) return false;
+  clearClosedArchive();
   const win = targetWindow(explicitWin) || createWindow();
   const state = windowStates.get(win);
   const p = absolutePath(rawPath);
@@ -750,9 +751,12 @@ function windowBackgroundColor() {
 }
 
 let quitting = false;
-// 本次运行里逐个关掉的窗口快照：逐一关窗时先关的窗口也要进会话记录，
-// 否则全部关完后 lastSessions 只剩最后关的那个窗口
+// 短时间内连续逐一关窗时的临时归档（仅在全部窗口都关完时写入 lastSessions）：
+// 还有其它窗口开着时关掉某个窗口，只保留剩余开着的窗口；一旦有新建窗口、开文件或切标签等正常操作即清空，
+// 避免日常工作中早就主动关掉的窗口在后续复活
+const CLOSED_ARCHIVE_WINDOW_MS = 10_000;
 let closedSessionArchive = [];
+const clearClosedArchive = () => { closedSessionArchive = []; };
 
 function savedSessions() {
   if (Array.isArray(cfg.lastSessions)) return cfg.lastSessions;
@@ -798,10 +802,7 @@ function restoreWindows(startupPaths = []) {
   if (!sessions.length) return createWindow({ startupPaths });
   for (const initialSession of sessions.slice(0, -1)) createWindow({ initialSession, background: true });
   const win = createWindow({ initialSession: sessions.at(-1), startupPaths });
-  // 记录下来的会话现在都重新开成了窗口,归档清空:这些窗口以后关掉时会各自再进一次归档。
-  // 不清的话,「关掉全部窗口 → 点程序坞图标恢复 → 再关掉」每来一轮,归档里的同一条会话就多一份,
-  // 恢复出来的窗口数翻倍
-  closedSessionArchive = [];
+  clearClosedArchive();
   return win;
 }
 
@@ -821,10 +822,12 @@ function revealWindow(win) {
 }
 
 function createWindow({ initialSession = null, startupPaths = [], background = false } = {}) {
+  // 新建或恢复窗口都意味着进入新的工作状态，不再沿用之前零散关窗留下的归档
+  clearClosedArchive();
   const base = initialSession?.bounds || (wins.size ? null : cfg.bounds) || {};
   const ses = session.fromPartition(`mdreader-${randomUUID()}`, { cache: false });
   const state = { access: createLocalAccess(), ready: false, pending: [], files: new Set(),
-    splitFiles: new Set(), activeFile: null, initialSession, startupPaths, restoring: true,
+    splitFiles: new Set(), splitWatchSeq: 0, activeFile: null, initialSession, startupPaths, restoring: true,
     readyToShow: false, revealOnShow: startupPaths.length > 0 };
   ses.protocol.handle('mdr', (req) => mdrHandler(req, ses, state.access));
   ses.webRequest.onBeforeRequest({ urls: ['http://*/*', 'https://*/*', 'ws://*/*', 'wss://*/*'] },
@@ -868,11 +871,14 @@ function createWindow({ initialSession = null, startupPaths = [], background = f
   win.webContents.on('will-attach-webview', (e) => e.preventDefault());
   win.on('close', () => {
     if (quitting) return;
+    const now = Date.now();
+    closedSessionArchive = closedSessionArchive.filter((entry) => now - entry.at <= CLOSED_ARCHIVE_WINDOW_MS);
     const closed = windowSnapshot(win);
     const others = [...wins.values()].filter((w) => w !== win).map(windowSnapshot);
-    closedSessionArchive.push(closed);
-    // 已归档的关闭窗口 + 其余还开着的窗口 + 本窗口：逐一关窗时先关的标签不丢
-    cfg.lastSessions = [...closedSessionArchive.slice(0, -1), ...others, closed];
+    closedSessionArchive.push({ snapshot: closed, at: now });
+    // 还有其它窗口开着时，本次关窗属于主动关闭单个窗口，只保存剩余开着的窗口；
+    // 只有关掉最后一个窗口时，才把短时间内连续关完的窗口一并归档保存，方便点程序坞恢复
+    cfg.lastSessions = others.length ? others : closedSessionArchive.map((entry) => entry.snapshot);
     cfg.bounds = cfg.lastSessions.at(-1)?.bounds || cfg.bounds;
     saveCfg();
   });
@@ -1243,11 +1249,15 @@ function registerIpc() {
   function extractRawLinks(content) {
     const rawLinks = [];
     const lines = content.split('\n');
-    let inFence = false;
+    let fence = null;
     for (let i = 0; i < lines.length; i++) {
       const line = lines[i];
-      if (/^\s*(`{3,}|~{3,})/.test(line)) inFence = !inFence;
-      if (inFence) continue; // 代码围栏里的链接不计数
+      if (fence) {
+        if (isFenceClose(line, fence)) fence = null;
+        continue; // 代码围栏里的链接不计数
+      }
+      const f = /^\s{0,3}(`{3,}|~{3,})/.exec(line);
+      if (f) { fence = f[1]; continue; }
       for (const m of line.matchAll(/\[\[([^\]\n|]+)(?:\|[^\]\n]*)?\]\]/g)) {
         rawLinks.push({ target: m[1], line: i + 1, text: line.trim().slice(0, 200), wiki: true });
       }
@@ -1378,8 +1388,13 @@ function registerIpc() {
       for (const d of dirents) {
         if (d.name.startsWith('.') || SKIP.has(d.name)) continue;
         const full = nrm(path.join(dir, d.name));
-        if (d.isDirectory()) await walk(full, depth + 1);
-        else if (d.isFile() && isMd(d.name)) files.push(full);
+        if (d.isDirectory()) {
+          if (files.length >= 1500) { truncated = true; return; }
+          await walk(full, depth + 1);
+        } else if (d.isFile() && isMd(d.name)) {
+          if (files.length >= 1500) { truncated = true; return; }
+          files.push(full);
+        }
       }
     }
     await walk(root, 0);
@@ -1439,23 +1454,30 @@ function registerIpc() {
   handle('app:activateTab', (win, p) => {
     const state = windowStates.get(win);
     if (!state.files.has(p)) return false;
+    clearClosedArchive();
     state.activeFile = p;
     cfg.lastFile = p;
     cfg.lastFolder = nrm(state.treeRoot || path.dirname(p));
     saveCfg();
     return true;
   });
-  handle('app:closeTab', (win, p) => unwatchFile(p, win));
+  handle('app:closeTab', (win, p) => {
+    clearClosedArchive();
+    return unwatchFile(nrm(p), win);
+  });
   // 分屏文档的监听：只订阅 file:changed，不进 state.files（否则会被会话恢复当成标签打开）
   handle('app:watchSplit', async (win, p) => {
     const state = windowStates.get(win);
     if (!absolutePath(p) || !isMd(p)) return false;
-    if (!await resolve(win, p) || win.isDestroyed()) return false;
+    const seq = ++state.splitWatchSeq;
+    if (!await resolve(win, p) || win.isDestroyed() || state.splitWatchSeq !== seq) return false;
     watchFile(nrm(p), win, state.splitFiles);
     return true;
   });
   handle('app:unwatchSplit', (win, p) => {
-    unwatchFile(nrm(p), win, windowStates.get(win).splitFiles); // 与 watchSplit 用同一个规范化的键
+    const state = windowStates.get(win);
+    state.splitWatchSeq++;
+    unwatchFile(nrm(p), win, state.splitFiles); // 与 watchSplit 用同一个规范化的键
     return true;
   });
   handle('app:orderTabs', (win, order) => {
@@ -1693,7 +1715,7 @@ if (!gotLock) {
   app.on('before-quit', () => {
     quitting = true;
     // 整体退出只恢复退出时还开着的窗口：退出前已主动关掉的窗口不再带回来
-    closedSessionArchive = [];
+    clearClosedArchive();
     const windows = [...wins.values()];
     const focused = BrowserWindow.getFocusedWindow();
     if (focused && windows.includes(focused)) {

@@ -86,7 +86,7 @@ function isUnsafeUrl(val) {
   return /^(?:javascript|vbscript):/i.test(cleaned) || /^data:text\/html/i.test(cleaned);
 }
 
-function sanitizeSubtree(root, directory) {
+function sanitizeSubtree(root, directory, { stripIds = false } = {}) {
   $$(DANGEROUS_TAGS, root).forEach((el) => el.remove());
   $$('*', root).forEach((el) => {
     const tag = el.tagName.toLowerCase();
@@ -105,6 +105,11 @@ function sanitizeSubtree(root, directory) {
         continue;
       }
       if (name === 'id') {
+        // 分屏片段不使用标题/脚注锚点：全部去掉 id，避免与主视图同名标题或脚注撞 id 导致主视图 id 被剥掉
+        if (stripIds) {
+          el.removeAttribute(attr.name);
+          continue;
+        }
         // 防止正文 HTML 伪造应用 UI 的 id（如 #user-theme-link、#settings）导致 DOM Clobbering；
         // 仅允许标题锚点和脚注保留不与应用元素冲突的 id
         const isHeading = /^h[1-6]$/.test(tag);
@@ -129,10 +134,10 @@ function sanitizeSubtree(root, directory) {
   }
 }
 
-export function sanitizeHtml(html, directory) {
+export function sanitizeHtml(html, directory, opts) {
   const template = document.createElement('template');
   template.innerHTML = html;
-  sanitizeSubtree(template.content, directory);
+  sanitizeSubtree(template.content, directory, opts);
   return template.content;
 }
 

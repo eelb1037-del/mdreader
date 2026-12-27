@@ -85,6 +85,24 @@ export default async () => {
       ids === `<h2 id="sec-1">标题</h2><p>段</p><div>冒充</div><img src="${local('a.png')}"><h3>重名</h3><a id="fn1">脚注</a><sup id="fnref1">1</sup>`, ids);
   }
 
+  {
+    // 分屏片段（stripIds: true）常驻页面时，不带标题和脚注 id，主文档后续渲染同名标题/脚注不受影响
+    const split = document.createElement('div');
+    split.id = 'split-write';
+    split.appendChild(sanitizeHtml('<h2 id="intro">简介</h2><a id="fn1">脚注</a><sup id="fnref1">1</sup>', DIR, { stripIds: true }));
+    document.body.appendChild(split);
+    const splitHasIds = split.querySelectorAll('[id]').length;
+    const mainFrag = sanitizeHtml('<h2 id="intro">简介</h2><a id="fn1">脚注</a><sup id="fnref1">1</sup>', DIR);
+    const mainBox = document.createElement('div');
+    mainBox.appendChild(mainFrag);
+    split.remove();
+    const mainOut = mainBox.innerHTML;
+    mainBox.remove();
+    check('分屏片段去掉全部 id（stripIds），主文档后续渲染同名标题和脚注时 id 完整保留',
+      splitHasIds === 0 && mainOut === '<h2 id="intro">简介</h2><a id="fn1">脚注</a><sup id="fnref1">1</sup>',
+      `splitIds=${splitHasIds} main=${mainOut}`);
+  }
+
   const media = sanitized('<img src="a.png" alt="甲"><img src="https://evil.com/x.png" alt="乙"><img src="data:image/png;base64,iVBOR" alt="丙">'
     + '<img src="data:text/html;base64,PHNj" alt="丁"><video src="v.mp4" poster="p.jpg" controls></video><audio src="a.mp3"></audio>'
     + '<svg width="10" height="10"><image href="i.png"></image></svg>'
