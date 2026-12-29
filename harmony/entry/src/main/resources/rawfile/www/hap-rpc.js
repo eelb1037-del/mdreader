@@ -47,7 +47,7 @@
     dataDir: nrm(envRaw.dataDir || ''),
     importsDir: nrm(envRaw.importsDir || ''),
     themesDir: nrm(envRaw.themesDir || ''),
-    appVersion: String(envRaw.appVersion || '1.5.5'),
+    appVersion: String(envRaw.appVersion || '1.5.6'),
   };
   const configPath = env.dataDir + '/config.json';
   const annotationsPath = env.dataDir + '/annotations.json';
