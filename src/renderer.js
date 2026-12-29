@@ -1561,7 +1561,8 @@ function applyTheme() {
   if (userTheme) {
     // 第三方主题：去掉内置的 data-theme（内置深色样式不再介入），配色交给主题 CSS
     document.documentElement.removeAttribute('data-theme');
-    const url = `mdr://themes/${encodeURIComponent(userTheme)}`;
+    const themeBase = (typeof location !== 'undefined' && /^https?:$/.test(location.protocol)) ? '/api/themes/' : 'mdr://themes/';
+    const url = `${themeBase}${encodeURIComponent(userTheme)}`;
     const settle = () => { userThemeDark = detectUserThemeDark(); syncDarkFlag(); };
     // 样式表刚报"加载完成"时，规则未必已经套到页面上（实测这一刻量到的背景色还是旧的），
     // 所以紧接着、隔两帧、再晚一点各判一次。

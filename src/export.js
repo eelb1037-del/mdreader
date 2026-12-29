@@ -1,4 +1,6 @@
 // export.js — 单文件 HTML 导出（按需动态加载）
+// 桌面 Electron 走 mdr://local，HAP/本地 HTTP 页面走 /api/local。
+const LOCAL_ASSET_PREFIX = (typeof location !== 'undefined' && /^https?:$/.test(location.protocol)) ? '/api/local/' : 'mdr://local/';
 function blobToDataUrl(blob) {
   return new Promise((resolve, reject) => {
     const reader = new FileReader();
@@ -70,7 +72,7 @@ export async function buildExportHtml(host) {
       const value = el.getAttribute(attr);
       if (!value || /^data:/i.test(value)) continue;
       el.removeAttribute(attr);
-      if (!value.startsWith('mdr://local/')) continue;
+      if (!value.startsWith(LOCAL_ASSET_PREFIX)) continue;
       try {
         const res = await inlineAsset(value);
         if (res.dataUrl) el.setAttribute(attr, res.dataUrl);
@@ -82,7 +84,7 @@ export async function buildExportHtml(host) {
     const value = el.getAttribute('src');
     if (!value || /^data:/i.test(value)) continue;
     el.removeAttribute('src');
-    if (!value.startsWith('mdr://local/')) continue;
+    if (!value.startsWith(LOCAL_ASSET_PREFIX)) continue;
     try {
       const res = await inlineAsset(value, 30 * 1024 * 1024);
       if (res.tooLarge) { el.setAttribute('data-export-note', '媒体文件过大，未内联进导出 HTML'); continue; }

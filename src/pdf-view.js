@@ -10,6 +10,7 @@ import { EventBus, PDFLinkService, PDFFindController, PDFViewer, FindState } fro
 // 静态资源由 scripts/copy-assets.js 复制到 src/dist/；页面本身从 mdr://app/ 加载，这里按相对路径定位
 const DIST = new URL('./dist/', document.baseURI).href;
 pdfjsLib.GlobalWorkerOptions.workerSrc = DIST + 'pdf.worker.min.mjs';
+const LOCAL_ASSET_PREFIX = (typeof location !== 'undefined' && /^https?:$/.test(location.protocol)) ? '/api/local/' : 'mdr://local/';
 
 const TextLayerMode = { DISABLE: 0, ENABLE: 1 }; // pdf_viewer.mjs 未导出，按其源码常量
 const DOC_CACHE_MAX = 2; // 已解析文档缓存数（每个文档持有一个 worker 线程，不宜多）
@@ -174,7 +175,7 @@ export function setInvert(on) {
 
 // ---------- 文档加载 ----------
 async function fetchBytes(path) {
-  const r = await fetch(`mdr://local/${encodeURIComponent(path)}`);
+  const r = await fetch(`${LOCAL_ASSET_PREFIX}${encodeURIComponent(path)}`);
   if (!r.ok) {
     const why = r.status === 403 ? '文件不在已打开的目录内'
       : r.status === 404 ? '文件不存在' : r.status === 415 ? '不是受支持的 PDF 文件' : `读取失败（HTTP ${r.status}）`;

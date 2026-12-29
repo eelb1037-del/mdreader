@@ -11,6 +11,10 @@
        按需插入 <link>（见 markdown-pipeline.js 的 loadStyle）。它们原本分别排在 base.css 之前和 pdf.css 之前，
        按需插入时也插回这两个位置——层叠顺序变了，后面的覆盖样式就不生效了。
        css/pdf.css 里混有 #content-col 等通用规则，仍然随页面加载 -->
+  <link rel="manifest" href="./manifest.webmanifest">
+  <link rel="icon" href="./icons/icon-192.png">
+  <meta name="theme-color" content="#ffffff">
+  <link rel="stylesheet" href="./bridge.css">
   <link rel="stylesheet" href="./css/base.css">
   <link rel="stylesheet" href="./css/github.css">
   <link rel="stylesheet" href="./css/sepia.css">
@@ -180,6 +184,7 @@
 
   <div id="toast" hidden></div>
 
+  <script src="./bridge.js"></script>
   <script type="module" src="./dist/bundle.js"></script>
 </body>
 </html>

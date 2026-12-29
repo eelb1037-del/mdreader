@@ -19,6 +19,8 @@ hljs.registerLanguage('powershell', hljsPowershell);
 hljs.registerLanguage('nginx', hljsNginx);
 
 const $$ = (sel, root = document) => Array.from(root.querySelectorAll(sel));
+// 桌面 Electron 走 mdr://local，HAP/本地 HTTP 页面走被拦截的 /api/local。
+const LOCAL_ASSET_PREFIX = (typeof location !== 'undefined' && /^https?:$/.test(location.protocol)) ? '/api/local/' : 'mdr://local/';
 
 // ---------- 重型依赖按需加载（启动只解析真正立刻要用的代码） ----------
 // 样式表同理：KaTeX / pdf.js 的样式只在第一次用到时插入 <link>，启动时不必解析。
@@ -127,7 +129,7 @@ function sanitizeSubtree(root, directory, { stripIds = false } = {}) {
         const raw = element.getAttribute(attr);
         if (!raw || /^data:(image|audio|video)\//i.test(raw)) continue;
         const p = localHref(raw, directory);
-        if (p) element.setAttribute(attr, 'mdr://local/' + encodeURIComponent(p));
+        if (p) element.setAttribute(attr, LOCAL_ASSET_PREFIX + encodeURIComponent(p));
         else element.removeAttribute(attr);
       }
     }

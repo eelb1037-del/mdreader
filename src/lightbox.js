@@ -1,9 +1,11 @@
 // lightbox.js — 图片 / Mermaid 图灯箱（滚轮缩放、拖动平移、←→ 切换、右键复制或预览）
 
-// mdr://local/<enc> → 本地路径（供主进程校验后复制/预览）；data: 等其他来源返回 null
+// mdr://local/<enc>（桌面）或 /api/local/<enc>（HAP/网页）→ 本地路径；data: 等其他来源返回 null
 export function decodeLocalPath(src) {
-  if (src && src.startsWith('mdr://local/')) {
-    try { return decodeURIComponent(src.slice('mdr://local/'.length)); } catch { return null; }
+  for (const prefix of ['mdr://local/', '/api/local/']) {
+    if (src && src.startsWith(prefix)) {
+      try { return decodeURIComponent(src.slice(prefix.length)); } catch { return null; }
+    }
   }
   return null;
 }
