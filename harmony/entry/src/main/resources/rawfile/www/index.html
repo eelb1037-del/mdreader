@@ -1,0 +1,191 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="light">
+<head>
+  <meta charset="UTF-8">
+  <!-- 'wasm-unsafe-eval'：pdf.js 的 JPX/JBIG2/ICC 解码器是 wasm，Chromium 要求显式放行 WebAssembly 编译；
+       仍不允许任何内联/远程脚本 -->
+  <meta http-equiv="Content-Security-Policy"
+        content="default-src 'self'; img-src 'self' mdr: data:; media-src 'self' mdr: data:; style-src 'self' mdr: 'unsafe-inline'; script-src 'self' 'wasm-unsafe-eval'; frame-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'; font-src 'self' mdr: data:; connect-src 'self' mdr:;">
+  <title>MDReader</title>
+  <!-- dist/katex.min.css 与 dist/pdf_viewer.css（约 190 KB）不在启动时加载：公式 / PDF 第一次用到时由渲染层
+       按需插入 <link>（见 markdown-pipeline.js 的 loadStyle）。它们原本分别排在 base.css 之前和 pdf.css 之前，
+       按需插入时也插回这两个位置——层叠顺序变了，后面的覆盖样式就不生效了。
+       css/pdf.css 里混有 #content-col 等通用规则，仍然随页面加载 -->
+  <link rel="manifest" href="./manifest.webmanifest">
+  <link rel="icon" href="./icons/icon-192.png">
+  <meta name="theme-color" content="#ffffff">
+  <link rel="stylesheet" href="./bridge.css">
+  <link rel="stylesheet" href="./css/base.css">
+  <link rel="stylesheet" href="./css/github.css">
+  <link rel="stylesheet" href="./css/sepia.css">
+  <link rel="stylesheet" href="./css/night.css">
+  <link rel="stylesheet" href="./css/pdf.css">
+</head>
+<body>
+  <div id="app">
+  <div id="titlebar">
+    <button id="titlebar-toggle" class="tb-btn" title="显示/隐藏侧栏 (⌘B)">⇤</button>
+    <div id="titlebar-title">MDReader</div>
+    <button id="titlebar-settings" class="tb-btn tb-right" title="外观与阅读偏好 (⌘,)">
+      <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"><circle cx="8" cy="8" r="2.2"/><path d="M8 1.8v2M8 12.2v2M1.8 8h2M12.2 8h2M3.6 3.6l1.4 1.4M11 11l1.4 1.4M12.4 3.6 11 5M5 11l-1.4 1.4"/></svg>
+    </button>
+  </div>
+    <div id="app-body">
+    <aside id="sidebar">
+      <div id="sidebar-tabs">
+        <button id="tab-files" class="tab" data-tab="files" aria-selected="false" title="文件 (⌘⌃1)">
+          <svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"><path d="M1.5 3.5c0-.6.4-1 1-1h3.2l1.4 1.6h7.4c.6 0 1 .4 1 1v7.4c0 .6-.4 1-1 1H2.5c-.6 0-1-.4-1-1v-8z"/></svg>
+        </button>
+        <button id="tab-outline" class="tab active" data-tab="outline" aria-selected="true" title="大纲 (⌘⌃2)">
+          <svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"><path d="M5.5 3.5h9M5.5 8h9M5.5 12.5h9"/><circle cx="2.4" cy="3.5" r="1" fill="currentColor" stroke="none"/><circle cx="2.4" cy="8" r="1" fill="currentColor" stroke="none"/><circle cx="2.4" cy="12.5" r="1" fill="currentColor" stroke="none"/></svg>
+        </button>
+        <button id="tab-search" class="tab" data-tab="search" aria-selected="false" title="搜索 (⌘⌃3)">
+          <svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"><circle cx="6.8" cy="6.8" r="4.6"/><path d="M10.4 10.4 14 14"/></svg>
+        </button>
+        <button id="tab-links" class="tab" data-tab="links" aria-selected="false" title="反链与图谱 (⌘⌃4)">
+          <svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="M6.6 9.4a2.7 2.7 0 0 1 0-3.8l2.4-2.4a2.7 2.7 0 0 1 3.8 3.8L11.4 8.4"/><path d="M9.4 6.6a2.7 2.7 0 0 1 0 3.8L7 12.8a2.7 2.7 0 0 1-3.8-3.8L4.6 7.6"/></svg>
+        </button>
+      </div>
+      <div id="panel-files" class="panel">
+        <div id="tree-toolbar">
+          <span id="tree-root-name" title=""></span>
+          <button id="btn-sort" title="排序：名称">⇅</button>
+          <button id="btn-open-folder" title="打开文件夹…">＋</button>
+        </div>
+        <div id="file-tree" class="tree"></div>
+      </div>
+      <div id="panel-outline" class="panel active">
+        <div id="outline-toolbar">
+          <input id="outline-filter" type="text" placeholder="过滤标题…" spellcheck="false">
+          <button id="btn-copy-outline" title="复制大纲为 Markdown">⧉</button>
+        </div>
+        <div id="outline-crumb" hidden></div>
+        <div id="outline" class="tree" tabindex="0"></div>
+        <div id="outline-mini" hidden><div id="mini-blocks"></div><div id="mini-marker"></div></div>
+      </div>
+      <div id="panel-search" class="panel">
+        <div id="cross-row">
+          <input id="cross-search-input" type="text" placeholder="在当前文件夹所有文档中搜索…" spellcheck="false">
+          <button id="xopt-case" class="xopt" title="区分大小写">Aa</button>
+          <button id="xopt-word" class="xopt" title="全词匹配">词</button>
+        </div>
+        <div id="cross-results"></div>
+      </div>
+      <div id="panel-links" class="panel">
+        <div id="links-toolbar">
+          <span id="links-title">链接关系</span>
+          <button id="btn-open-graph" title="查看整个目录的关系图谱">图谱</button>
+        </div>
+        <div id="links-body"><div class="empty-hint">打开文档后显示链接关系</div></div>
+      </div>
+    </aside>
+    <div id="resizer" title="拖拽调整宽度"></div>
+    <div id="content-col">
+      <div id="tabbar"></div>
+      <div id="content-wrap">
+        <div id="welcome" class="show">
+          <div class="welcome-logo">MDReader</div>
+          <div class="welcome-sub">Typora 风格的本地 Markdown 阅读器</div>
+          <div class="welcome-actions">
+            <button id="welcome-open-file">打开文件 <kbd>⌘O</kbd></button>
+            <button id="welcome-open-folder">打开文件夹 <kbd>⌥⌘O</kbd></button>
+          </div>
+          <div class="welcome-hint">也可以把 .md / .pdf 文件或文件夹拖进窗口</div>
+          <div id="welcome-recent"></div>
+        </div>
+        <div id="write" class="typora-body" hidden></div>
+        <pre id="source-view" class="typora-body" hidden></pre>
+      </div>
+      <!-- PDF 工具栏 + 查看器容器（pdf.js 组件版）。
+           #pdf-box 只负责在纵向 flex 里占位；#pdf-scroll 绝对定位铺满它并作为 PDFViewer 的滚动容器
+           （pdf.js 要求 container 必须是 absolute），其第一个子元素交给 PDFViewer 填充页面 -->
+      <div id="pdf-toolbar" hidden>
+        <button id="pdf-prev" class="ptb-btn" title="上一页">‹</button>
+        <input id="pdf-page" type="text" inputmode="numeric" title="页码（输入后回车跳转）" aria-label="当前页码">
+        <span id="pdf-pages">/ –</span>
+        <button id="pdf-next" class="ptb-btn" title="下一页">›</button>
+        <span class="ptb-sep"></span>
+        <button id="pdf-zoom-out" class="ptb-btn" title="缩小（⌘+滚轮 / 触控板捏合）">−</button>
+        <span id="pdf-zoom-label" title="当前缩放">–</span>
+        <button id="pdf-zoom-in" class="ptb-btn" title="放大（⌘+滚轮 / 触控板捏合）">+</button>
+        <select id="pdf-fit" title="缩放方式" aria-label="缩放方式">
+          <option value="" disabled hidden>自定义倍率</option>
+          <option value="page-width">适合宽度</option>
+          <option value="page-fit">适合页面</option>
+          <option value="page-actual">实际大小</option>
+        </select>
+        <span class="ptb-sep"></span>
+        <button id="pdf-invert" class="ptb-btn" title="夜间反色（只反转页面内容，不动界面）">◐</button>
+      </div>
+      <div id="pdf-box" class="pdf-box" hidden>
+        <div id="pdf-scroll" class="pdf-scroll" tabindex="0">
+          <div id="pdf-viewer" class="pdfViewer"></div>
+        </div>
+      </div>
+      <div id="pdf-status" hidden></div>
+    </div>
+    <div id="split-resizer" hidden title="拖拽调整分屏宽度"></div>
+    <section id="split-pane" hidden>
+      <div id="split-head">
+        <span id="split-title"></span>
+        <button id="split-swap" class="sp-btn" title="与主视图交换">⇄</button>
+        <button id="split-close" class="sp-btn" title="关闭分屏 (⌥⌘\)">✕</button>
+      </div>
+      <div id="split-wrap">
+        <div id="split-write" class="typora-body"></div>
+      </div>
+    </section>
+    </div>
+  </div>
+
+  <div id="link-preview" hidden></div>
+
+  <div id="footer" hidden>
+    <span id="footer-words"></span>
+    <span id="footer-progress"></span>
+  </div>
+
+  <div id="quick-open" hidden>
+    <input id="qo-input" type="text" placeholder="搜索文件，或输入 # 跳标题、@ 查高亮、> 执行命令（↑↓ 选择，↩ 确认）" spellcheck="false">
+    <div id="qo-results"></div>
+  </div>
+
+  <div id="find-bar" hidden>
+    <input id="find-input" type="text" placeholder="在文档中查找…" spellcheck="false">
+    <span id="find-count">0/0</span>
+    <button id="find-prev" title="上一个 (⇧↩)">↑</button>
+    <button id="find-next" title="下一个 (↩)">↓</button>
+    <button id="find-close" title="关闭 (Esc)">✕</button>
+  </div>
+
+  <div id="settings" hidden>
+    <div class="set-head"><span>外观与阅读</span><button id="set-close" title="关闭 (Esc)">✕</button></div>
+    <div class="set-row"><label for="set-theme">主题</label><select id="set-theme"></select></div>
+    <div class="set-row"><label for="set-font">正文字体</label><select id="set-font"></select></div>
+    <div class="set-row"><label for="set-fs">字号</label><input id="set-fs" type="range" min="12" max="32" step="1"><span id="val-fs">默认</span></div>
+    <div class="set-row"><label for="set-lh">行距</label><input id="set-lh" type="range" min="140" max="220" step="5"><span id="val-lh">1.60</span></div>
+    <div class="set-row"><label for="set-cw">内容宽度</label><input id="set-cw" type="range" min="700" max="1400" step="20"><span id="val-cw">默认</span></div>
+    <button id="set-reset">恢复默认字号与排版</button>
+  </div>
+
+  <div id="lightbox" hidden>
+    <img id="lightbox-img" alt="">
+    <button id="lb-prev" title="上一张 (←)">‹</button>
+    <button id="lb-next" title="下一张 (→)">›</button>
+    <div id="lb-bar"><span id="lb-count"></span><span id="lb-caption"></span></div>
+  </div>
+
+  <div id="graph-overlay" hidden>
+    <canvas id="graph-canvas"></canvas>
+    <div id="graph-hint">拖拽节点 · 滚轮缩放 · 空白处拖动平移 · 点击节点打开文档 · Esc 关闭</div>
+    <div id="graph-tip" hidden></div>
+    <button id="graph-close" title="关闭 (Esc)">✕</button>
+  </div>
+
+  <div id="toast" hidden></div>
+
+  <script src="./hap-rpc.js"></script>
+  <script src="./bridge.js"></script>
+  <script type="module" src="./dist/bundle.js"></script>
+</body>
+</html>

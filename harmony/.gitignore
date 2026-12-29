@@ -1,0 +1,9 @@
+# 构建产物
+/build/
+/.hvigor/
+/entry/build/
+/dist/
+/entry/src/main/resources/rawfile/www/dist/
+
+# 本地测试签名生成物（由 SDK 测试证书和本机 UDID Profile 生成）
+/signing/

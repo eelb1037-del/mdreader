@@ -120,6 +120,7 @@ md-reader/
 ├── samples/sample.pdf    # 手写的 3 页 PDF（书签、页内/外部链接、可搜索文本），验收用
 ├── scripts/              # 构建/打包/CDP 验收脚本
 ├── scripts/perf/         # 性能基准（改动前后对比用，说明见其中的 README.md）
+├── harmony/              # HarmonyOS HAP 壳、ArkTS 桥接、hap-rpc.js、HAP 构建/签名脚本
 └── packaging/            # 图标源图与生成脚本（generate-icons.sh）、打包辅助
 ```
 
@@ -135,6 +136,14 @@ md-reader/
 - GitHub Actions：普通 push / PR 只在 Linux 上跑单元测试和前端构建；推 `v*` 标签或手动触发时才在 macOS 上跑完整测试（含依赖 DOM 的用例）、打包并做冒烟验证，通过后直接挂到同名的 Release（需事先建好，草稿也可以）。不再经过 Actions 的构建产物存储——账号的存储配额用完时那条路每次都卡住。
 - `.md` 文件关联为 `LSHandlerRank=Alternate`：不抢占系统默认打开方式；想设为默认可在 Finder 中右键 .md → 显示简介 → 「打开方式」→ 全部更改。
 - macOS 下关闭所有窗口后应用保留在程序坞（⌘Q 退出）；再次点程序坞图标会恢复上次会话。
+
+## HarmonyOS HAP（与 macOS 共用 main）
+
+- 共享 `src/` 渲染核心和根目录 `package.json` 版本号；HAP 壳、ArkTS 桥接与构建脚本位于 `harmony/`。
+- 构建 HAP：`npm run build:harmony`（自动构建共享前端并同步到 HAP）。
+- 本机测试签名：`npm run sign:harmony`；产物在 `harmony/dist/`。
+- 资源协议按运行环境自动选择：Electron/macOS 使用 `mdr://local` / `mdr://themes`，HAP 使用 `/api/local` / `/api/themes`，避免平台特化代码分叉。
+- 详细说明见 `harmony/README.md`。
 
 ## 已知边界
 
