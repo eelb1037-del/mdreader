@@ -188,9 +188,9 @@ export function createMarkdownPipeline(host) {
     highlight(code, lang) {
       const langName = (lang || '').trim().split(/\s+/)[0];
       if (langName === '!mathblock') {
-        try {
-          return katex.renderToString(code, { displayMode: true, throwOnError: false });
-        } catch {}
+        // 先留占位符，清洗完成后再交给 KaTeX 渲染；KaTeX 依赖内联 style 定位上下标，
+        // 在清洗前渲染会被 sanitizeHtml 剥掉这些 style。
+        return `<span class="md-math-block">${md.utils.escapeHtml(code)}</span>`;
       }
       if (langName === 'mermaid') {
         return `<pre class="md-mermaid-src"><code>${md.utils.escapeHtml(code)}</code></pre>`;
@@ -233,10 +233,11 @@ export function createMarkdownPipeline(host) {
     return true;
   }
   md.inline.ruler.before('escape', 'math_inline', mathInlineRule);
-  // ensureKatex 按同一口径判断过，走到这里时 KaTeX 一定已经加载；真没加载也不能抛错把整篇渲染带崩
-  md.renderer.rules.math_inline = (tokens, idx) => (katex
-    ? katex.renderToString(tokens[idx].content, { throwOnError: false })
-    : `$${md.utils.escapeHtml(tokens[idx].content)}$`);
+  // 行内公式也必须等 sanitizeHtml 之后再交给 KaTeX 渲染：
+  // KaTeX 的上下标布局依赖 style="height/top/vertical-align/..."，提前渲染会被安全清洗剥掉，
+  // 导致公式字符被拆成竖排。这里先输出转义后的 TeX 占位符，由 renderMath 在 DOM 清洗后替换。
+  md.renderer.rules.math_inline = (tokens, idx) =>
+    `<span class="md-math-inline">${md.utils.escapeHtml(tokens[idx].content)}</span>`;
 
   // ==高亮== → <mark>
   md.inline.ruler.after('emphasis', 'md_mark', (state, silent) => {
@@ -296,6 +297,7 @@ export function createMarkdownPipeline(host) {
       const inner = code.firstElementChild;
       if (inner && (inner.classList.contains('md-mermaid-src')
         || inner.classList.contains('md-markmap-src')
+        || inner.classList.contains('md-math-block')
         || inner.classList.contains('katex-display'))) {
         const pre = code.parentElement;
         const frag = document.createDocumentFragment();
@@ -305,10 +307,32 @@ export function createMarkdownPipeline(host) {
     });
   }
 
+  // 清洗后渲染 Markdown 阶段留下的公式占位符（行内 $...$ / 多行 !mathblock）。
+  // 必须放在 sanitizeHtml 之后：KaTeX 的布局 style 属于可信生成内容，不能再被清洗器剥掉。
+  function renderMathPlaceholders(root) {
+    if (!katex) return;
+    for (const [selector, displayMode] of [['.md-math-inline', false], ['.md-math-block', true]]) {
+      for (const el of $$(selector, root)) {
+        try {
+          const holder = document.createElement('span');
+          holder.innerHTML = katex.renderToString(el.textContent || '', { displayMode, throwOnError: false });
+          el.replaceWith(...holder.childNodes);
+        } catch (e) {
+          console.warn('katex:', e);
+        }
+      }
+    }
+  }
+
   // 显示公式（$$…$$、\[…\]）和 \(…\) 由 auto-render 在渲染后的 DOM 上找。它会把整棵树的文本节点走一遍，
   // 长文档上这一步要上百毫秒，而公式通常只占其中几个块。公式不会跨顶层块，所以先用 textContent
   // 把含定界符的顶层块挑出来，只把这些交给它（代码块里的 $$ 仍由它的 ignoredTags / ignoredClasses 跳过）
   function renderMath(root) {
+    try {
+      renderMathPlaceholders(root);
+    } catch (e) {
+      console.warn('katex:', e);
+    }
     try {
       if (!renderMathInElement) return;
       const blocks = root.children;
