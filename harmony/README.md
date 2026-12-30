@@ -37,7 +37,7 @@ hdc install -r harmony/dist/MDReader-1.5.5-debug-signed.hap
 ## 已实现
 
 - ArkWeb 通过 `https://appassets.local` + `onInterceptRequest` 提供内置的 CSS / JS / 字体 / PDF.js 等静态资源，以及 `/api/local/...`、`/api/themes/...` 的本地文件响应；
-- `hap-rpc.js` 在 WebView 内实现原 `web/server.js` 的 RPC：配置、最近文件、阅读位置、标签会话、目录树、全文搜索、链接索引、高亮摘录、主题；
+- `hap-rpc.js` 在 WebView 内实现本地阅读器 RPC：配置、最近文件、阅读位置、标签会话、目录树、全文搜索、链接索引、高亮摘录、主题；
 - `NativeBridge.ets` 提供沙箱文件读写、系统 `DocumentViewPicker` 文件/文件夹选择与导入、文件变更轮询、应用外链接跳转；
 - `module.json5` 声明了 `general.markdown` 和 `general.pdf` 的文件打开能力（`ohos.want.action.viewData` + `linkFeature: FileOpen`）；收到 Want URI 时先复制到应用沙箱，再打开阅读；
 - 支持“打开文件 / 打开文件夹 / 导入 CSS 主题 / 打开样例文档”，以及页面内最近文件、标签页、搜索、PDF 查看、公式、Mermaid、KaTeX、导出 HTML/打印为 PDF。

@@ -1,11 +1,8 @@
-// bridge.js — 网页版 MDReader 的浏览器端桥接层（替代 Electron preload.js）
+// bridge.js — HAP MDReader 的浏览器端桥接层
 //
-// 原版 preload.js 用 contextBridge 把 window.mdr 暴露给渲染层，实际工作在主进程 main.js 里完成。
-// 网页版本里：
-//   - 文件系统 / 配置 / 会话 / 搜索 / 主题等由本地 Node 服务（web/server.js）通过 /api/rpc 完成；
-//   - 主进程 → 渲染层的推送事件（open:path、tree:refresh、menu:theme 等）走 SSE（/api/events）；
-//   - 原生对话框、原生右键菜单、系统菜单快捷键在浏览器里没有对应物，改由本文件用 DOM 实现；
-//   - 拖入文件、PWA file_handlers 启动时，用 /api/upload 上传到数据目录后再打开。
+// 渲染层通过 window.mdr 使用文件、配置、会话、搜索和主题能力；
+// HAP 中由 hap-rpc.js 与 ArkTS NativeBridge 提供实现，事件通过本地桥接推送。
+// 原生对话框、右键菜单和系统菜单能力由本文件与原生侧协作完成。
 'use strict';
 
 (() => {
