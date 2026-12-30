@@ -659,8 +659,8 @@ body.user-theme .tabbar-list { background: transparent; }
 /* ---------- 页内搜索条 ---------- */
 #find-bar {
   position: fixed;
-  top: 10px;
-  right: 18px;
+  top: 70px;
+  right: 64px;
   display: flex;
   align-items: center;
   gap: 6px;
@@ -674,7 +674,11 @@ body.user-theme .tabbar-list { background: transparent; }
   z-index: 100;
   font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif;
   animation: mdr-pop 0.13s ease-out;
+  -webkit-app-region: no-drag;
 }
+#find-bar * { -webkit-app-region: no-drag; }
+body.single-tab #find-bar { top: 40px; }
+body.win32 #find-bar { top: 38px; }
 #find-bar[hidden] { display: none; }
 #find-input {
   width: 210px;
@@ -772,6 +776,7 @@ html.is-dark #footer {
   overflow: hidden;
   font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif;
   animation: mdr-pop-center 0.13s ease-out;
+  -webkit-app-region: no-drag;
 }
 html.is-dark #quick-open,
 html.is-dark #find-bar,
@@ -937,6 +942,7 @@ pre:hover .code-copy-btn { opacity: 1; }
   justify-content: center;
   z-index: 400;
   user-select: none;
+  -webkit-app-region: no-drag;
 }
 #lightbox[hidden] { display: none; }
 #lightbox img {
@@ -1038,7 +1044,7 @@ pre:hover .code-copy-btn { opacity: 1; }
 .link-row .cr-text { overflow: hidden; text-overflow: ellipsis; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; }
 
 /* ---------- 关系图谱浮层 ---------- */
-#graph-overlay { position: fixed; inset: 0; z-index: 420; background: rgba(24, 26, 28, 0.94); }
+#graph-overlay { position: fixed; inset: 0; z-index: 420; background: rgba(24, 26, 28, 0.94); -webkit-app-region: no-drag; }
 #graph-overlay[hidden] { display: none; }
 #graph-canvas { width: 100%; height: 100%; display: block; cursor: grab; }
 #graph-hint {
@@ -1059,8 +1065,8 @@ pre:hover .code-copy-btn { opacity: 1; }
 }
 #graph-close {
   position: absolute;
-  top: 14px;
-  right: 14px;
+  top: 42px;
+  right: 18px;
   width: 28px;
   height: 28px;
   border: none;
@@ -1069,6 +1075,7 @@ pre:hover .code-copy-btn { opacity: 1; }
   color: #eee;
   font-size: 14px;
   cursor: pointer;
+  -webkit-app-region: no-drag;
 }
 #graph-close:hover { background: rgba(255, 255, 255, 0.25); }
 #graph-tip {
@@ -1237,7 +1244,10 @@ body.present-mode #write h1:first-child { margin-top: 0; }
   z-index: 150;
   font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif;
   animation: mdr-pop 0.13s ease-out;
+  -webkit-app-region: no-drag;
 }
+#settings * { -webkit-app-region: no-drag; }
+body:not(.single-tab):not(.win32) #settings { top: 70px; }
 #settings[hidden] { display: none; }
 #settings .set-head {
   display: flex;
