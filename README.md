@@ -75,6 +75,7 @@ npm run package    # 需要 Apple Silicon macOS
 - 本地打包脚本会复制 Electron、注入应用源码、设置 Info.plist、ad-hoc 重签名并生成版本化 ZIP。
 - 安装包未做 Apple 公证；首次打开按上方“安装”说明执行 `xattr -cr MDReader.app`。
 - 工作流重跑时会覆盖同名 Release 附件，但不会覆盖或重写你手动编辑过的 Release 说明。
+- **旧版本保留策略**：`.github/workflows/prune-releases.yml` 会在新 Release 发布后、每周定时以及手动触发时，按发布时间只保留最近 5 个正式 Release（草稿不计入），更早的 Release 及其标签会被自动删除。
 
 ### HarmonyOS HAP 与 Release 的边界
 
