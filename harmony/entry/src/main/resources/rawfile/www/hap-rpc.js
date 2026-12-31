@@ -90,8 +90,12 @@
   let cfgSaveTimer = null;
   function saveCfgNow() {
     if (cfgSaveTimer) { clearTimeout(cfgSaveTimer); cfgSaveTimer = null; }
-    try { fsWrite(configPath, JSON.stringify(cfg, (k, v) => (k.startsWith('_') ? undefined : v), 2)); } catch (e) {
+    try {
+      fsWrite(configPath, JSON.stringify(cfg, (k, v) => (k.startsWith('_') ? undefined : v), 2));
+      return true;
+    } catch (e) {
       console.error('[mdr hap] save config failed', e);
+      return false;
     }
   }
   function scheduleSaveCfg() {
@@ -109,7 +113,13 @@
     return annotations;
   }
   function saveAnnotationsStore() {
-    try { fsWrite(annotationsPath, JSON.stringify(loadAnnotations(), null, 2)); } catch {}
+    try {
+      fsWrite(annotationsPath, JSON.stringify(loadAnnotations(), null, 2));
+      return true;
+    } catch (e) {
+      console.error('[mdr hap] save annotations failed', e);
+      return false;
+    }
   }
 
   // ---------- 事件分发（由 bridge.js 接入自己的 mdr.on 监听表） ----------
@@ -156,8 +166,7 @@
       const f = patch.fontFamily;
       cfg.fontFamily = typeof f === 'string' && f.length <= 200 ? f : null;
     }
-    saveCfgNow();
-    return true;
+    return saveCfgNow();
   }
   function saveReadPositions(positions) {
     if (!isRecord(positions)) return false;
@@ -172,6 +181,11 @@
     ].slice(0, 80));
     scheduleSaveCfg();
     return true;
+  }
+  function flushReadPositions(positions) {
+    // 即使本次没有新的有效位置，也要把此前 150ms 防抖窗口里的会话/配置同步落盘。
+    if (isRecord(positions)) saveReadPositions(positions);
+    return saveCfgNow();
   }
 
   // ---------- 文件监听 ----------
@@ -499,8 +513,7 @@
       const keys = Object.keys(store);
       while (keys.length > 500) delete store[keys.shift()];
     } else delete store[key];
-    saveAnnotationsStore();
-    return true;
+    return saveAnnotationsStore();
   }
 
   // ---------- 主题 ----------
@@ -521,9 +534,9 @@
       cfg.theme = mode;
       cfg.userTheme = null;
     } else return false;
-    saveCfgNow();
-    emit('menu:theme', cfg.theme || 'auto', cfg.userTheme);
-    return true;
+    const saved = saveCfgNow();
+    if (saved) emit('menu:theme', cfg.theme || 'auto', cfg.userTheme);
+    return saved;
   }
   function importTheme(raw) {
     if (!/\.css$/i.test(String(raw || ''))) return { ok: false, err: '请选择 .css 主题文件' };
@@ -590,7 +603,7 @@
       case 'getCfg': return getCfg();
       case 'setCfg': return setCfg(args[0]);
       case 'saveReadPositions': return saveReadPositions(args[0]);
-      case 'flushReadPositions': saveReadPositions(args[0]); return true;
+      case 'flushReadPositions': return flushReadPositions(args[0]);
       case 'readFile': {
         const raw = nrm(args[0]);
         if (!isMd(raw)) return denied;
@@ -709,7 +722,7 @@
   window.__mdrHapRpc = async (method, args) => {
     return handleRpc(String(method || ''), Array.isArray(args) ? args : []);
   };
-  window.__mdrHapFlushPositions = (positions) => saveReadPositions(positions);
+  window.__mdrHapFlushPositions = (positions) => flushReadPositions(positions);
   window.__mdrHapOpenExternal = (url) => {
     try {
       const r = parse(N.openExternal(String(url || '')), { ok: false });

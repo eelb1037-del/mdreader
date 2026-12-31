@@ -1,6 +1,6 @@
 # MDReader HAP
 
-将本地网页版 MDReader（v1.5.5）封装成 HarmonyOS Stage 模型 HAP：ArkWeb 加载内置页面，文件、配置、搜索、链接索引等能力由 ArkTS 直接桥接应用沙箱，不再依赖外部 Node 服务。
+将本地网页版 MDReader（v1.5.7）封装成 HarmonyOS Stage 模型 HAP：ArkWeb 加载内置页面，文件、配置、搜索、链接索引等能力由 ArkTS 直接桥接应用沙箱，不再依赖外部 Node 服务。
 
 ## 与共享核心仓库的关系
 
@@ -12,8 +12,8 @@
 
 ## 产物
 
-- 未签名包：`harmony/dist/MDReader-1.5.5-unsigned.hap`
-- 当前测试机自签名包：`harmony/dist/MDReader-1.5.5-debug-signed.hap`
+- 未签名包：`harmony/dist/MDReader-1.5.7-unsigned.hap`
+- 当前测试机自签名包：`harmony/dist/MDReader-1.5.7-debug-signed.hap`
 - 从主仓根目录重新构建：
 
 ```sh
@@ -27,7 +27,7 @@ npm run build:harmony
 ```sh
 npm run build:harmony
 npm run sign:harmony
-hdc install -r harmony/dist/MDReader-1.5.5-debug-signed.hap
+hdc install -r harmony/dist/MDReader-1.5.7-debug-signed.hap
 ```
 
 `sign-local-test.sh` 会生成 `signing/profile-debug.json`、`signing/MDReader-debug.p7b`，签名证书来自 SDK 的 `OpenHarmony.p12` / `OpenHarmonyApplication.pem`。该签名只适用于本测试环境；普通商用 HarmonyOS 设备或正式分发仍需华为开发者证书和 Profile。
@@ -41,6 +41,8 @@ hdc install -r harmony/dist/MDReader-1.5.5-debug-signed.hap
 - `NativeBridge.ets` 提供沙箱文件读写、系统 `DocumentViewPicker` 文件/文件夹选择与导入、文件变更轮询、应用外链接跳转；
 - `module.json5` 声明了 `general.markdown` 和 `general.pdf` 的文件打开能力（`ohos.want.action.viewData` + `linkFeature: FileOpen`）；收到 Want URI 时先复制到应用沙箱，再打开阅读；
 - 支持“打开文件 / 打开文件夹 / 导入 CSS 主题 / 打开样例文档”，以及页面内最近文件、标签页、搜索、PDF 查看、公式、Mermaid、KaTeX、导出 HTML/打印为 PDF。
+- 配置、高亮和主题文本写入使用同目录唯一临时文件、完整写入、`fsyncSync` 与 `renameSync` 原子替换，失败时保留旧文件；配置/主题/高亮写失败会向上返回失败。
+- 阅读位置的 `flushReadPositions` 会立即保存当前配置和此前防抖窗口里的会话，不再只是重新安排一次延迟保存。
 
 ## 与网页版的差异
 
@@ -59,7 +61,7 @@ hdc install -r harmony/dist/MDReader-1.5.5-debug-signed.hap
 自签包安装：
 
 ```sh
-hdc install -r harmony/dist/MDReader-1.5.5-debug-signed.hap
+hdc install -r harmony/dist/MDReader-1.5.7-debug-signed.hap
 ```
 
 或在文件管理器中长按 `.md` / `.pdf` → 打开方式 → MDReader。若系统未列出应用，请确认签名安装成功且设备 API 满足 `compatibleSdkVersion 5.0.5(17)`。
