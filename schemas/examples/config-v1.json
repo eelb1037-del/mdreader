@@ -1,0 +1,49 @@
+{
+  "schemaVersion": 1,
+  "theme": "sepia",
+  "userTheme": null,
+  "userThemeDark": false,
+  "sidebar": true,
+  "sidebarWidth": 280,
+  "lastFile": "/Users/example/Documents/guide.md",
+  "lastFolder": "/Users/example/Documents",
+  "recent": [
+    "/Users/example/Documents/guide.md",
+    "C:\\Users\\example\\Documents\\reference.pdf"
+  ],
+  "bounds": {
+    "x": 80,
+    "y": 60,
+    "width": 1200,
+    "height": 800,
+    "maximized": false
+  },
+  "treeSort": "name",
+  "expandedDirs": ["/Users/example/Documents"],
+  "showNumbering": false,
+  "cjkSpacing": true,
+  "readPositions": {
+    "/Users/example/Documents/guide.md": 750
+  },
+  "fontFamily": null,
+  "lastSessions": [
+    {
+      "tabs": ["/Users/example/Documents/guide.md"],
+      "current": "/Users/example/Documents/guide.md",
+      "treeRoot": "/Users/example/Documents",
+      "bounds": {
+        "x": 80,
+        "y": 60,
+        "width": 1200,
+        "height": 800,
+        "maximized": false
+      }
+    }
+  ],
+  "lastSession": null,
+  "pdfScale": "page-width",
+  "pdfInvert": false,
+  "fontSize": 16,
+  "lineHeight": 1.6,
+  "contentWidth": 860
+}

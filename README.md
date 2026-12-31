@@ -190,6 +190,7 @@ md-reader/
 - PDF 用 [pdf.js](https://mozilla.github.io/pdf.js/) 的查看器组件（`PDFViewer` / `PDFFindController` / `PDFLinkService`）在应用内渲染：worker、CMap、标准字体、wasm 解码器随包分发（`src/dist/`，构建时复制），运行时同样不联网；注释层只渲染外观与链接，不启用表单交互 / 批注，PDF 内嵌 JavaScript 不会执行；文件本身经 `mdr://local` 整体 fetch（仅放行 `application/pdf`），已解析文档最多缓存 2 份。CSP 为 wasm 解码器加了 `'wasm-unsafe-eval'`，脚本仍只允许同源。
 - 配置持久化在 `~/Library/Application Support/MDReader/config.json`（上次会话的全部标签页与当前文件、每篇的阅读位置、最近文件、主题、字体、窗口大小、侧栏宽度）。
 - 高亮摘录单独存在同目录的 `annotations.json`，按文件路径索引（最多 500 篇、每篇 200 条），与文档分离。
+- macOS 与 HarmonyOS 的数据格式 v1、旧格式兼容和迁移规则见 [`docs/data-format.md`](docs/data-format.md)；机器可读 Schema 与示例位于 `schemas/`。当前仅建立规范和测试，不会自动改写现有数据。
 - 大目录的跨文件搜索与反链索引在主进程做增量缓存：按「修改时间 + 大小」识别文件变化，没改过的文件不重复读取；单次搜索最多扫描 1500 篇，超出时提示结果不完整。
 - GitHub Actions 发版细节见上方“发版流程”：普通 push/PR 只验证；`v*` 标签或手动触发才在 macOS 上完整测试、打包、冒烟并上传到事先建好的同名 Release。
 - `.md` 文件关联为 `LSHandlerRank=Alternate`：不抢占系统默认打开方式；想设为默认可在 Finder 中右键 .md → 显示简介 → 「打开方式」→ 全部更改。

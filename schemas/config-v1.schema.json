@@ -1,0 +1,132 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "https://raw.githubusercontent.com/eelb1037/mdreader/main/schemas/config-v1.schema.json",
+  "title": "MDReader config.json v1",
+  "type": "object",
+  "required": ["schemaVersion"],
+  "additionalProperties": true,
+  "properties": {
+    "schemaVersion": { "const": 1 },
+    "theme": { "enum": ["light", "sepia", "dark", "auto"] },
+    "userTheme": { "type": ["string", "null"], "maxLength": 255 },
+    "userThemeDark": { "type": "boolean" },
+    "sidebar": { "type": "boolean" },
+    "sidebarWidth": { "type": "number", "minimum": 200, "maximum": 520 },
+    "lastFile": { "$ref": "#/definitions/nullablePath" },
+    "lastFolder": { "$ref": "#/definitions/nullablePath" },
+    "recent": {
+      "type": "array",
+      "maxItems": 15,
+      "uniqueItems": true,
+      "items": { "$ref": "#/definitions/path" }
+    },
+    "bounds": {
+      "anyOf": [
+        { "$ref": "#/definitions/bounds" },
+        { "type": "null" }
+      ]
+    },
+    "treeSort": { "enum": ["name", "mtime"] },
+    "expandedDirs": {
+      "type": "array",
+      "items": { "$ref": "#/definitions/path" }
+    },
+    "showNumbering": { "type": "boolean" },
+    "cjkSpacing": { "type": "boolean" },
+    "readPositions": {
+      "type": "object",
+      "maxProperties": 80,
+      "propertyNames": { "$ref": "#/definitions/path" },
+      "additionalProperties": {
+        "type": "integer",
+        "minimum": 0,
+        "maximum": 10000000
+      }
+    },
+    "fontFamily": { "type": ["string", "null"], "maxLength": 200 },
+    "lastSessions": {
+      "anyOf": [
+        {
+          "type": "array",
+          "items": { "$ref": "#/definitions/session" }
+        },
+        { "type": "null" }
+      ]
+    },
+    "lastSession": {
+      "anyOf": [
+        { "$ref": "#/definitions/session" },
+        { "type": "null" }
+      ]
+    },
+    "pdfScale": {
+      "anyOf": [
+        { "type": "number", "minimum": 0.25, "maximum": 5 },
+        { "enum": ["page-width", "page-fit", "page-actual"] }
+      ]
+    },
+    "pdfInvert": { "type": "boolean" },
+    "fontSize": {
+      "anyOf": [
+        { "type": "number", "minimum": 12, "maximum": 32 },
+        { "type": "null" }
+      ]
+    },
+    "lineHeight": {
+      "anyOf": [
+        { "type": "number", "minimum": 1.4, "maximum": 2.2 },
+        { "type": "null" }
+      ]
+    },
+    "contentWidth": {
+      "anyOf": [
+        { "type": "integer", "minimum": 700, "maximum": 1400 },
+        { "type": "null" }
+      ]
+    }
+  },
+  "definitions": {
+    "path": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 1023,
+      "pattern": "^(?:/|[A-Za-z]:[\\\\/])"
+    },
+    "nullablePath": {
+      "anyOf": [
+        { "$ref": "#/definitions/path" },
+        { "type": "null" }
+      ]
+    },
+    "bounds": {
+      "type": "object",
+      "additionalProperties": true,
+      "properties": {
+        "x": { "type": "number" },
+        "y": { "type": "number" },
+        "width": { "type": "number", "minimum": 0 },
+        "height": { "type": "number", "minimum": 0 },
+        "maximized": { "type": "boolean" }
+      }
+    },
+    "session": {
+      "type": "object",
+      "required": ["tabs"],
+      "additionalProperties": true,
+      "properties": {
+        "tabs": {
+          "type": "array",
+          "items": { "$ref": "#/definitions/path" }
+        },
+        "current": { "$ref": "#/definitions/nullablePath" },
+        "treeRoot": { "$ref": "#/definitions/nullablePath" },
+        "bounds": {
+          "anyOf": [
+            { "$ref": "#/definitions/bounds" },
+            { "type": "null" }
+          ]
+        }
+      }
+    }
+  }
+}

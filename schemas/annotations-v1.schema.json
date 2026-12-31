@@ -1,0 +1,41 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "https://raw.githubusercontent.com/eelb1037/mdreader/main/schemas/annotations-v1.schema.json",
+  "title": "MDReader annotations.json v1",
+  "type": "object",
+  "required": ["schemaVersion", "documents"],
+  "additionalProperties": true,
+  "properties": {
+    "schemaVersion": { "const": 1 },
+    "documents": {
+      "type": "object",
+      "maxProperties": 500,
+      "propertyNames": { "$ref": "#/definitions/path" },
+      "additionalProperties": {
+        "type": "array",
+        "maxItems": 200,
+        "items": { "$ref": "#/definitions/annotation" }
+      }
+    }
+  },
+  "definitions": {
+    "path": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 1023,
+      "pattern": "^(?:/|[A-Za-z]:[\\\\/])"
+    },
+    "annotation": {
+      "type": "object",
+      "required": ["id", "quote", "createdAt"],
+      "additionalProperties": true,
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "quote": { "type": "string", "minLength": 1, "maxLength": 2000 },
+        "prefix": { "type": "string", "maxLength": 48, "default": "" },
+        "suffix": { "type": "string", "maxLength": 48, "default": "" },
+        "createdAt": { "type": "integer", "minimum": 0 }
+      }
+    }
+  }
+}

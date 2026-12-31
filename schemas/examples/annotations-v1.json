@@ -1,0 +1,14 @@
+{
+  "schemaVersion": 1,
+  "documents": {
+    "/Users/example/Documents/guide.md": [
+      {
+        "id": "hl-example-0001",
+        "quote": "需要高亮的正文",
+        "prefix": "前文",
+        "suffix": "后文",
+        "createdAt": 1760000000000
+      }
+    ]
+  }
+}
