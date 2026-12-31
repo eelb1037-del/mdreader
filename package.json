@@ -7,7 +7,7 @@
   "main": "main.js",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/eelb1037-del/mdreader.git"
+    "url": "git+https://github.com/eelb1037/mdreader.git"
   },
   "license": "MIT",
   "scripts": {
