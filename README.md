@@ -25,6 +25,63 @@ npm run perf       # 性能基准：启动、打开、滚动、搜索、内存�
 npm run package   # Apple Silicon 打包，生成 .app 和版本化 ZIP
 ```
 
+## 发版流程（GitHub Release）
+
+### 日常提交：只验证，不发布
+
+- 推送到 `main`、提交 PR 或推送 `v*` 标签时，GitHub Actions 的 `verify` 任务在 `ubuntu-latest` 上运行（Node 22）：
+  - `npm ci --ignore-scripts`
+  - `npm test`
+  - `npm run build`
+- 普通提交**不会**构建 macOS 安装包、不会创建 Release、不会上传任何产物。
+
+### 正式发布 macOS 版本
+
+1. 先修改根目录 `package.json` 的 `version`（例如 `1.5.8`），提交并推送到 `main`。
+2. 在 GitHub 上**预先创建同名 Release**（例如 `v1.5.8`），草稿也可以。工作流不会自动创建 Release。
+3. 创建并推送标签：
+   ```bash
+   git tag v1.5.8
+   git push origin v1.5.8
+   ```
+4. Actions 的 `build` 任务在 `macos-15` 上执行：
+   - 强制校验标签必须等于 `v` + `package.json` 版本；
+   - `npm ci`，补下载 Electron，再运行完整 `npm test`；
+   - `npm run package` 生成 Apple Silicon `.app` 和 ZIP；
+   - `scripts/smoke-package.mjs` 做打包冒烟验证；
+   - 找到同名 Release 后，用 `gh release upload --clobber` 上传或覆盖安装包。
+5. 安装包路径：
+   ```text
+   dist-out/MDReader-darwin-arm64/MDReader-vX.Y.Z-macOS-arm64.zip
+   ```
+
+### 手动触发
+
+在 GitHub Actions 的 **build-release → Run workflow**：
+
+- `release_tag` 留空：只构建验证，不上传；
+- 填写已存在的 Release 名称：构建成功后上传到该 Release；
+- 若同名 Release 不存在：工作流只打印“没有名为 … 的 Release，不挂”，不会自动创建。
+
+### 本地构建与验证
+
+```bash
+npm ci
+npm test
+npm run build
+npm run package    # 需要 Apple Silicon macOS
+```
+
+- 本地打包脚本会复制 Electron、注入应用源码、设置 Info.plist、ad-hoc 重签名并生成版本化 ZIP。
+- 安装包未做 Apple 公证；首次打开按上方“安装”说明执行 `xattr -cr MDReader.app`。
+- 工作流重跑时会覆盖同名 Release 附件，但不会覆盖或重写你手动编辑过的 Release 说明。
+
+### HarmonyOS HAP 与 Release 的边界
+
+- HAP 不随 macOS GitHub Release 自动发布。
+- HAP 由本地命令构建和签名：`npm run test:harmony`、`npm run build:harmony`、`npm run sign:harmony`。
+- 当前签名是绑定本机 UDID 的测试签名，只适合当前测试设备。
+
 ## 快速开始
 
 - **直接使用打包版**：`dist-out/MDReader-darwin-arm64/MDReader.app`（已注册 Launch Services，可在 Finder「右键 → 打开方式」中选择）
@@ -133,7 +190,7 @@ md-reader/
 - 配置持久化在 `~/Library/Application Support/MDReader/config.json`（上次会话的全部标签页与当前文件、每篇的阅读位置、最近文件、主题、字体、窗口大小、侧栏宽度）。
 - 高亮摘录单独存在同目录的 `annotations.json`，按文件路径索引（最多 500 篇、每篇 200 条），与文档分离。
 - 大目录的跨文件搜索与反链索引在主进程做增量缓存：按「修改时间 + 大小」识别文件变化，没改过的文件不重复读取；单次搜索最多扫描 1500 篇，超出时提示结果不完整。
-- GitHub Actions：普通 push / PR 只在 Linux 上跑单元测试和前端构建；推 `v*` 标签或手动触发时才在 macOS 上跑完整测试（含依赖 DOM 的用例）、打包并做冒烟验证，通过后直接挂到同名的 Release（需事先建好，草稿也可以）。不再经过 Actions 的构建产物存储——账号的存储配额用完时那条路每次都卡住。
+- GitHub Actions 发版细节见上方“发版流程”：普通 push/PR 只验证；`v*` 标签或手动触发才在 macOS 上完整测试、打包、冒烟并上传到事先建好的同名 Release。
 - `.md` 文件关联为 `LSHandlerRank=Alternate`：不抢占系统默认打开方式；想设为默认可在 Finder 中右键 .md → 显示简介 → 「打开方式」→ 全部更改。
 - macOS 下关闭所有窗口后应用保留在程序坞（⌘Q 退出）；再次点程序坞图标会恢复上次会话。
 
