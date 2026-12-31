@@ -55,44 +55,134 @@ let cfg = {
 };
 const configPath = () => path.join(app.getPath('userData'), 'config.json');
 const annotationsPath = () => path.join(app.getPath('userData'), 'annotations.json');
-let annotationsCache = null;
+const DATA_SCHEMA_VERSION = 1;
+const futureVersionReason = (name, version) =>
+  `${name} 的 schemaVersion ${String(version)} 不受当前版本支持；已按只读方式打开，拒绝保存，请升级 MDReader`;
+// 内存中的高亮始终以路径为键；外层信封单独保存，避免读写时把 v1 的 documents 当成文档路径。
+let annotationsCache = null; // { documents, extra, readOnlyReason }
+let cfgReadOnlyReason = '';
 
+function atomicWriteJson(file, value) {
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  // 每次写入使用同目录唯一临时文件；完整写入、fsync、关闭后再 rename，失败时旧文件不动。
+  const tmp = `${file}.tmp-${Date.now().toString(36)}-${randomUUID()}`;
+  let fd = null;
+  try {
+    fd = fs.openSync(tmp, 'w');
+    fs.writeFileSync(fd, JSON.stringify(value, (k, v) => (k.startsWith('_') ? undefined : v), 2) + '\n', 'utf8');
+    fs.fsyncSync(fd);
+    fs.closeSync(fd);
+    fd = null;
+    fs.renameSync(tmp, file);
+    return true;
+  } catch (err) {
+    if (fd !== null) try { fs.closeSync(fd); } catch {}
+    try { fs.unlinkSync(tmp); } catch {}
+    throw err;
+  }
+}
+function backupCorruptJson(file) {
+  try {
+    fs.renameSync(file, `${file}.corrupt-${Date.now()}`);
+    return true;
+  } catch {
+    return false;
+  }
+}
+function emptyAnnotationsStore() {
+  return { documents: {}, extra: {}, readOnlyReason: '' };
+}
 function loadAnnotationsStore() {
   if (annotationsCache) return annotationsCache;
-  try {
-    const parsed = JSON.parse(fs.readFileSync(annotationsPath(), 'utf8'));
-    annotationsCache = parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {};
-  } catch {
-    annotationsCache = {};
+  annotationsCache = emptyAnnotationsStore();
+  const file = annotationsPath();
+  let raw;
+  try { raw = fs.readFileSync(file, 'utf8'); } catch (err) {
+    if (err.code !== 'ENOENT') {
+      annotationsCache.readOnlyReason = `annotations.json 无法读取；为避免覆盖数据，已拒绝保存：${err.message}`;
+      console.error(annotationsCache.readOnlyReason);
+    }
+    return annotationsCache;
+  }
+  let parsed;
+  try { parsed = JSON.parse(raw); } catch {
+    if (backupCorruptJson(file)) {
+      annotationsCache.corrupt = true;
+      console.error('annotations.json 损坏，已保留副本（.corrupt-*），本次使用空高亮库');
+    } else {
+      annotationsCache.readOnlyReason = 'annotations.json 损坏且无法保留副本；为避免覆盖数据，已拒绝保存';
+      console.error(annotationsCache.readOnlyReason);
+    }
+    return annotationsCache;
+  }
+  if (!isRecord(parsed)) {
+    annotationsCache.readOnlyReason = 'annotations.json 根节点不是对象；为避免覆盖数据，已拒绝保存';
+    console.error(annotationsCache.readOnlyReason);
+    return annotationsCache;
+  }
+  const wrapped = Object.hasOwn(parsed, 'schemaVersion') || Object.hasOwn(parsed, 'documents');
+  if (!wrapped) {
+    // v0：读取不落盘；第一次真正修改高亮时才加 v1 外层。
+    annotationsCache.documents = parsed;
+    return annotationsCache;
+  }
+  const version = parsed.schemaVersion;
+  annotationsCache.documents = isRecord(parsed.documents) ? parsed.documents : {};
+  for (const [key, value] of Object.entries(parsed)) {
+    if (key !== 'schemaVersion' && key !== 'documents' && !key.startsWith('_')) annotationsCache.extra[key] = value;
+  }
+  if (version !== DATA_SCHEMA_VERSION || !isRecord(parsed.documents)) {
+    annotationsCache.readOnlyReason = version !== DATA_SCHEMA_VERSION
+      ? futureVersionReason('annotations.json', version)
+      : 'annotations.json 的 documents 结构无效；为避免覆盖数据，已拒绝保存';
+    console.error(annotationsCache.readOnlyReason);
   }
   return annotationsCache;
 }
 function persistAnnotationsStore(store) {
+  if (store.readOnlyReason) {
+    console.error(store.readOnlyReason);
+    return false;
+  }
   try {
-    fs.mkdirSync(path.dirname(annotationsPath()), { recursive: true });
-    const tmp = `${annotationsPath()}.tmp`;
-    fs.writeFileSync(tmp, JSON.stringify(store, null, 2));
-    fs.renameSync(tmp, annotationsPath());
-  } catch {}
+    // v0 只在这里按需迁移：路径键和各条高亮 ID 原样留在 documents 内。
+    atomicWriteJson(annotationsPath(), { schemaVersion: DATA_SCHEMA_VERSION, ...store.extra, documents: store.documents });
+    return true;
+  } catch (err) {
+    store.readOnlyReason = `保存 annotations.json 失败，已保留原文件并切换为只读：${err.message}`;
+    console.error(store.readOnlyReason);
+    return false;
+  }
 }
 function sanitizeAnnotationsList(list) {
   if (!Array.isArray(list)) return [];
   const out = [];
+  const ids = new Set();
   for (const it of list) {
-    if (!it || typeof it !== 'object') continue;
+    if (!it || typeof it !== 'object' || Array.isArray(it)) continue;
     const id = typeof it.id === 'string' && it.id.length <= 64 ? it.id : null;
     const quote = typeof it.quote === 'string' ? it.quote.trim().slice(0, 2000) : '';
-    if (!id || !quote) continue;
+    if (!id || !quote || ids.has(id)) continue;
+    ids.add(id);
+    // 未识别的普通字段随高亮保留；下划线字段只供运行期使用。
+    const extra = Object.fromEntries(Object.entries(it).filter(([key]) => !key.startsWith('_')));
     out.push({
+      ...extra,
       id,
       quote,
       prefix: typeof it.prefix === 'string' ? it.prefix.slice(0, 48) : '',
       suffix: typeof it.suffix === 'string' ? it.suffix.slice(0, 48) : '',
-      createdAt: Number.isFinite(it.createdAt) ? it.createdAt : Date.now(),
+      createdAt: Number.isInteger(it.createdAt) && it.createdAt >= 0 ? it.createdAt : Date.now(),
     });
     if (out.length >= 200) break;
   }
   return out;
+}
+function annotationDocumentKey(documents, raw) {
+  const key = nrm(raw);
+  if (Object.hasOwn(documents, key)) return key;
+  // v0 可能保存 Windows 反斜杠路径：比较时兼容，写回仍选中原键，不批量改路径身份。
+  return Object.keys(documents).find((candidate) => nrm(candidate) === key) || key;
 }
 
 function saveReadPositions(positions) {
@@ -102,10 +192,10 @@ function saveReadPositions(positions) {
     .map(([p, top]) => [p, Math.min(10_000_000, Math.round(top))]);
   if (!entries.length) return false;
   const updated = new Set(entries.map(([p]) => p));
+  if (cfgReadOnlyReason) return false;
   cfg.readPositions = Object.fromEntries([...entries.reverse(),
     ...Object.entries(cfg.readPositions || {}).filter(([p]) => !updated.has(p))].slice(0, 80));
-  saveCfg();
-  return true;
+  return saveCfg();
 }
 // 配置字段各自该是什么类型、取值在什么范围，口径与 cfg:set 写入时一致。config.json 能解析成 JSON 不代表
 // 类型对得上（手工改过、旧版本留下的写法）：类型不对的字段当没设置、回到默认值——否则后面按数组、对象用的
@@ -152,35 +242,66 @@ function normalizeCfg(loaded) {
     const type = CFG_TYPES[key];
     if (!type) { out[key] = value; continue; }
     if (!cfgValueOk(type, value)) continue;
-    if (type === 'string[]') out[key] = strings(value);
-    else if (type === 'positions') out[key] = Object.fromEntries(Object.entries(value)
-      .filter(([, top]) => Number.isFinite(top) && top >= 0).map(([p, top]) => [p, Math.min(10_000_000, Math.round(top))]));
+    if (type === 'string[]') {
+      const values = strings(value);
+      out[key] = key === 'recent' ? [...new Set(values)].slice(0, 15) : values;
+    } else if (type === 'positions') out[key] = Object.fromEntries(Object.entries(value)
+      .filter(([p, top]) => absolutePath(p) && p.length < 1024 && Number.isFinite(top) && top >= 0)
+      .map(([p, top]) => [p, Math.min(10_000_000, Math.round(top))]).slice(0, 80));
     else if (type === 'sessions') out[key] = value.filter(isRecord)
       .map((s) => (s.tabs === undefined ? s : { ...s, tabs: Array.isArray(s.tabs) ? strings(s.tabs) : [] }));
     else out[key] = value;
   }
   return out;
 }
+function markCfgReadOnly(reason) {
+  cfgReadOnlyReason = reason;
+  cfg._readOnly = true;
+  cfg._readOnlyReason = reason;
+  console.error(reason);
+}
 function loadCfg() {
-  let raw = null;
-  try { raw = fs.readFileSync(configPath(), 'utf8'); } catch { return; }
-  try {
-    Object.assign(cfg, normalizeCfg(JSON.parse(raw)));
-  } catch {
-    // 断电/崩溃留下的半写文件：留档便于排查，本次用默认配置启动（渲染层会 toast 提示）
-    try { fs.renameSync(configPath(), `${configPath()}.corrupt-${Date.now()}`); } catch {}
-    cfg._corrupt = true;
-    console.error('config.json 损坏，已保留副本（.corrupt-*），本次使用默认配置');
+  const file = configPath();
+  let raw;
+  try { raw = fs.readFileSync(file, 'utf8'); } catch (err) {
+    if (err.code !== 'ENOENT') markCfgReadOnly(`config.json 无法读取；为避免覆盖数据，配置已只读：${err.message}`);
+    return;
   }
+  let parsed;
+  try { parsed = JSON.parse(raw); } catch {
+    // 断电/崩溃留下的半写文件：留档便于排查，本次用默认配置启动（渲染层会 toast 提示）
+    cfg._corrupt = true;
+    if (backupCorruptJson(file)) {
+      console.error('config.json 损坏，已保留副本（.corrupt-*），本次使用默认配置');
+    } else {
+      markCfgReadOnly('config.json 损坏且无法保留副本；为避免覆盖唯一现场，配置已只读');
+    }
+    return;
+  }
+  if (!isRecord(parsed)) {
+    cfg._corrupt = true;
+    markCfgReadOnly('config.json 根节点不是对象；为避免覆盖数据，配置已只读');
+    return;
+  }
+  // 无 schemaVersion 是 v0。未来版本仍读取已认识的字段供本次使用，但所有保存入口都拒绝写盘。
+  if (Object.hasOwn(parsed, 'schemaVersion') && parsed.schemaVersion !== DATA_SCHEMA_VERSION) {
+    Object.assign(cfg, normalizeCfg(parsed));
+    markCfgReadOnly(futureVersionReason('config.json', parsed.schemaVersion));
+    return;
+  }
+  Object.assign(cfg, normalizeCfg(parsed));
 }
 function saveCfg() {
+  if (cfgReadOnlyReason) return false;
   try {
-    fs.mkdirSync(path.dirname(configPath()), { recursive: true });
-    // 临时文件 + rename 原子写；下划线开头的键是运行期标记，不落盘
-    const tmp = `${configPath()}.tmp`;
-    fs.writeFileSync(tmp, JSON.stringify(cfg, (k, v) => (k.startsWith('_') ? undefined : v), 2));
-    fs.renameSync(tmp, configPath());
-  } catch {}
+    // v0/v1 的下次正常保存统一写 v1；未识别字段经 normalizeCfg 保留，下划线运行期字段不落盘。
+    atomicWriteJson(configPath(), { schemaVersion: DATA_SCHEMA_VERSION, ...cfg });
+    cfg.schemaVersion = DATA_SCHEMA_VERSION;
+    return true;
+  } catch (err) {
+    markCfgReadOnly(`保存 config.json 失败，已保留原文件并切换为只读：${err.message}`);
+    return false;
+  }
 }
 
 const themesDir = () => path.join(app.getPath('userData'), 'themes');
@@ -759,8 +880,8 @@ let closedSessionArchive = [];
 const clearClosedArchive = () => { closedSessionArchive = []; };
 
 function savedSessions() {
-  if (Array.isArray(cfg.lastSessions)) return cfg.lastSessions;
-  // 兼容 1.4.0 及更早版本的单窗口记录。
+  if (Array.isArray(cfg.lastSessions) && cfg.lastSessions.length) return cfg.lastSessions;
+  // 兼容 1.4.0 及更早版本的单窗口记录；空 lastSessions 不遮住有效的旧会话。
   if (cfg.lastSession) return [{ ...cfg.lastSession, bounds: cfg.bounds }];
   return [{ tabs: cfg.lastFile ? [cfg.lastFile] : [], current: cfg.lastFile,
     treeRoot: cfg.lastFolder, bounds: cfg.bounds }];
@@ -1519,31 +1640,33 @@ function registerIpc() {
     const actual = await resolve(win, raw);
     if (!actual) return [];
     const store = loadAnnotationsStore();
-    return Array.isArray(store[nrm(raw)]) ? store[nrm(raw)] : [];
+    const list = store.documents[annotationDocumentKey(store.documents, raw)];
+    return Array.isArray(list) ? list : [];
   });
   handle('ann:save', async (win, raw, list) => {
     if (!absolutePath(raw) || !isMd(raw)) return false;
     const actual = await resolve(win, raw);
     if (!actual) return false;
     const store = loadAnnotationsStore();
-    const key = nrm(raw);
+    if (store.readOnlyReason) return false;
+    const documents = store.documents;
+    const key = annotationDocumentKey(documents, raw);
     const cleaned = sanitizeAnnotationsList(list);
     if (cleaned.length) {
-      delete store[key];
-      store[key] = cleaned;
-      const keys = Object.keys(store);
-      while (keys.length > 500) { delete store[keys.shift()]; }
+      delete documents[key];
+      documents[key] = cleaned;
     } else {
-      delete store[key];
+      delete documents[key];
     }
-    persistAnnotationsStore(store);
-    return true;
+    const keys = Object.keys(documents);
+    while (keys.length > 500) delete documents[keys.shift()];
+    return persistAnnotationsStore(store);
   });
   // 顺带告诉渲染层系统当前是不是深色：启动时它拿到配置就能定主题，不必再等一次往返
   //（那一刻主进程多半正忙着把窗口显示出来，一次往返要好几毫秒）
   handle('cfg:get', () => Object.assign({}, cfg, { _systemDark: nativeTheme.shouldUseDarkColors }));
   handle('cfg:set', (win, patch) => {
-    if (!patch || typeof patch !== 'object') return false;
+    if (cfgReadOnlyReason || !patch || typeof patch !== 'object') return false;
     for (const k of ['sidebar', 'sidebarWidth', 'treeSort', 'expandedDirs', 'showNumbering', 'cjkSpacing']) {
       if (Object.hasOwn(patch, k)) cfg[k] = patch[k];
     }
@@ -1564,9 +1687,9 @@ function registerIpc() {
       const f = patch.fontFamily;
       cfg.fontFamily = typeof f === 'string' && f.length <= 200 && /^[\w\s\u4e00-\u9fff",.'\-()+]+$/.test(f) ? f : null;
     }
-    saveCfg();
-    if (Object.hasOwn(patch, 'sidebar')) buildMenu();
-    return true;
+    const saved = saveCfg();
+    if (saved && Object.hasOwn(patch, 'sidebar')) buildMenu();
+    return saved;
   });
   handle('app:saveReadPositions', (win, positions) => saveReadPositions(positions));
   ipcMain.on('app:flushReadPositions', (event, positions) => {
@@ -1575,6 +1698,7 @@ function registerIpc() {
   // 主题（偏好面板与菜单共用；切换后广播给所有窗口）
   handle('app:themeList', () => listUserThemes());
   handle('app:setTheme', (win, mode, userFile) => {
+    if (cfgReadOnlyReason) return false;
     const userThemes = listUserThemes();
     if (typeof userFile === 'string' && userFile && userThemes.some((t) => t.file === userFile)) {
       cfg.userTheme = userFile;
@@ -1582,10 +1706,12 @@ function registerIpc() {
       cfg.theme = mode;
       cfg.userTheme = null;
     } else return false;
-    saveCfg();
-    buildMenu();
-    sendAll('menu:theme', cfg.theme || 'auto', cfg.userTheme);
-    return true;
+    const saved = saveCfg();
+    if (saved) {
+      buildMenu();
+      sendAll('menu:theme', cfg.theme || 'auto', cfg.userTheme);
+    }
+    return saved;
   });
   on('ctx:tree', async (win, x, y, info) => {
     if (await resolve(win, info?.path)) popupTreeMenu(win, x, y, info);

@@ -1921,8 +1921,8 @@ async function addSelectionHighlight() {
   currentHighlights = [...currentHighlights, item];
   applyHighlights(writeEl, currentHighlights);
   try { window.getSelection()?.removeAllRanges(); } catch {}
-  await mdr.saveAnnotations(currentFile, currentHighlights);
-  showToast('已添加本地高亮摘录（不改动原文件）');
+  const saved = await mdr.saveAnnotations(currentFile, currentHighlights);
+  showToast(saved === false ? '高亮保存失败：数据文件只读或写入失败，请升级应用或检查文件' : '已添加本地高亮摘录（不改动原文件）');
 }
 async function removeHighlightById(id) {
   if (!currentFile || !id) return;
@@ -1930,8 +1930,8 @@ async function removeHighlightById(id) {
   if (next.length === currentHighlights.length) return;
   currentHighlights = next;
   clearHighlightMarks(writeEl, id);
-  await mdr.saveAnnotations(currentFile, currentHighlights);
-  showToast('已移除高亮');
+  const saved = await mdr.saveAnnotations(currentFile, currentHighlights);
+  showToast(saved === false ? '高亮保存失败：数据文件只读或写入失败，请升级应用或检查文件' : '已移除高亮');
 }
 
 // ---------- 右侧分屏对照阅读（src/split-view.js） ----------
@@ -2761,7 +2761,8 @@ async function init() {
   // Windows：隐藏自绘标题栏（用系统默认标题栏）
   if (/Windows/i.test(navigator.userAgent)) document.body.classList.add('win32');
   cfg = await mdr.getCfg();
-  if (cfg && cfg._corrupt) showToast('配置文件已损坏，本次使用默认设置启动（原文件保留为 config.json.corrupt-*）');
+  if (cfg && cfg._readOnlyReason) showToast(cfg._readOnlyReason);
+  else if (cfg && cfg._corrupt) showToast('配置文件已损坏，本次使用默认设置启动（原文件保留为 config.json.corrupt-*）');
   themeMode = ['light', 'sepia', 'dark'].includes(cfg.theme) ? cfg.theme : 'auto';
   sysDark = typeof cfg._systemDark === 'boolean' ? cfg._systemDark // 主进程随配置一起带回来的
     : mdr.systemDark ? await mdr.systemDark() : window.matchMedia('(prefers-color-scheme: dark)').matches;

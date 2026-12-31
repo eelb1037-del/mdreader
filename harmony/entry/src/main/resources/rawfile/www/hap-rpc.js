@@ -70,54 +70,176 @@
     return { ok: !!r.ok, entries: Array.isArray(r.entries) ? r.entries : [], err: r.err };
   }
 
+  const DATA_SCHEMA_VERSION = 1;
+  const hasOwn = (value, key) => Object.prototype.hasOwnProperty.call(value, key);
+  const futureVersionReason = (name, version) =>
+    `${name} 的 schemaVersion ${String(version)} 不受当前版本支持；已按只读方式打开，拒绝保存，请升级 MDReader`;
+  const dataPath = (p) => typeof p === 'string' && !p.includes('\0') && /^(?:\/|[a-z]:[\\/])/i.test(p);
+  const strings = (list) => list.filter((x) => typeof x === 'string');
   const DEFAULTS = {
     theme: 'auto', userTheme: null, userThemeDark: false, sidebar: true, sidebarWidth: 280,
     lastFile: null, lastFolder: null, recent: [], bounds: null, treeSort: 'name', expandedDirs: [],
     showNumbering: false, cjkSpacing: false, readPositions: {}, fontFamily: null,
     lastSessions: null, lastSession: null, pdfScale: 'page-width', pdfInvert: false,
   };
-  let cfg = { ...DEFAULTS };
-  try {
-    const loaded = parse(fsRead(configPath), null);
-    if (isRecord(loaded)) {
-      for (const [k, v] of Object.entries(loaded)) if (!k.startsWith('_')) cfg[k] = v;
+  const CFG_TYPES = {
+    theme: 'string', userTheme: 'string?', userThemeDark: 'boolean', sidebar: 'boolean', sidebarWidth: 'number',
+    lastFile: 'string?', lastFolder: 'string?', recent: 'string[]', bounds: 'object?', treeSort: 'string',
+    expandedDirs: 'string[]', showNumbering: 'boolean', cjkSpacing: 'boolean', readPositions: 'positions',
+    fontFamily: 'font?', lastSessions: 'sessions', lastSession: 'object?', pdfScale: 'pdfScale?', pdfInvert: 'boolean',
+    fontSize: 'number:12..32?', lineHeight: 'number:1.4..2.2?', contentWidth: 'number:700..1400?',
+  };
+  function cfgValueOk(type, value) {
+    if (value === null) return type.endsWith('?');
+    const [kind, range] = type.replace('?', '').split(':');
+    switch (kind) {
+      case 'string': return typeof value === 'string';
+      case 'font': return typeof value === 'string' && value.length <= 200 && /^[\w\s\u4e00-\u9fff",.'\-()+]+$/.test(value);
+      case 'number': {
+        if (!Number.isFinite(value)) return false;
+        if (!range) return true;
+        const [min, max] = range.split('..').map(Number);
+        return value >= min && value <= max;
+      }
+      case 'pdfScale': return (Number.isFinite(value) && value >= 0.25 && value <= 5)
+        || ['page-width', 'page-fit', 'page-actual'].includes(value);
+      case 'boolean': return typeof value === 'boolean';
+      case 'string[]': case 'sessions': return Array.isArray(value);
+      case 'object': case 'positions': return isRecord(value);
+      default: return false;
     }
-  } catch { /* 首次启动或配置不存在 */ }
-  cfg.recent = Array.isArray(cfg.recent) ? cfg.recent.filter((x) => typeof x === 'string') : [];
-  cfg.expandedDirs = Array.isArray(cfg.expandedDirs) ? cfg.expandedDirs.filter((x) => typeof x === 'string') : [];
-  cfg.readPositions = isRecord(cfg.readPositions) ? cfg.readPositions : {};
+  }
+  function normalizeCfg(loaded) {
+    const out = {};
+    for (const [key, value] of Object.entries(loaded)) {
+      if (key.startsWith('_')) continue;
+      const type = CFG_TYPES[key];
+      if (!type) { out[key] = value; continue; }
+      if (!cfgValueOk(type, value)) continue;
+      if (type === 'string[]') {
+        const values = strings(value);
+        out[key] = key === 'recent' ? [...new Set(values)].slice(0, 15) : values;
+      } else if (type === 'positions') out[key] = Object.fromEntries(Object.entries(value)
+        .filter(([p, top]) => dataPath(p) && p.length < 1024 && Number.isFinite(top) && top >= 0)
+        .map(([p, top]) => [p, Math.min(10000000, Math.round(top))]).slice(0, 80));
+      else if (type === 'sessions') out[key] = value.filter(isRecord)
+        .map((s) => (s.tabs === undefined ? s : { ...s, tabs: Array.isArray(s.tabs) ? strings(s.tabs) : [] }));
+      else out[key] = value;
+    }
+    return out;
+  }
+
+  let cfg = { ...DEFAULTS };
+  let cfgReadOnlyReason = '';
+  function markCfgReadOnly(reason) {
+    cfgReadOnlyReason = reason;
+    cfg._readOnly = true;
+    cfg._readOnlyReason = reason;
+    console.error('[mdr hap]', reason);
+  }
+  let configText = null;
+  try { configText = fsRead(configPath); } catch (e) {
+    if (fsStat(configPath).exists) markCfgReadOnly(`config.json 无法读取；为避免覆盖数据，配置已只读：${e.message}`);
+  }
+  if (configText !== null) {
+    let loaded;
+    try { loaded = JSON.parse(configText); } catch {
+      cfg._corrupt = true;
+      markCfgReadOnly('config.json 损坏；原文件已保留，本次使用默认配置且拒绝覆盖，请修复或备份后重试');
+    }
+    if (!cfgReadOnlyReason) {
+      if (!isRecord(loaded)) {
+        cfg._corrupt = true;
+        markCfgReadOnly('config.json 根节点不是对象；为避免覆盖数据，配置已只读');
+      } else {
+        if (hasOwn(loaded, 'schemaVersion') && loaded.schemaVersion !== DATA_SCHEMA_VERSION) {
+          Object.assign(cfg, normalizeCfg(loaded));
+          markCfgReadOnly(futureVersionReason('config.json', loaded.schemaVersion));
+        } else {
+          // v0 无 schemaVersion；v0/v1 都归一读，只有正常保存时才写 v1。
+          Object.assign(cfg, normalizeCfg(loaded));
+        }
+      }
+    }
+  }
 
   let cfgSaveTimer = null;
   function saveCfgNow() {
     if (cfgSaveTimer) { clearTimeout(cfgSaveTimer); cfgSaveTimer = null; }
+    if (cfgReadOnlyReason) return false;
     try {
-      fsWrite(configPath, JSON.stringify(cfg, (k, v) => (k.startsWith('_') ? undefined : v), 2));
+      const text = JSON.stringify({ schemaVersion: DATA_SCHEMA_VERSION, ...cfg },
+        (k, v) => (k.startsWith('_') ? undefined : v), 2) + '\n';
+      fsWrite(configPath, text);
+      cfg.schemaVersion = DATA_SCHEMA_VERSION;
       return true;
     } catch (e) {
-      console.error('[mdr hap] save config failed', e);
+      markCfgReadOnly(`保存 config.json 失败，已保留原文件并切换为只读：${e.message}`);
       return false;
     }
   }
   function scheduleSaveCfg() {
-    if (cfgSaveTimer) return;
+    if (cfgReadOnlyReason) return false;
+    if (cfgSaveTimer) return true;
     cfgSaveTimer = setTimeout(() => { cfgSaveTimer = null; saveCfgNow(); }, 150);
+    return true;
   }
 
-  let annotations = null;
+  let annotations = null; // { documents, extra, readOnlyReason }
   function loadAnnotations() {
     if (annotations) return annotations;
-    try {
-      const raw = parse(fsRead(annotationsPath), {});
-      annotations = isRecord(raw) ? raw : {};
-    } catch { annotations = {}; }
+    annotations = { documents: {}, extra: {}, readOnlyReason: '' };
+    let text;
+    try { text = fsRead(annotationsPath); } catch (e) {
+      if (fsStat(annotationsPath).exists) {
+        annotations.readOnlyReason = `annotations.json 无法读取；为避免覆盖数据，已拒绝保存：${e.message}`;
+        console.error('[mdr hap]', annotations.readOnlyReason);
+      }
+      return annotations;
+    }
+    let raw;
+    try { raw = JSON.parse(text); } catch {
+      annotations.corrupt = true;
+      annotations.readOnlyReason = 'annotations.json 损坏；原文件已保留且拒绝覆盖，请先备份或修复';
+      console.error('[mdr hap]', annotations.readOnlyReason);
+      return annotations;
+    }
+    if (!isRecord(raw)) {
+      annotations.readOnlyReason = 'annotations.json 根节点不是对象；为避免覆盖数据，已拒绝保存';
+      console.error('[mdr hap]', annotations.readOnlyReason);
+      return annotations;
+    }
+    const wrapped = hasOwn(raw, 'schemaVersion') || hasOwn(raw, 'documents');
+    if (!wrapped) {
+      annotations.documents = raw;
+      return annotations;
+    }
+    annotations.documents = isRecord(raw.documents) ? raw.documents : {};
+    for (const [key, value] of Object.entries(raw)) {
+      if (key !== 'schemaVersion' && key !== 'documents' && !key.startsWith('_')) annotations.extra[key] = value;
+    }
+    if (raw.schemaVersion !== DATA_SCHEMA_VERSION || !isRecord(raw.documents)) {
+      annotations.readOnlyReason = raw.schemaVersion !== DATA_SCHEMA_VERSION
+        ? futureVersionReason('annotations.json', raw.schemaVersion)
+        : 'annotations.json 的 documents 结构无效；为避免覆盖数据，已拒绝保存';
+      console.error('[mdr hap]', annotations.readOnlyReason);
+    }
     return annotations;
   }
   function saveAnnotationsStore() {
+    const store = loadAnnotations();
+    if (store.readOnlyReason) {
+      console.error('[mdr hap]', store.readOnlyReason);
+      return false;
+    }
     try {
-      fsWrite(annotationsPath, JSON.stringify(loadAnnotations(), null, 2));
+      const text = JSON.stringify({ schemaVersion: DATA_SCHEMA_VERSION, ...store.extra, documents: store.documents },
+        (k, v) => (k.startsWith('_') ? undefined : v), 2) + '\n';
+      fsWrite(annotationsPath, text);
       return true;
     } catch (e) {
-      console.error('[mdr hap] save annotations failed', e);
+      store.readOnlyReason = `保存 annotations.json 失败，已保留原文件并切换为只读：${e.message}`;
+      console.error('[mdr hap]', store.readOnlyReason);
       return false;
     }
   }
@@ -147,7 +269,7 @@
   }
   function getCfg() { return clone(cfg); }
   function setCfg(patch) {
-    if (!isRecord(patch)) return false;
+    if (cfgReadOnlyReason || !isRecord(patch)) return false;
     for (const k of ['sidebar', 'sidebarWidth', 'treeSort', 'expandedDirs', 'showNumbering', 'cjkSpacing']) {
       if (Object.prototype.hasOwnProperty.call(patch, k)) cfg[k] = patch[k];
     }
@@ -169,9 +291,9 @@
     return saveCfgNow();
   }
   function saveReadPositions(positions) {
-    if (!isRecord(positions)) return false;
+    if (cfgReadOnlyReason || !isRecord(positions)) return false;
     const entries = Object.entries(positions)
-      .filter(([p, top]) => typeof p === 'string' && p.length < 1024 && Number.isFinite(top) && top >= 0)
+      .filter(([p, top]) => dataPath(p) && p.length < 1024 && Number.isFinite(top) && top >= 0)
       .map(([p, top]) => [p, Math.min(10000000, Math.round(top))]);
     if (!entries.length) return false;
     const updated = new Set(entries.map(([p]) => p));
@@ -179,8 +301,7 @@
       ...entries.reverse(),
       ...Object.entries(cfg.readPositions || {}).filter(([p]) => !updated.has(p)),
     ].slice(0, 80));
-    scheduleSaveCfg();
-    return true;
+    return scheduleSaveCfg();
   }
   function flushReadPositions(positions) {
     // 即使本次没有新的有效位置，也要把此前 150ms 防抖窗口里的会话/配置同步落盘。
@@ -292,7 +413,7 @@
       return false;
     }
     if (!tabOrder.includes(p)) tabOrder.push(p);
-    cfg.recent = [p, ...cfg.recent.filter((x) => x !== p)].slice(0, 20);
+    cfg.recent = [p, ...cfg.recent.filter((x) => x !== p)].slice(0, 15);
     emit('recent:changed', cfg.recent.slice());
     cfg.lastFile = p;
     activeFile = p;
@@ -482,37 +603,48 @@
   function sanitizeAnnotationsList(list) {
     if (!Array.isArray(list)) return [];
     const out = [];
+    const ids = new Set();
     for (const it of list) {
       if (!isRecord(it)) continue;
       const id = typeof it.id === 'string' && it.id.length <= 64 ? it.id : null;
       const quote = typeof it.quote === 'string' ? it.quote.trim().slice(0, 2000) : '';
-      if (!id || !quote) continue;
+      if (!id || !quote || ids.has(id)) continue;
+      ids.add(id);
+      const extra = Object.fromEntries(Object.entries(it).filter(([key]) => !key.startsWith('_')));
       out.push({
-        id, quote,
+        ...extra, id, quote,
         prefix: typeof it.prefix === 'string' ? it.prefix.slice(0, 48) : '',
         suffix: typeof it.suffix === 'string' ? it.suffix.slice(0, 48) : '',
-        createdAt: Number.isFinite(it.createdAt) ? it.createdAt : Date.now(),
+        createdAt: Number.isInteger(it.createdAt) && it.createdAt >= 0 ? it.createdAt : Date.now(),
       });
       if (out.length >= 200) break;
     }
     return out;
   }
+  function annotationDocumentKey(documents, raw) {
+    const key = nrm(raw);
+    if (hasOwn(documents, key)) return key;
+    return Object.keys(documents).find((candidate) => nrm(candidate) === key) || key;
+  }
   function getAnnotations(raw) {
     if (!isMd(raw)) return [];
     const store = loadAnnotations();
-    return Array.isArray(store[nrm(raw)]) ? store[nrm(raw)] : [];
+    const list = store.documents[annotationDocumentKey(store.documents, raw)];
+    return Array.isArray(list) ? list : [];
   }
   function saveAnnotations(raw, list) {
     if (!isMd(raw)) return false;
     const store = loadAnnotations();
-    const key = nrm(raw);
+    if (store.readOnlyReason) return false;
+    const documents = store.documents;
+    const key = annotationDocumentKey(documents, raw);
     const cleaned = sanitizeAnnotationsList(list);
     if (cleaned.length) {
-      delete store[key];
-      store[key] = cleaned;
-      const keys = Object.keys(store);
-      while (keys.length > 500) delete store[keys.shift()];
-    } else delete store[key];
+      delete documents[key];
+      documents[key] = cleaned;
+    } else delete documents[key];
+    const keys = Object.keys(documents);
+    while (keys.length > 500) delete documents[keys.shift()];
     return saveAnnotationsStore();
   }
 
@@ -527,6 +659,7 @@
   }
   function eCss(f) { return /\.css$/i.test(f); }
   function setTheme(mode, userFile) {
+    if (cfgReadOnlyReason) return false;
     const themes = themeList();
     if (typeof userFile === 'string' && userFile && themes.some((t) => t.file === userFile)) {
       cfg.userTheme = userFile;
@@ -559,7 +692,12 @@
     } catch {}
     if (!booted) {
       booted = true;
-      const ses = isRecord(cfg.lastSession) ? cfg.lastSession : null;
+      // 与桌面端一致：优先非空 lastSessions（HAP 恢复最后一个窗口），再退回旧 lastSession。
+      const sessions = Array.isArray(cfg.lastSessions) ? cfg.lastSessions.filter(isRecord) : [];
+      const ses = sessions.length ? sessions[sessions.length - 1]
+        : isRecord(cfg.lastSession) ? cfg.lastSession
+          : { tabs: typeof cfg.lastFile === 'string' && cfg.lastFile ? [cfg.lastFile] : [],
+              current: cfg.lastFile, treeRoot: cfg.lastFolder };
       const tabs = [];
       if (ses && Array.isArray(ses.tabs)) {
         for (const raw of ses.tabs) {

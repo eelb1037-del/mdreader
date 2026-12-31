@@ -636,6 +636,171 @@ test('分屏监听竞态：watchSplit 尚未完成时立即 unwatchSplit，不�
   assert.deepEqual(watched, []);
 });
 
+test('Electron config v0 双读、限额和下次保存迁移 v1，v1 重载保留未知字段', async (t) => {
+  const { dir } = await fixtures(t);
+  const profile = path.join(dir, 'profile');
+  await fs.mkdir(profile);
+  const recent = [...Array.from({ length: 17 }, (_, i) => `/tmp/recent-${i}.md`), '/tmp/recent-0.md'];
+  const readPositions = Object.fromEntries(Array.from({ length: 85 }, (_, i) => [`/tmp/position-${i}.md`, i + 0.4]));
+  const legacy = JSON.stringify({ theme: 'sepia', recent, readPositions, extension: { keep: 'yes' } });
+  const file = path.join(profile, 'config.json');
+  await fs.writeFile(file, legacy);
+
+  const main = await loadMain(t, dir);
+  const [win] = main.windows;
+  const loaded = await main.invoke(win, 'cfg:get');
+  assert.equal(loaded.schemaVersion, undefined);
+  assert.equal(loaded.theme, 'sepia');
+  assert.equal(loaded.extension.keep, 'yes');
+  assert.equal(loaded.recent.length, 15);
+  assert.equal(Object.keys(loaded.readPositions).length, 80);
+  assert.equal(await fs.readFile(file, 'utf8'), legacy, '读取 v0 不应提前迁移');
+
+  assert.equal(await main.invoke(win, 'cfg:set', { sidebar: false }), true);
+  const migratedText = await fs.readFile(file, 'utf8');
+  const migrated = JSON.parse(migratedText);
+  assert.equal(migrated.schemaVersion, 1);
+  assert.equal(migrated.sidebar, false);
+  assert.equal(migrated.extension.keep, 'yes');
+  assert.equal(migrated.recent.length, 15);
+  assert.equal(Object.keys(migrated.readPositions).length, 80);
+
+  const reloaded = await loadMain(t, dir);
+  const v1 = await reloaded.invoke(reloaded.windows[0], 'cfg:get');
+  assert.equal(v1.schemaVersion, 1);
+  assert.equal(v1.extension.keep, 'yes');
+  assert.equal(await reloaded.invoke(reloaded.windows[0], 'cfg:set', { showNumbering: true }), true);
+  const roundTrip = await reloaded.config();
+  assert.equal(roundTrip.schemaVersion, 1);
+  assert.equal(roundTrip.showNumbering, true);
+  assert.equal(roundTrip.extension.keep, 'yes');
+});
+
+test('Electron annotations v0 读取不改盘，修改时迁移 v1 并保持路径和 ID，v1 可 round-trip', async (t) => {
+  const { dir, paths: [a, b] } = await fixtures(t);
+  const profile = path.join(dir, 'profile');
+  await fs.mkdir(profile);
+  const file = path.join(profile, 'annotations.json');
+  const first = { id: 'hl-a', quote: '旧高亮', prefix: '', suffix: '', createdAt: 1, custom: 'keep' };
+  const second = { id: 'hl-b', quote: '另一篇', createdAt: 2 };
+  const legacy = JSON.stringify({ [a]: [first], [b]: [second] });
+  await fs.writeFile(file, legacy);
+
+  const main = await loadMain(t, dir, [a]);
+  const [win] = main.windows;
+  await main.ready(win);
+  assert.equal((await main.invoke(win, 'ann:get', a))[0].id, 'hl-a');
+  assert.equal(await fs.readFile(file, 'utf8'), legacy, '只读高亮不应迁移');
+  assert.equal(await main.invoke(win, 'ann:save', a, [first]), true);
+  const migrated = JSON.parse(await fs.readFile(file, 'utf8'));
+  assert.equal(migrated.schemaVersion, 1);
+  assert.deepEqual(Object.keys(migrated.documents).sort(), [a, b].sort());
+  assert.equal(migrated.documents[a][0].id, 'hl-a');
+  assert.equal(migrated.documents[a][0].custom, 'keep');
+  assert.equal(migrated.documents[b][0].id, 'hl-b');
+  assert.equal(migrated[a], undefined);
+
+  const withMetadata = JSON.stringify({ ...migrated, vendorMetadata: { keep: 42 } });
+  await fs.writeFile(file, withMetadata);
+  const reloaded = await loadMain(t, dir, [a]);
+  const otherWin = reloaded.windows[0];
+  await reloaded.ready(otherWin);
+  assert.equal(await reloaded.invoke(otherWin, 'ann:save', b, [second]), true);
+  const roundTrip = JSON.parse(await fs.readFile(file, 'utf8'));
+  assert.equal(roundTrip.schemaVersion, 1);
+  assert.equal(roundTrip.vendorMetadata.keep, 42);
+  assert.equal(roundTrip.documents[a][0].id, 'hl-a');
+  assert.equal(roundTrip.documents[b][0].id, 'hl-b');
+  assert.equal(roundTrip.documents.documents, undefined);
+});
+
+test('Electron future config/annotations 可读已知数据但保存拒绝且原文不变', async (t) => {
+  const { dir, paths: [doc] } = await fixtures(t);
+  const profile = path.join(dir, 'profile');
+  await fs.mkdir(profile);
+  const configFile = path.join(profile, 'config.json');
+  const annotationsFile = path.join(profile, 'annotations.json');
+  const futureCfg = JSON.stringify({ schemaVersion: 9, theme: 'dark', futureField: { keep: true } });
+  const futureAnn = JSON.stringify({
+    schemaVersion: 9,
+    documents: { [doc]: [{ id: 'future-id', quote: '未来', createdAt: 1 }] },
+    futureMetadata: 'keep',
+  });
+  await fs.writeFile(configFile, futureCfg);
+  await fs.writeFile(annotationsFile, futureAnn);
+
+  const main = await loadMain(t, dir, [doc]);
+  const [win] = main.windows;
+  const cfg = await main.invoke(win, 'cfg:get');
+  assert.equal(cfg.theme, 'dark');
+  assert.equal(cfg.futureField.keep, true);
+  assert.equal(cfg._readOnly, true);
+  assert.match(cfg._readOnlyReason, /schemaVersion 9/);
+  assert.equal(await main.invoke(win, 'cfg:set', { sidebar: false }), false);
+  assert.equal(await main.invoke(win, 'app:setTheme', 'light', null), false);
+  assert.equal(await main.invoke(win, 'app:saveReadPositions', { [doc]: 20 }), false);
+
+  await main.ready(win);
+  const list = await main.invoke(win, 'ann:get', doc);
+  assert.equal(list[0].id, 'future-id');
+  assert.equal(await main.invoke(win, 'ann:save', doc, []), false);
+  assert.equal(await fs.readFile(configFile, 'utf8'), futureCfg);
+  assert.equal(await fs.readFile(annotationsFile, 'utf8'), futureAnn);
+});
+
+test('Electron 损坏 JSON 先保留 .corrupt 副本，再用 v1 写新文件', async (t) => {
+  const { dir, paths: [doc] } = await fixtures(t);
+  const profile = path.join(dir, 'profile');
+  await fs.mkdir(profile);
+  const configFile = path.join(profile, 'config.json');
+  const annotationsFile = path.join(profile, 'annotations.json');
+  const badCfg = '{config not json';
+  const badAnn = '{annotations not json';
+  await fs.writeFile(configFile, badCfg);
+  await fs.writeFile(annotationsFile, badAnn);
+
+  const main = await loadMain(t, dir, [doc]);
+  const [win] = main.windows;
+  const cfg = await main.invoke(win, 'cfg:get');
+  assert.equal(cfg._corrupt, true);
+  assert.equal(cfg._readOnly, undefined);
+  const configBackups = (await fs.readdir(profile)).filter((name) => name.startsWith('config.json.corrupt-'));
+  assert.equal(configBackups.length, 1);
+  assert.equal(await fs.readFile(path.join(profile, configBackups[0]), 'utf8'), badCfg);
+
+  await main.ready(win);
+  assert.equal((await main.config()).schemaVersion, 1);
+  assert.deepEqual(Array.from(await main.invoke(win, 'ann:get', doc)), []);
+  const annotationBackups = (await fs.readdir(profile)).filter((name) => name.startsWith('annotations.json.corrupt-'));
+  assert.equal(annotationBackups.length, 1);
+  assert.equal(await fs.readFile(path.join(profile, annotationBackups[0]), 'utf8'), badAnn);
+  assert.equal(await main.invoke(win, 'ann:save', doc, [{ id: 'new-id', quote: '正文', createdAt: 1 }]), true);
+  const saved = JSON.parse(await fs.readFile(annotationsFile, 'utf8'));
+  assert.equal(saved.schemaVersion, 1);
+  assert.equal(saved.documents[doc][0].id, 'new-id');
+});
+
+test('Electron annotations 保存时统一限制 500 篇、每篇 200 条', async (t) => {
+  const { dir, paths: [doc] } = await fixtures(t);
+  const profile = path.join(dir, 'profile');
+  await fs.mkdir(profile);
+  const file = path.join(profile, 'annotations.json');
+  const documents = Object.fromEntries(Array.from({ length: 501 }, (_, i) =>
+    [`/tmp/old-${i}.md`, [{ id: `old-${i}`, quote: '旧', createdAt: i }]]));
+  await fs.writeFile(file, JSON.stringify(documents));
+  const main = await loadMain(t, dir, [doc]);
+  const [win] = main.windows;
+  await main.ready(win);
+  const list = Array.from({ length: 205 }, (_, i) => ({ id: `new-${i}`, quote: `正文${i}`, createdAt: i }));
+  assert.equal(await main.invoke(win, 'ann:save', doc, list), true);
+  const saved = JSON.parse(await fs.readFile(file, 'utf8'));
+  assert.equal(saved.schemaVersion, 1);
+  assert.equal(Object.keys(saved.documents).length, 500);
+  assert.equal(saved.documents[doc].length, 200);
+  assert.equal(saved.documents[doc][0].id, 'new-0');
+  assert.equal(saved.documents[doc][199].id, 'new-199');
+});
+
 // 进程退出前核对：本文件建过的临时目录一个都没留下。用例都跑完之后才触发的东西（迟到的定时器、
 // 没关掉的文件监听）在这里才暴露得出来——以前「最近文件」变化后延迟重建菜单的定时器就会把已经
 // 清理掉的目录重新建出来，每跑一次留下三四个空目录
