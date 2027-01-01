@@ -38,6 +38,9 @@ npm run package   # Apple Silicon 打包，生成 .app 和版本化 ZIP
 ### 正式发布 macOS 版本
 
 1. 先修改根目录 `package.json` 的 `version`（例如 `1.5.8`），提交并推送到 `main`。
+   `package.json` 也是鸿蒙侧版本号的唯一来源：改完顺手跑一下 `node harmony/scripts/sync-version.mjs`，
+   把 HAP 的版本元数据（`app.json5`、`oh-package.json5`、`NativeBridge.ets`、`hap-rpc.js` 的默认值）一起提交。
+   `build:harmony` 构建时也会自动同步，但那样源码里的值会落后一版，从标签直接打包时版本对不上。
 2. 在 GitHub 上**预先创建同名 Release**（例如 `v1.5.8`），草稿也可以。工作流不会自动创建 Release。
 3. 创建并推送标签：
    ```bash

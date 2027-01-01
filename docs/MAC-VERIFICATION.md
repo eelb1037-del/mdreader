@@ -1,7 +1,14 @@
 # MDReader：Mac 后续验证清单
 
 > 目标提交：`a683de3 feat: migrate persisted data to schema v1`。
-> 当前只完成了开发机与 GitHub Actions 验证，**先不要创建标签、不要发布 Release**。在 Mac 上验证旧数据和打包应用后，再决定版本号与发布说明。
+
+> **状态（2026-12-31）：本清单已在 Mac 上执行完毕，v1.5.8 已发布。** 下文保留作记录，其中的「先不要发布」是针对验证之前说的。
+>
+> - 自动化：`npm test` 104 项全过、无跳过（DOM 测试在本机有 Electron 运行时，实际执行）；`npm run build`、`npm run package`、冒烟通过。
+> - 真实配置的副本上 7 项核对全过：读取后 19 个字段逐字段不变；保存后只有改动的字段变化，会话、最近文件、阅读位置一致；更新版本只读且原文件逐字节不变；损坏配置先留 `.corrupt-*` 副本；写失败时旧文件不动；高亮迁移保留路径键和 ID。
+> - 真实配置上：装上 1.5.8 后启动，配置迁移到 v1，9 个标签页和当前文档都在，没有丢字段。
+>
+> 验证之后修掉的问题（都不在本文档的检查范围内）：HAP 上阅读位置同步落盘失败被报成成功；HAP 会复用桌面端留下的 `lastSessions`、让关掉的标签复活；HAP 版本元数据落后一版。详见 `git log`。
 
 ## 本轮主要改动总结
 
@@ -58,12 +65,19 @@ a683de3 feat: migrate persisted data to schema v1
 
 ```bash
 STAMP=$(date +%Y%m%d-%H%M%S)
-mkdir -p "$HOME/Desktop/mdreader-check-$STAMP"
-cp "$HOME/Library/Application Support/MDReader/config.json" \
-  "$HOME/Desktop/mdreader-check-$STAMP/config.before.json" 2>/dev/null || true
-cp "$HOME/Library/Application Support/MDReader/annotations.json" \
-  "$HOME/Desktop/mdreader-check-$STAMP/annotations.before.json" 2>/dev/null || true
+DEST="$HOME/Desktop/mdreader-check-$STAMP"
+mkdir -p "$DEST"
+# 没有高亮时 annotations.json 不存在,这不算失败;其它错误(磁盘满、没有权限)要报出来。
+# 以前写成 `|| true`,什么错都吞掉,备份没成也不知道
+SRC="$HOME/Library/Application Support/MDReader"
+[ -f "$SRC/annotations.json" ] || echo "（没有 annotations.json：还没有高亮，正常）"
+for name in config.json annotations.json; do
+  [ -f "$SRC/$name" ] && cp "$SRC/$name" "$DEST/${name%.json}.before.json"
+done
+ls -l "$DEST"   # 确认 config.before.json 在
 ```
+
+`config.before.json` 必须在；不在就不要往下做。
 
 测试过程中若发现最近文件、阅读位置或高亮异常，先停止应用并保留备份，不要继续反复保存。
 
@@ -103,7 +117,7 @@ open dist-out/MDReader-darwin-arm64/MDReader.app
 1. 上次标签页、当前文档、最近文件、阅读位置、主题和字体正常恢复。
 2. 原来的高亮仍显示，点击后能跳到正确位置。
 3. 普通打开、关闭和重启后，状态没有翻倍或丢失。
-4. 修改一个设置后，`config.json` 根节点出现：
+4. 修改一个设置后，`config.json` 根节点出现：（实际上启动后打开文档就会到了——那是一次普通保存，不必等到改设置）
 
    ```json
    "schemaVersion": 1
