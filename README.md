@@ -83,7 +83,7 @@ npm run package    # 需要 Apple Silicon macOS
 ### HarmonyOS HAP 与 Release 的边界
 
 - HAP 不随 macOS GitHub Release 自动发布。
-- HAP 由本地命令构建和签名：`npm run test:harmony`、`npm run build:harmony`、`npm run sign:harmony`。
+- HAP 由本地命令构建和签名：`npm run build:harmony`、`npm run sign:harmony`。鸿蒙侧持久化逻辑（`hap-rpc.js`）的测试包含在 `npm test` 里，没有单独的脚本。
 - 当前签名是绑定本机 UDID 的测试签名，只适合当前测试设备。
 
 ## 快速开始
