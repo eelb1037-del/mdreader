@@ -1,7 +1,7 @@
 {
   "modelVersion": "5.0.0",
   "name": "mdreader-hap",
-  "version": "1.5.7",
+  "version": "1.5.8",
   "description": "MDReader packaged as a local HarmonyOS HAP",
   "main": "",
   "author": "",
