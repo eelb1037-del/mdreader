@@ -83,6 +83,46 @@ test('HAP 配置、主题和高亮写失败不再返回成功', async () => {
   assert.equal(hap.files.has(annotationsPath), false);
 });
 
+test('HAP 阅读位置同步落盘失败时如实返回 false，桥接层把它传回渲染层', async () => {
+  const hap = loadHap();
+  await hap.window.__mdrHapRpc('ready', []);
+  hap.failWrites = true;
+  assert.equal(await hap.window.__mdrHapRpc('saveReadPositions', [{ '/tmp/a.md': 10 }]), true, '防抖保存只表示排上了，不是已落盘');
+  assert.equal(hap.window.__mdrHapFlushPositions({ '/tmp/a.md': 10 }), false, '同步落盘失败必须返回 false');
+  assert.equal(hap.files.has(configPath), false);
+
+  // 桥接层：以前不看原生结果、固定返回 true；渲染层据此把位置放回队列重试
+  const bridge = fs.readFileSync(path.join(__dirname, '../harmony/entry/src/main/resources/rawfile/www/bridge.js'), 'utf8');
+  const block = bridge.slice(bridge.indexOf('flushReadPositions: (positions) => {'), bridge.indexOf('getCfg: async'));
+  assert.match(block, /return window\.__mdrHapFlushPositions\(positions\) !== false;/);
+  assert.equal(/\}\s*catch\s*\{\s*\}\s*return true;/.test(block), false, '不能再固定返回 true');
+});
+
+test('HAP 启动用过桌面端留下的 lastSessions 之后清掉它，关掉的标签不再复活', async () => {
+  // 配置里带着 Electron 的多窗口记录（比如从 Mac 拷来的）。HAP 只写 lastSession；
+  // 以前 lastSessions 原样留着，下次启动又先读它，HAP 里关掉的标签就都回来了
+  // 标签路径故意指向不存在的文件：恢复逻辑会跳过它们，不会启动文件监听的定时器
+  const cfg = {
+    schemaVersion: 1,
+    lastSessions: [{ tabs: ['/gone/a.md', '/gone/b.md', '/gone/c.md'], current: '/gone/a.md' }],
+    lastSession: { tabs: ['/gone/c.md'], current: '/gone/c.md' },
+  };
+  const hap = loadHap({ [configPath]: JSON.stringify(cfg) });
+  await hap.window.__mdrHapRpc('ready', []);
+  await new Promise((r) => setTimeout(r, 250));                 // 等 150ms 防抖的保存落地
+  const saved = JSON.parse(hap.files.get(configPath));
+  assert.equal(saved.lastSessions, null, '用掉之后清掉');
+  assert.ok(saved.lastSession, 'HAP 自己的会话记录保留');
+
+  // 再启动一次：没有 lastSessions 可读，回到 lastSession
+  const again = loadHap({ [configPath]: hap.files.get(configPath) });
+  await again.window.__mdrHapRpc('ready', []);
+  const cfg2 = await again.window.__mdrHapRpc('getCfg', []);
+  assert.equal(cfg2.lastSessions, null);
+  // 数组来自另一个 vm 上下文，原型不同，deepEqual 会判成不相等；比内容
+  assert.equal(Array.from(cfg2.lastSession.tabs).length, 0);
+});
+
 test('HAP config v0 双读、限额和下次保存迁移 v1，v1 重载保留未知字段', async () => {
   const recent = [...Array.from({ length: 17 }, (_, i) => `/tmp/recent-${i}.md`), '/tmp/recent-0.md'];
   const readPositions = Object.fromEntries(Array.from({ length: 85 }, (_, i) => [`/tmp/position-${i}.md`, i + 0.4]));

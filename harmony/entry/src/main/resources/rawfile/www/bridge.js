@@ -1181,9 +1181,10 @@
     // 配置
     saveReadPositions: (positions) => rpc('saveReadPositions', positions),
     flushReadPositions: (positions) => {
+      // 把原生那边的真实结果带回去：它返回 false 表示这次没写进盘。以前这里不看结果、固定返回 true，
+      // 渲染层就当已经存下了，最后读到的位置会悄悄丢掉
       if (HAP_NATIVE && typeof window.__mdrHapFlushPositions === 'function') {
-        try { window.__mdrHapFlushPositions(positions); } catch {}
-        return true;
+        try { return window.__mdrHapFlushPositions(positions) !== false; } catch { return false; }
       }
       const payload = JSON.stringify({ client: CLIENT_ID, method: 'flushReadPositions', args: [positions] });
       let sent = false;

@@ -698,6 +698,12 @@
         : isRecord(cfg.lastSession) ? cfg.lastSession
           : { tabs: typeof cfg.lastFile === 'string' && cfg.lastFile ? [cfg.lastFile] : [],
               current: cfg.lastFile, treeRoot: cfg.lastFolder };
+      if (sessions.length) {
+        // lastSessions 是桌面端的多窗口记录（比如从 Mac 拷来的配置）。HAP 只有一个窗口、只写 lastSession：
+        // 按它恢复这一次之后就清掉。留着的话 HAP 关掉的标签下次启动又会从它那里回来
+        cfg.lastSessions = null;
+        scheduleSaveCfg();
+      }
       const tabs = [];
       if (ses && Array.isArray(ses.tabs)) {
         for (const raw of ses.tabs) {

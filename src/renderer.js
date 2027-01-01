@@ -1814,8 +1814,14 @@ function saveReadPositions(flush = false) {
   if (!dirtyPositions.size) return;
   const positions = Object.fromEntries(dirtyPositions);
   dirtyPositions.clear();
-  if (flush) mdr.flushReadPositions(positions);
-  else mdr.saveReadPositions(positions);
+  if (flush) {
+    // 同步落盘失败了（磁盘满、只读）：放回队列，下次防抖保存时再试；期间有新位置的话以新的为准
+    if (mdr.flushReadPositions(positions) === false) {
+      for (const [file, top] of Object.entries(positions)) if (!dirtyPositions.has(file)) dirtyPositions.set(file, top);
+    }
+  } else {
+    mdr.saveReadPositions(positions);
+  }
 }
 function recordReadPosition(file, top) {
   if (scrollMemory.get(file) === top) return;
