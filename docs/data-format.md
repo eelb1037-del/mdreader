@@ -89,7 +89,7 @@ Schema：`schemas/config-v1.schema.json`；示例：`schemas/examples/config-v1.
 - `tabs` 必填；`current/treeRoot/bounds` 可缺省或为 `null`。
 - 分屏文件、分屏宽度和分屏滚动位置不属于 v1 持久化内容。
 - 同时存在 `lastSessions` 与 `lastSession` 时，v1 读取方优先使用非空 `lastSessions`，否则回退到 `lastSession`，再回退到 `lastFile + lastFolder + bounds`。
-- HAP 当前只恢复 `lastSession`；实现 v1 时必须补上上述优先级，避免双端交替写配置后恢复旧会话。
+- HAP 也按这个优先级恢复，但它只有一个窗口，用的是 `lastSessions` 的最后一项。保存会话时 HAP 把这一项换成自己的会话，其它窗口的记录原样保留；如果只写 `lastSession` 而不动 `lastSessions`，HAP 里关掉的标签下次启动又会从旧的那一项回来。
 
 ### 4.3 阅读位置的边界
 

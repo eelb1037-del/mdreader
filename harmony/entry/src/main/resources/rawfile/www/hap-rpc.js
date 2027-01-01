@@ -262,7 +262,14 @@
 
   function persistSession() {
     const tabs = tabOrder.filter((p) => typeof p === 'string' && isReadable(p));
-    cfg.lastSession = { tabs, current: activeFile && tabs.includes(activeFile) ? activeFile : (tabs[tabs.length - 1] || null) };
+    const session = { tabs, current: activeFile && tabs.includes(activeFile) ? activeFile : (tabs[tabs.length - 1] || null) };
+    cfg.lastSession = session;
+    // 配置里带着桌面端的多窗口记录时（比如从 Mac 拷来的配置），HAP 只有一个窗口，用的是最后一项。
+    // 只把这一项换成自己的会话，前面的窗口原样保留——整个清掉的话，其它窗口的记录就没了。
+    // 不换的话，HAP 里关掉的标签下次启动又会从旧的那一项回来
+    if (Array.isArray(cfg.lastSessions) && cfg.lastSessions.length) {
+      cfg.lastSessions[cfg.lastSessions.length - 1] = { ...session, treeRoot: treeRoot || cfg.lastFolder || null };
+    }
     cfg.lastFolder = treeRoot || cfg.lastFolder || null;
     if (activeFile) cfg.lastFile = activeFile;
     scheduleSaveCfg();
@@ -698,12 +705,7 @@
         : isRecord(cfg.lastSession) ? cfg.lastSession
           : { tabs: typeof cfg.lastFile === 'string' && cfg.lastFile ? [cfg.lastFile] : [],
               current: cfg.lastFile, treeRoot: cfg.lastFolder };
-      if (sessions.length) {
-        // lastSessions 是桌面端的多窗口记录（比如从 Mac 拷来的配置）。HAP 只有一个窗口、只写 lastSession：
-        // 按它恢复这一次之后就清掉。留着的话 HAP 关掉的标签下次启动又会从它那里回来
-        cfg.lastSessions = null;
-        scheduleSaveCfg();
-      }
+      // 读到的是桌面端的多窗口记录时不在这里动它：HAP 之后每次保存会话，只把用掉的最后一项换成自己的（见 persistSession）
       const tabs = [];
       if (ses && Array.isArray(ses.tabs)) {
         for (const raw of ses.tabs) {

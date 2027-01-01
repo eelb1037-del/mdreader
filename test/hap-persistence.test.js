@@ -5,15 +5,20 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 const vm = require('node:vm');
+const Ajv = require('ajv');
 
 const source = fs.readFileSync(path.join(__dirname, '../harmony/entry/src/main/resources/rawfile/www/hap-rpc.js'), 'utf8');
 const dataDir = '/data/mdreader-data';
 const configPath = `${dataDir}/config.json`;
 const annotationsPath = `${dataDir}/annotations.json`;
+const validateCfg = new Ajv({ strict: false }).compile(JSON.parse(fs.readFileSync(path.join(__dirname, '../schemas/config-v1.schema.json'), 'utf8')));
 
-function loadHap(initialFiles = {}) {
+// dirs：原生 stat 里当作目录的路径（默认只有文件，没有目录）
+function loadHap(initialFiles = {}, dirs = []) {
   const files = new Map(Object.entries(initialFiles));
+  const dirSet = new Set(dirs);
   const state = { files, failWrites: false };
+  const timers = new Set();
   const native = {
     getEnv: () => JSON.stringify({
       filesDir: '/data',
@@ -32,7 +37,9 @@ function loadHap(initialFiles = {}) {
     },
     stat: (file) => JSON.stringify(files.has(file)
       ? { ok: true, exists: true, isFile: true, isDir: false, size: files.get(file).length, mtimeMs: 1, ctimeMs: 1, ino: '1', dev: 0 }
-      : { ok: true, exists: false }),
+      : dirSet.has(file)
+        ? { ok: true, exists: true, isFile: false, isDir: true }
+        : { ok: true, exists: false }),
     listDir: () => JSON.stringify({ ok: true, entries: [] }),
     takeStartupPath: () => JSON.stringify({ ok: true }),
   };
@@ -40,13 +47,25 @@ function loadHap(initialFiles = {}) {
   const context = {
     window,
     console: { error() {}, info() {}, log() {} },
-    setTimeout,
-    clearTimeout,
-    setInterval,
-    clearInterval,
+    setTimeout: (fn, ms, ...args) => { const id = setTimeout(fn, ms, ...args); timers.add(id); return id; },
+    clearTimeout: (id) => { timers.delete(id); clearTimeout(id); },
+    setInterval: (fn, ms, ...args) => { const id = setInterval(fn, ms, ...args); timers.add(id); return id; },
+    clearInterval: (id) => { timers.delete(id); clearInterval(id); },
   };
   vm.runInNewContext(source, context, { filename: 'hap-rpc.js' });
+  // 恢复了真实存在的标签或目录时，HAP 会启动文件轮询 / 目录监听的 setInterval，不清掉的话测试进程不会退出。
+  // 断言失败时来不及逐个关标签，所以测试用 t.after 调 stop 兜底
+  state.stop = () => { for (const id of timers) { clearTimeout(id); clearInterval(id); } timers.clear(); };
   return Object.assign(state, { window });
+}
+
+// 等防抖保存（150ms）之类的异步动作落地；机器慢时比死等固定时长稳
+async function until(cond, what) {
+  const deadline = Date.now() + 5000;
+  while (!cond()) {
+    if (Date.now() > deadline) assert.fail(`等不到：${what}`);
+    await new Promise((r) => setTimeout(r, 20));
+  }
 }
 
 test('HAP flush 会立即保存此前防抖窗口里的阅读位置和配置', async () => {
@@ -98,29 +117,58 @@ test('HAP 阅读位置同步落盘失败时如实返回 false，桥接层把它�
   assert.equal(/\}\s*catch\s*\{\s*\}\s*return true;/.test(block), false, '不能再固定返回 true');
 });
 
-test('HAP 启动用过桌面端留下的 lastSessions 之后清掉它，关掉的标签不再复活', async () => {
-  // 配置里带着 Electron 的多窗口记录（比如从 Mac 拷来的）。HAP 只写 lastSession；
-  // 以前 lastSessions 原样留着，下次启动又先读它，HAP 里关掉的标签就都回来了
-  // 标签路径故意指向不存在的文件：恢复逻辑会跳过它们，不会启动文件监听的定时器
+test('HAP 只替换桌面端 lastSessions 里自己用的那一项：其它窗口保留，关掉的标签不复活', async (t) => {
+  // 配置里带着 Electron 的多窗口记录（比如从 Mac 拷来的）：窗口 A、B 是 Mac 上另外两个窗口，C 是最后一个。
+  // HAP 和桌面端一样恢复最后一个窗口。以前要么原样留着（HAP 里关掉的标签下次启动又回来），
+  // 要么整个清空（窗口 A、B 的记录就丢了）
+  const A = '/docs/win-a.md', B = '/docs/win-b.md';
+  const C1 = '/docs/c1.md', C2 = '/docs/c2.md';
+  const files = { [A]: '# a', [B]: '# b', [C1]: '# c1', [C2]: '# c2' };
   const cfg = {
     schemaVersion: 1,
-    lastSessions: [{ tabs: ['/gone/a.md', '/gone/b.md', '/gone/c.md'], current: '/gone/a.md' }],
-    lastSession: { tabs: ['/gone/c.md'], current: '/gone/c.md' },
+    lastSessions: [
+      { tabs: [A], current: A, treeRoot: '/docs', bounds: { x: 0, y: 0, width: 900, height: 700, maximized: false } },
+      { tabs: [B], current: B, treeRoot: '/docs', bounds: { x: 90, y: 90, width: 900, height: 700, maximized: false } },
+      { tabs: [C1, C2], current: C1, treeRoot: '/docs', bounds: { x: 180, y: 180, width: 900, height: 700, maximized: false } },
+    ],
   };
-  const hap = loadHap({ [configPath]: JSON.stringify(cfg) });
+  const plain = (v) => JSON.parse(JSON.stringify(v));      // 数组来自另一个 vm 上下文，换成普通对象再比
+  const hap = loadHap({ ...files, [configPath]: JSON.stringify(cfg) }, ['/docs']);
+  t.after(hap.stop);
   await hap.window.__mdrHapRpc('ready', []);
-  await new Promise((r) => setTimeout(r, 250));                 // 等 150ms 防抖的保存落地
-  const saved = JSON.parse(hap.files.get(configPath));
-  assert.equal(saved.lastSessions, null, '用掉之后清掉');
-  assert.ok(saved.lastSession, 'HAP 自己的会话记录保留');
+  assert.deepEqual(plain((await hap.window.__mdrHapRpc('getCfg', [])).lastSession), { tabs: [C1, C2], current: C1 }, '按最后一个窗口恢复');
 
-  // 再启动一次：没有 lastSessions 可读，回到 lastSession
-  const again = loadHap({ [configPath]: hap.files.get(configPath) });
+  // 在 HAP 里关掉一个标签
+  await hap.window.__mdrHapRpc('closeTab', [C2]);
+  await until(() => ((JSON.parse(hap.files.get(configPath)).lastSession || {}).tabs || []).length === 1, '关标签后的会话保存');
+  const saved = JSON.parse(hap.files.get(configPath));
+  assert.deepEqual(saved.lastSessions[0], cfg.lastSessions[0], '窗口 A 原样保留');
+  assert.deepEqual(saved.lastSessions[1], cfg.lastSessions[1], '窗口 B 原样保留');
+  // 换上去的这一项带着 HAP 在用的目录；bounds 是桌面窗口才有的，HAP 没有
+  assert.deepEqual(plain(saved.lastSessions[2]), { tabs: [C1], current: C1, treeRoot: '/docs' }, '只有最后一项换成 HAP 自己的会话');
+  assert.deepEqual(saved.lastSession, { tabs: [C1], current: C1 });
+  assert.equal(validateCfg(saved), true, `写出的配置仍符合 schema：${JSON.stringify(validateCfg.errors)}`);
+
+  // 重启：关掉的标签不回来，其它窗口的记录还在
+  const again = loadHap({ ...files, [configPath]: hap.files.get(configPath) }, ['/docs']);
+  t.after(again.stop);
   await again.window.__mdrHapRpc('ready', []);
-  const cfg2 = await again.window.__mdrHapRpc('getCfg', []);
-  assert.equal(cfg2.lastSessions, null);
-  // 数组来自另一个 vm 上下文，原型不同，deepEqual 会判成不相等；比内容
-  assert.equal(Array.from(cfg2.lastSession.tabs).length, 0);
+  const restored = await again.window.__mdrHapRpc('getCfg', []);
+  assert.deepEqual(plain(restored.lastSession), { tabs: [C1], current: C1 });
+  assert.deepEqual(plain(restored.lastSessions[2]), { tabs: [C1], current: C1, treeRoot: '/docs' }, '关掉的标签没有复活');
+  assert.deepEqual(plain(restored.lastSessions[0]), cfg.lastSessions[0], '重启后窗口 A 仍在');
+});
+
+test('HAP 配置里没有桌面端的 lastSessions 时，会话照旧只写 lastSession', async (t) => {
+  const C1 = '/docs/only-c1.md';
+  const hap = loadHap({ [C1]: '# c1', [configPath]: JSON.stringify({ schemaVersion: 1, lastSession: { tabs: [C1], current: C1 } }) });
+  t.after(hap.stop);
+  await hap.window.__mdrHapRpc('ready', []);
+  await until(() => (JSON.parse(hap.files.get(configPath)).lastSession || {}).current === C1, '会话保存');
+  const saved = JSON.parse(hap.files.get(configPath));
+  assert.equal(saved.schemaVersion, 1);
+  assert.ok(!Array.isArray(saved.lastSessions), '不会凭空造出 lastSessions');
+  assert.deepEqual(saved.lastSession, { tabs: [C1], current: C1 });
 });
 
 test('HAP config v0 双读、限额和下次保存迁移 v1，v1 重载保留未知字段', async () => {
